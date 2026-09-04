@@ -11,7 +11,10 @@
     "core:event:allow-listen",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://github.com/Minutist/*" }]
+      "allow": [
+        { "url": "https://github.com/Minutist/*" },
+        { "url": "https://auth.minutist.ai/*" }
+      ]
     }
   ]
 }

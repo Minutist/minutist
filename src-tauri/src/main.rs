@@ -765,6 +765,24 @@ mod tests {
         // Falls back to platform root.
         assert_eq!(roots.meetings, p("/data/app/meetings"));
     }
+
+    /// A URL outside `opener:allow-open-url`'s scope fails `openUrl` silently
+    /// (caught client-side, logged only to the devtools console) — no Rust
+    /// log line, no visible error, just "nothing happened". This pins the two
+    /// destinations the app actually opens a browser at, so a scope edit that
+    /// drops one doesn't reintroduce that failure mode invisibly.
+    #[test]
+    fn opener_capability_covers_every_browser_destination() {
+        let capability = include_str!("../capabilities/default.json");
+        assert!(
+            capability.contains("https://github.com/Minutist/*"),
+            "the \"Report a problem\" GitHub issue URL must stay in the opener allow-list"
+        );
+        assert!(
+            capability.contains("https://auth.minutist.ai/*"),
+            "the rauthy device-code verification URL must stay in the opener allow-list"
+        );
+    }
 }
 
 /// The Tauri runtime entry point.
@@ -777,9 +795,14 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_fs::init())
-        // Opens the user's default browser at the pre-filled GitHub issue URL
-        // for the "Report a problem" flow (#0014). Not an app network operation
-        // — the OS browser makes any request, at the user's click.
+        // Opens the user's default browser: at the pre-filled GitHub issue URL
+        // for the "Report a problem" flow (#0014), and at the rauthy device-code
+        // verification URL for account sign-in (WS4-A S5b). Not an app network
+        // operation — the OS browser makes any request, at the user's click.
+        // Each destination needs its own entry in `opener:allow-open-url`'s
+        // scope (`capabilities/default.json`) — a URL outside the allow-list
+        // fails the open silently (caught client-side as non-fatal), so a
+        // scope gap here reads as "nothing happened" with no error anywhere.
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         // Note-image asset protocol (`meetingasset:`). Serves the bytes of a

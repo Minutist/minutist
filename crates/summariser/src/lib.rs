@@ -890,6 +890,9 @@ fn generate_with_config(
         Error::ContextOverflow("n_ctx must be non-zero".to_string())
     })?;
 
+    // The K/V cache type is left at llama.cpp's `f16` default. Quantising it
+    // buys context headroom but costs summary quality; if it is ever traded
+    // away, `Q5_1` is the floor — never `Q4_*`.
     let ctx_params = LlamaContextParams::default()
         .with_n_ctx(Some(n_ctx))
         .with_n_batch(config.n_batch)

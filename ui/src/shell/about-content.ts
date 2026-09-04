@@ -14,14 +14,7 @@
  * NOTICE line.
  */
 
-/**
- * Application version. `ui/package.json` (and the Cargo workspace) is at
- * `0.0.0` pre-release; this constant mirrors it rather than fabricating a
- * version. `package.json` sits outside the TS `src` include and JSON-module
- * resolution is not enabled, so a hand-kept constant is the pragmatic source.
- */
 export const APP_NAME = "Minutist";
-export const APP_VERSION = "0.0.0";
 
 /**
  * Normalise a lowercase SPDX-ish licence identifier (as carried by the model

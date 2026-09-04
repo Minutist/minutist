@@ -30,6 +30,9 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@tauri-apps/api/webviewWindow", () => ({ WebviewWindow: vi.fn() }));
+vi.mock("@tauri-apps/api/app", () => ({
+  getVersion: vi.fn().mockResolvedValue("1.2.3"),
+}));
 
 // The generated bindings: MainWindow mounts stores that read these at module
 // load; provide a minimal commands surface (mirrors Onboarding.test).
@@ -67,7 +70,6 @@ vi.mock("../ipc/notes", () => ({
 
 import { About } from "../shell/About";
 import { MainWindow } from "../shell/MainWindow";
-import { APP_VERSION } from "../shell/about-content";
 import { useRecordingStore } from "../state/recording";
 import { useModelsStore } from "../state/models";
 import { useMeetingsStore } from "../state/meetings";
@@ -193,15 +195,13 @@ describe("About dialog content (Phase 7 S6)", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows the app name, version, and the major OSS attributions", () => {
+  it("shows the app name, version, and the major OSS attributions", async () => {
     render(<About onClose={() => {}} />);
 
     expect(
       screen.getByRole("heading", { name: "Minutist" }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(new RegExp(`Version ${APP_VERSION.replace(/\./g, "\\.")}`)),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Version 1.2.3")).toBeInTheDocument();
 
     // Major OSS components.
     for (const name of ["Tauri", "llama.cpp", "sherpa-onnx", "Tiptap", "React"]) {
@@ -259,18 +259,20 @@ describe("About affordance (Phase 7 S6)", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("clicking the dialog overlay (outside the sheet) closes it", () => {
+  it("clicking the dialog overlay (outside the sheet) closes it", async () => {
     const onClose = vi.fn();
     const { container } = render(<About onClose={onClose} />);
+    await screen.findByText(/^Version /);
 
     const overlay = container.querySelector(".about-overlay") as HTMLElement;
     act(() => fireEvent.click(overlay));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("clicking inside the sheet does not close the dialog", () => {
+  it("clicking inside the sheet does not close the dialog", async () => {
     const onClose = vi.fn();
     render(<About onClose={onClose} />);
+    await screen.findByText(/^Version /);
 
     act(() => fireEvent.click(screen.getByRole("dialog")));
     expect(onClose).not.toHaveBeenCalled();

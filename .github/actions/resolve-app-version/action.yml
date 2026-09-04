@@ -1,0 +1,48 @@
+# Single point where a pushed `v*` tag is verified against the version
+# already committed to Cargo.toml, then propagated into tauri.conf.json for
+# this build only (not committed back).
+#
+# Cargo.toml's `[workspace.package] version` is the source of truth
+# (release-prep.yml bumps + commits it before tagging). tauri.conf.json ships
+# with `"version": null` so local/dev builds don't need a second edit — Tauri
+# falls back to the Cargo crate version at codegen time. But that same null
+# also makes two things silently wrong on every release build:
+#   - tauri-build's Windows EXE VERSIONINFO resource (FileVersion/
+#     ProductVersion, visible in Explorer's file Properties) is only written
+#     `if let Some(version_str) = &config.version` — null skips it entirely.
+#   - @choochmeque/tauri-windows-bundle's own config resolution reads
+#     tauri.conf.json directly (independent of Tauri's own null-fallback
+#     convention) and falls back to the literal string "1.0.0" whenever
+#     `tauriConfig.version` is falsy — so the MSIX manifest's
+#     Package/Identity/Version was hardcoded at 1.0.0.0 regardless of the
+#     actual release.
+#
+# Patching tauri.conf.json's version to the real, tag-verified string here
+# fixes both, identically, for every platform leg in the same run.
+name: Resolve app version
+description: Verify Cargo.toml's version matches the pushed tag, patch tauri.conf.json's version for this build.
+outputs:
+  version:
+    description: Bare X.Y.Z read from Cargo.toml
+    value: ${{ steps.resolve.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      run: |
+        set -euo pipefail
+        VERSION=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "(.*)"$/\1/')
+        TAG="${GITHUB_REF_NAME}"
+        if [ "v${VERSION}" != "$TAG" ]; then
+          echo "::error::Cargo.toml version (${VERSION}) does not match pushed tag (${TAG}). Run release-prep.yml (or bump+commit Cargo.toml) before tagging — a release must never build from a tag that doesn't match the committed version."
+          exit 1
+        fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+    - shell: bash
+      run: |
+        set -euo pipefail
+        VERSION="${{ steps.resolve.outputs.version }}"
+        sed -i 's/"version": null,/"version": "'"$VERSION"'",/' src-tauri/tauri.conf.json
+        grep -m1 '"version"' src-tauri/tauri.conf.json

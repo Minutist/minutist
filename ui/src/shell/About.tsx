@@ -15,14 +15,10 @@
  * (`--sheet`, `--shadow-sheet`, hairline edge), the single oxblood accent, and
  * `theme.css` tokens only — no hard-coded colour / type / radius.
  */
-import { useEffect, useMemo, useRef } from "react";
-import {
-  APP_NAME,
-  APP_VERSION,
-  OSS_COMPONENTS,
-  NOTICE_LINE,
-  spdxDisplay,
-} from "./about-content";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
+import { APP_NAME, OSS_COMPONENTS, NOTICE_LINE, spdxDisplay } from "./about-content";
+import { shouldUseDevShim } from "../ipc/dev-shim-guard";
 import { useModelsStore } from "../state/models";
 import { useReportProblemStore } from "../state/report-problem";
 import "./About.css";
@@ -41,6 +37,18 @@ export function About({ onClose }: AboutProps) {
   const report = useReportProblemStore((s) => s.report);
   const reporting = useReportProblemStore((s) => s.reporting);
   const reportStatus = useReportProblemStore((s) => s.status);
+
+  // Real app version at runtime rather than a hand-kept constant — the
+  // release build's tauri.conf.json is patched from Cargo.toml/the release
+  // tag (see RELEASING.md), so this always matches the built artefact.
+  const [version, setVersion] = useState<string | null>(null);
+  useEffect(() => {
+    if (shouldUseDevShim()) {
+      setVersion("0.0.0-dev");
+      return;
+    }
+    void getVersion().then(setVersion);
+  }, []);
 
   // Derive the bundled-model rows from the manifest-backed store. Sorted
   // stably (kind, then id) so the list is deterministic across renders.
@@ -92,7 +100,7 @@ export function About({ onClose }: AboutProps) {
           <h1 className="about__title" id="about-title">
             {APP_NAME}
           </h1>
-          <p className="about__version">Version {APP_VERSION}</p>
+          <p className="about__version">Version {version ?? "…"}</p>
           <p className="about__lede">
             A calm, local-first place for meeting notes. Transcription,
             speakers, and summary run on this machine using bundled open models.

@@ -5,8 +5,17 @@
 The release version lives in one place: `Cargo.toml` (the workspace root),
 `[workspace.package] version = "..."`. The `src-tauri/Cargo.toml` inherits
 it via `version.workspace = true`. `tauri.conf.json` is set to
-`"version": null` so the Tauri bundler reads the Cargo crate version
-directly — no second edit is needed.
+`"version": null` in the repo so local/dev builds don't need a second edit —
+Tauri's own codegen falls back to the Cargo crate version. Every
+`release.yml` job's first step (`.github/actions/resolve-app-version`) reads
+that Cargo.toml version, **fails the build** if it doesn't match the pushed
+tag, then patches its checkout's `tauri.conf.json` to the real version string
+(never committed back). That patch is what makes the Windows EXE's
+VERSIONINFO resource and the MSIX manifest's `Package/Identity/Version`
+agree with the tag — both read `tauri.conf.json` directly and, unlike
+Tauri's own codegen, do not know the `null`-means-"use Cargo.toml" convention
+(a `null` there silently produced an unset EXE version resource and a
+hardcoded MSIX version of `1.0.0.0` on every prior release).
 
 ## Release steps
 
@@ -53,6 +62,28 @@ directly — no second edit is needed.
 All artifacts are attached to the GitHub Release. `latest.json` is uploaded
 as a release asset so running instances can find it at the configured
 endpoint.
+
+A separate `windows-msix` job in the same workflow builds the Microsoft
+Store submission artifact (`.msixbundle`) and uploads it as a **workflow
+artifact**, not a Release asset — it's unsigned (the Store re-signs at
+certification) and version-numbered from the same tag, so it must be
+submitted through Partner Center manually, not offered as a public direct
+download. See "Microsoft Store submission" below.
+
+## Microsoft Store submission
+
+1. Download `minutist-windows-msix` from the release run's workflow
+   artifacts (Actions tab → the run for the pushed tag → Artifacts).
+2. In Partner Center, open the app's submission, upload the `.msixbundle`
+   under Packages.
+3. Partner Center validates the package's declared `Package/Identity/Name`,
+   `Package/Identity/Publisher`, and `PublisherDisplayName`
+   (`src-tauri/gen/windows/bundle.config.json`) against the reservation, and
+   its `Package/Identity/Version` (from the tag, per above) against the
+   previous submission — the version must strictly increase between
+   submissions, so a re-submission needs a new tag even for a trivial fix.
+4. Microsoft re-signs the package at certification; no local code-signing
+   secret is needed for this artifact.
 
 ## Updater activation (one-time, maintainer only)
 

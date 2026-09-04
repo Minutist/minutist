@@ -21,6 +21,9 @@ vi.mock("@tauri-apps/api/event", () => ({
   emit: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("@tauri-apps/api/webviewWindow", () => ({ WebviewWindow: vi.fn() }));
+vi.mock("@tauri-apps/api/app", () => ({
+  getVersion: vi.fn().mockResolvedValue("1.2.3"),
+}));
 
 // Hoisted mock fns so the `vi.mock` factories (hoisted to top of file) can
 // reference them without a TDZ error.

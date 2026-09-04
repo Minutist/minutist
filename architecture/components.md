@@ -701,9 +701,13 @@ user confirmation for the sender. Both directions check: a device that adopts a
 key from a rogue seals its own outbound frames under it. A device with no key
 serves enrolment and nothing else. `SyncEngine::pending_enrolments` /
 `confirm_enrolment` / `refuse_enrolment` are the frontend and hub-CLI surface,
-carrying no `iroh` or crypto type. Minting is decided by the account-refresh
-loop rather than at startup, because only a directory poll knows whether this
-device is the first on its account.
+carrying no `iroh` or crypto type. The desktop surfaces the same three through
+`ipc_bridge::SyncControl::{enrolment_status, confirm_enrolment,
+refuse_enrolment}` for the Settings → Sync pane, mirroring `minutist-hub
+confirm`/`refuse`; no dependency-table edge changes (same seam
+`SyncControl::set_enabled` already uses). Minting is decided by the
+account-refresh loop rather than at startup, because only a directory poll
+knows whether this device is the first on its account.
 
 **Payload encryption:** every frame on the sync ALPN is sealed with
 XChaCha20-Poly1305 under a subkey of the account content key

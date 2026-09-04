@@ -70,6 +70,9 @@ pub enum AccountDirectoryError {
 
 /// The `PUT /v1/account/devices/self/endpoint` request body. The device is
 /// identified by the credential, so only the endpoint fields are sent.
+/// `label` is skipped entirely when absent (see
+/// [`AccountDirectoryClient::register_self_endpoint`]'s absent-means-
+/// unchanged contract) rather than serialised as `"label":null`.
 #[derive(Debug, Serialize)]
 struct RegisterEndpointRequest<'a> {
     /// The device's own name, re-sent on every registration so a rename
@@ -82,6 +85,8 @@ struct RegisterEndpointRequest<'a> {
     endpoint_id: &'a str,
     relay_url: &'a str,
     direct_addrs: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
 }
 
 /// HTTP client for the account device-directory, bound to one device's bearer
@@ -159,8 +164,13 @@ impl AccountDirectoryClient {
     /// (idempotent upsert; the device is identified by the credential, not the
     /// body). `direct_addrs` are this device's published direct socket addresses
     /// ("ip:port") for same-network peers to dial without the relay (0049);
-    /// empty is valid (relay-only). Success is `204 No Content` with an empty
-    /// body.
+    /// empty is valid (relay-only). `label` is a human-readable device name
+    /// (e.g. the hostname); `None` omits the field from the request body
+    /// entirely, which the service treats as "leave the stored name
+    /// unchanged" — never as "clear it". A caller that always has a name to
+    /// send should always pass `Some`; `None` exists for a caller with
+    /// nothing new to say, not as a way to blank an existing name. Success is
+    /// `204 No Content` with an empty body.
     pub async fn register_self_endpoint(
         &self,
         endpoint_id: &str,
@@ -177,6 +187,7 @@ impl AccountDirectoryClient {
                 endpoint_id,
                 relay_url,
                 direct_addrs,
+                label,
             })
             .send()
             .await
@@ -306,7 +317,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_self_sends_put_body_and_accepts_204() {
+    async fn register_self_with_no_label_omits_the_field_entirely() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/v1/account/devices/self/endpoint"))

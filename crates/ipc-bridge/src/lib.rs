@@ -27,7 +27,7 @@
 //! account/sync stacks out of this crate's dependency tree entirely (see
 //! "Connected-tier injection seams" below).
 //!
-//! ## Commands (61 total)
+//! ## Commands (64 total)
 //!
 //! | Command | Returns | Phase |
 //! |---|---|---|
@@ -82,8 +82,12 @@
 //! | `account_begin_pairing` | `PairingPrompt` | WS4-A S5b |
 //! | `account_poll_pairing` | `AccountStatus` | WS4-A S5b |
 //! | `account_status` | `AccountSnapshot` | WS4-A S5b |
+//! | `sign_out` | `()` | WS4-A S5b |
 //! | `sync_status` | `SyncStatus` | WS4-B S5 |
 //! | `sync_now` | `()` | WS4-B S5 |
+//! | `sync_enrolment_status` | `EnrolmentSnapshot` | 0054 gap 3 |
+//! | `sync_confirm_enrolment` | `()` | 0054 gap 3 |
+//! | `sync_refuse_enrolment` | `()` | 0054 gap 3 |
 //! | `reject_match` | `()` | #0003 WU8 |
 //! | `clear_all_voiceprints` | `()` | #0003 WU8 (§4 privacy) |
 //! | `list_voiceprints` | `Vec<VoiceprintIdentityInfo>` | #0003 WU8 |
@@ -310,10 +314,9 @@
 //! Cargo feature; the free build (or a connected build before a credential
 //! is stored) gets [`disabled_account`] / [`disabled_sync`], which report a
 //! signed-out/disabled status and reject actions as `AppError::Unsupported`.
-//! `delete_account` performs GDPR Art. 17 erasure: it forgets the local
-//! device credential only after the account-service confirms the
-//! server-side erase (or reports it already gone), so a failed call leaves
-//! the device signed in and the operation retryable.
+//! `sign_out` is local only: it forgets the local device credential and stops
+//! syncing without contacting the account service. Account deletion is a
+//! website action, not a desktop one — the desktop app has no erase command.
 //!
 //! ## Diagnostics
 //!
@@ -438,7 +441,7 @@ pub use live_agent::{spawn_live_agent, LiveAgentHandles, LiveCopilotHandle};
 /// `Arc<OnceCell<Arc<LlamaSummariser>>>`).
 pub use persistence::MeetingIndex;
 pub use summariser::LlamaSummariser;
-pub use sync::{disabled_sync, DisabledSync, SyncControl};
+pub use sync::{disabled_sync, DisabledSync, EnrolmentSnapshot, PendingEnrolment, SyncControl};
 
 // ---------------------------------------------------------------------------
 // Note-image asset serving — the `meetingasset:` URI scheme resolver
@@ -882,9 +885,12 @@ pub fn bindings_builder() -> Builder<tauri::Wry> {
             account::account_begin_pairing,
             account::account_poll_pairing,
             account::account_status,
-            account::delete_account,
+            account::sign_out,
             sync::sync_status,
             sync::sync_now,
+            sync::sync_enrolment_status,
+            sync::sync_confirm_enrolment,
+            sync::sync_refuse_enrolment,
         ])
         .events(collect_events![AppEventPayload])
 }

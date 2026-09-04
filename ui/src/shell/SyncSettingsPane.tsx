@@ -10,7 +10,13 @@
  * once signed in.
  *
  * Also shows the live sync engine status (from `sync_status`) and a 'Sync
- * now' action (scoped to the open meeting when available).
+ * now' action (scoped to the open meeting when available), and — while
+ * signed in — a device-confirmation section (0054 gap 3): the account
+ * directory can offer a peer, but it only becomes authorised to hold the
+ * account content key once the user confirms its six-digit safety code
+ * matches the one shown on that device. Confirming only records the
+ * decision; the account-refresh loop delivers the key on its own next sweep,
+ * so the button never dials or blocks.
  *
  * Honest about the channel (D4): sync is end-to-end between the user's own
  * devices. It is unrelated to the local MCP server (a separate,
@@ -23,8 +29,15 @@
 import { useEffect, useState } from "react";
 import { useAccountStatusStore } from "../state/account-status";
 import { useSyncStatusStore } from "../state/sync-status";
+import { useEnrolmentStatusStore } from "../state/enrolment-status";
 import { useMeetingsStore } from "../state/meetings";
 import type { AccountStatus, SyncStatus } from "../ipc/bindings";
+
+/** How often the pane re-polls `sync_enrolment_status` while mounted. Both
+ * `pending_enrolments` and `is_enrolled_self` are cheap local engine reads
+ * (no network I/O), and there is no backend event for "a new peer appeared",
+ * so a plain interval is the lowest-effort correct option. */
+const ENROLMENT_POLL_INTERVAL_MS = 20_000;
 
 /** Plain-English label for each account sign-in state. */
 function accountStatusLabel(status: AccountStatus): string {
@@ -61,7 +74,7 @@ export function SyncSettingsPane() {
   const accountError = useAccountStatusStore((s) => s.lastError);
   const refreshAccount = useAccountStatusStore((s) => s.refresh);
   const beginPairing = useAccountStatusStore((s) => s.beginPairing);
-  const deleteAccount = useAccountStatusStore((s) => s.deleteAccount);
+  const signOut = useAccountStatusStore((s) => s.signOut);
 
   const status = useSyncStatusStore((s) => s.status);
   const inProgress = useSyncStatusStore((s) => s.inProgress);
@@ -69,16 +82,32 @@ export function SyncSettingsPane() {
   const refresh = useSyncStatusStore((s) => s.refresh);
   const syncNow = useSyncStatusStore((s) => s.syncNow);
 
+  const pendingEnrolments = useEnrolmentStatusStore((s) => s.pending);
+  const selfEnrolled = useEnrolmentStatusStore((s) => s.selfEnrolled);
+  const decidingPeerId = useEnrolmentStatusStore((s) => s.decidingPeerId);
+  const enrolmentError = useEnrolmentStatusStore((s) => s.lastError);
+  const refreshEnrolment = useEnrolmentStatusStore((s) => s.refresh);
+  const confirmEnrolment = useEnrolmentStatusStore((s) => s.confirm);
+  const refuseEnrolment = useEnrolmentStatusStore((s) => s.refuse);
+
   // The currently open meeting, for the per-meeting 'Sync now' action.
   const openMeetingId = useMeetingsStore((s) => s.openMeetingId);
 
   const [syncNowPending, setSyncNowPending] = useState(false);
 
-  // Fetch status on mount so the pane opens with the live state.
+  // Fetch status on mount so the pane opens with the live state, then poll
+  // the enrolment snapshot on an interval for as long as the pane stays
+  // mounted (there is no backend event for "a new peer appeared").
   useEffect(() => {
     void refreshAccount();
     void refresh();
-  }, [refreshAccount, refresh]);
+    void refreshEnrolment();
+    const id = window.setInterval(
+      () => void refreshEnrolment(),
+      ENROLMENT_POLL_INTERVAL_MS,
+    );
+    return () => window.clearInterval(id);
+  }, [refreshAccount, refresh, refreshEnrolment]);
 
   const handleSyncNow = async () => {
     if (!openMeetingId) return;
@@ -94,19 +123,6 @@ export function SyncSettingsPane() {
   const account = accountSnapshot?.account_id ?? null;
   const signedIn = account !== null;
 
-  async function confirmDeleteAccount() {
-    if (
-      !confirm(
-        "Delete your Minutist account? This erases your account and every " +
-          "paired device from the server — your email, sign-in credentials, and " +
-          "this device's pairing. Your local meetings stay on this computer. " +
-          "This cannot be undone.",
-      )
-    )
-      return;
-    await deleteAccount();
-  }
-
   return (
     <section className="settings-drawer__group" aria-label="Sync">
       <h3 className="settings-drawer__group-title">Sync</h3>
@@ -118,8 +134,18 @@ export function SyncSettingsPane() {
         </div>
         {signedIn && (
           <p className="settings-drawer__hint">
-            Signed in as <code>{account}</code>. Every device signed in to
-            this account syncs with this one automatically.
+            Signed in as <code>{account}</code> — sync engine:{" "}
+            <code>{status !== null ? statusLabel(status) : "—"}</code>. Every
+            device signed in to this account syncs with this one
+            automatically.
+          </p>
+        )}
+        {inProgress && (
+          <p className="settings-drawer__hint" aria-label="Sync progress">
+            {inProgress.label}
+            {inProgress.fraction !== null
+              ? ` ${Math.round(inProgress.fraction * 100)}%`
+              : ""}
           </p>
         )}
 
@@ -146,10 +172,10 @@ export function SyncSettingsPane() {
           {signedIn ? (
             <button
               type="button"
-              className="settings-drawer__about settings-drawer__about--danger"
-              onClick={() => void confirmDeleteAccount()}
+              className="settings-drawer__about"
+              onClick={() => void signOut()}
             >
-              Delete account
+              Sign out
             </button>
           ) : (
             <button
@@ -170,24 +196,72 @@ export function SyncSettingsPane() {
         )}
       </div>
 
-      <div className="settings-drawer__field" aria-label="Sync status">
-        <label>Status</label>
-        <div className="settings-drawer__mcp-endpoint">
-          <code>{status !== null ? statusLabel(status) : "—"}</code>
+      {signedIn && (
+        <div
+          className="settings-drawer__field"
+          aria-label="Device confirmation"
+        >
+          <label>Devices needing confirmation</label>
+
+          {pendingEnrolments.length === 0 && selfEnrolled === false && (
+            <p className="settings-drawer__hint">
+              Waiting for one of your other devices to confirm this one.
+            </p>
+          )}
+          {pendingEnrolments.length === 0 && selfEnrolled !== false && (
+            <p className="settings-drawer__hint">
+              No devices waiting on a decision.
+            </p>
+          )}
+
+          {pendingEnrolments.length > 0 && (
+            <p className="settings-drawer__hint">
+              Open each of your other devices' own confirmation screen (e.g.{" "}
+              <code>minutist-hub confirm</code> on a hub) — it shows a code
+              for this device. Confirm whichever pair below matches, on
+              both devices.
+            </p>
+          )}
+
+          {pendingEnrolments.map((p) => (
+            <div
+              key={p.peer_id}
+              className="settings-drawer__field"
+              aria-label="Pending device"
+            >
+              <div className="settings-drawer__mcp-endpoint">
+                <code className="settings-drawer__mcp-token">
+                  {p.safety_code}
+                </code>
+              </div>
+              <button
+                type="button"
+                className="settings-drawer__about"
+                disabled={decidingPeerId === p.peer_id}
+                onClick={() => void confirmEnrolment(p.peer_id)}
+              >
+                {decidingPeerId === p.peer_id
+                  ? "Confirming…"
+                  : "Confirm — it matches"}
+              </button>
+              <button
+                type="button"
+                className="settings-drawer__about settings-drawer__about--danger"
+                disabled={decidingPeerId === p.peer_id}
+                onClick={() => void refuseEnrolment(p.peer_id)}
+              >
+                Not this device
+              </button>
+            </div>
+          ))}
+
+          {enrolmentError && (
+            <p className="settings-drawer__hint settings-drawer__hint--warn">
+              {enrolmentError}
+            </p>
+          )}
         </div>
-        <p className="settings-drawer__hint">
-          Every device signed in to your account (above) syncs with this one
-          automatically.
-        </p>
-        {inProgress && (
-          <p className="settings-drawer__hint" aria-label="Sync progress">
-            {inProgress.label}
-            {inProgress.fraction !== null
-              ? ` ${Math.round(inProgress.fraction * 100)}%`
-              : ""}
-          </p>
-        )}
-      </div>
+      )}
 
       {openMeetingId && (
         <div className="settings-drawer__field">

@@ -2,7 +2,7 @@
  * Sync settings pane tests (WS4-B S5), including account sign-in (WS4-A S5b).
  *
  * Covers the pane's own behaviour: account status display, the device-code
- * pairing flow (code shown/opened URL), sign-in/delete-account, sync status
+ * pairing flow (code shown/opened URL), sign-in/sign-out, sync status
  * display, and `sync_now` for the open meeting. There is no manual
  * device-pairing UI any more — sync turns on exclusively via sign-in. The
  * stores' own event-handler tests live in their own `describe` blocks below.
@@ -15,6 +15,7 @@ import { render, screen, fireEvent, act, waitFor } from "@testing-library/react"
 import type {
   AccountSnapshot,
   AccountStatus,
+  EnrolmentSnapshot,
   PairingPrompt,
   SyncStatus,
 } from "../ipc/bindings";
@@ -47,7 +48,7 @@ const accountBeginPairing = vi.fn(
 const accountPollPairing = vi.fn(
   async () => ({ status: "ok", data: "signed_in" as AccountStatus }) as const,
 );
-const deleteAccount = vi.fn(async () => ({ status: "ok", data: null }) as const);
+const signOut = vi.fn(async () => ({ status: "ok", data: null }) as const);
 
 const syncStatus = vi.fn(
   async (): Promise<{ status: "ok"; data: SyncStatus }> => ({
@@ -59,14 +60,30 @@ const syncNow = vi.fn(
   async (_meetingId: string) => ({ status: "ok", data: null }) as const,
 );
 
+const syncEnrolmentStatus = vi.fn(
+  async (): Promise<{ status: "ok"; data: EnrolmentSnapshot }> => ({
+    status: "ok",
+    data: { self_enrolled: true, pending: [] },
+  }),
+);
+const syncConfirmEnrolment = vi.fn(
+  async (_peerId: string) => ({ status: "ok", data: null }) as const,
+);
+const syncRefuseEnrolment = vi.fn(
+  async (_peerId: string) => ({ status: "ok", data: null }) as const,
+);
+
 vi.mock("../ipc/client", () => ({
   commands: {
     accountStatus: () => accountStatus(),
     accountBeginPairing: () => accountBeginPairing(),
     accountPollPairing: () => accountPollPairing(),
-    deleteAccount: () => deleteAccount(),
+    signOut: () => signOut(),
     syncStatus: () => syncStatus(),
     syncNow: (meetingId: string) => syncNow(meetingId),
+    syncEnrolmentStatus: () => syncEnrolmentStatus(),
+    syncConfirmEnrolment: (peerId: string) => syncConfirmEnrolment(peerId),
+    syncRefuseEnrolment: (peerId: string) => syncRefuseEnrolment(peerId),
   },
   unwrap: <T,>(r: { status: string; data: T }) => {
     if (r.status !== "ok") throw new Error("err");
@@ -90,6 +107,7 @@ vi.mock("../ipc/meetings", () => ({
 import { SyncSettingsPane } from "../shell/SyncSettingsPane";
 import { useAccountStatusStore } from "../state/account-status";
 import { useSyncStatusStore } from "../state/sync-status";
+import { useEnrolmentStatusStore } from "../state/enrolment-status";
 import { useMeetingsStore } from "../state/meetings";
 
 function resetStores() {
@@ -105,6 +123,12 @@ function resetStores() {
       inProgress: null,
       lastError: null,
       pendingReadyNotifications: [],
+    });
+    useEnrolmentStatusStore.setState({
+      pending: [],
+      selfEnrolled: null,
+      decidingPeerId: null,
+      lastError: null,
     });
     useMeetingsStore.setState({ openMeetingId: null });
   });
@@ -129,7 +153,11 @@ describe("SyncSettingsPane", () => {
     expect(screen.getByRole("button", { name: "Log in" })).toBeInTheDocument();
   });
 
-  it("shows the live status from sync_status", async () => {
+  it("shows the live status from sync_status (signed in)", async () => {
+    accountStatus.mockResolvedValueOnce({
+      status: "ok",
+      data: { status: "signed_in", account_id: "sub-abc123" },
+    });
     syncStatus.mockResolvedValueOnce({
       status: "ok",
       data: { kind: "connecting" },
@@ -138,7 +166,11 @@ describe("SyncSettingsPane", () => {
     await screen.findByText("Connecting…");
   });
 
-  it("shows an error message on status from a kind=error engine", async () => {
+  it("shows an error message on status from a kind=error engine (signed in)", async () => {
+    accountStatus.mockResolvedValueOnce({
+      status: "ok",
+      data: { status: "signed_in", account_id: "sub-abc123" },
+    });
     syncStatus.mockResolvedValueOnce({
       status: "ok",
       data: { kind: "error", message: "endpoint bind failed" },
@@ -264,7 +296,7 @@ describe("SyncSettingsPane account section", () => {
     expect(screen.getByText("Signed in")).toBeInTheDocument();
   });
 
-  it("shows the signed-in account and a Delete account button", async () => {
+  it("shows the signed-in account and a Sign out button", async () => {
     accountStatus.mockResolvedValueOnce({
       status: "ok",
       data: { status: "signed_in", account_id: "sub-abc123" },
@@ -273,21 +305,20 @@ describe("SyncSettingsPane account section", () => {
     await screen.findByText("Signed in");
     expect(screen.getByText("sub-abc123")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Delete account" }),
+      screen.getByRole("button", { name: "Sign out" }),
     ).toBeInTheDocument();
   });
 
-  it("Delete account calls delete_account after confirmation", async () => {
+  it("Sign out calls sign_out", async () => {
     accountStatus.mockResolvedValueOnce({
       status: "ok",
       data: { status: "signed_in", account_id: "sub-abc123" },
     });
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<SyncSettingsPane />);
     await screen.findByText("Signed in");
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete account" }));
-    await waitFor(() => expect(deleteAccount).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(signOut).toHaveBeenCalledOnce());
   });
 
   it("surfaces lastError from the account store", () => {
@@ -296,6 +327,189 @@ describe("SyncSettingsPane account section", () => {
     });
     render(<SyncSettingsPane />);
     expect(screen.getByText("pairing expired")).toBeInTheDocument();
+  });
+});
+
+describe("SyncSettingsPane enrolment section", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useRealTimers();
+    resetStores();
+    accountStatus.mockResolvedValue({
+      status: "ok",
+      data: { status: "signed_in", account_id: "sub-abc123" },
+    });
+  });
+
+  it("is hidden while signed out", async () => {
+    accountStatus.mockResolvedValue({
+      status: "ok",
+      data: { status: "signed_out", account_id: null },
+    });
+    render(<SyncSettingsPane />);
+    await screen.findByText("Not signed in");
+    expect(
+      screen.queryByText("Devices needing confirmation"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders a pending peer's safety code and both decision buttons", async () => {
+    syncEnrolmentStatus.mockResolvedValueOnce({
+      status: "ok",
+      data: {
+        self_enrolled: true,
+        pending: [{ peer_id: "peer-1", safety_code: "482913" }],
+      },
+    });
+    render(<SyncSettingsPane />);
+    await screen.findByText("482913");
+    expect(
+      screen.getByRole("button", { name: "Confirm — it matches" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Not this device" }),
+    ).toBeInTheDocument();
+  });
+
+  it("confirming a pending peer calls sync_confirm_enrolment and removes it", async () => {
+    syncEnrolmentStatus.mockResolvedValueOnce({
+      status: "ok",
+      data: {
+        self_enrolled: true,
+        pending: [{ peer_id: "peer-1", safety_code: "482913" }],
+      },
+    });
+    render(<SyncSettingsPane />);
+    await screen.findByText("482913");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Confirm — it matches" }),
+    );
+    await waitFor(() =>
+      expect(syncConfirmEnrolment).toHaveBeenCalledWith("peer-1"),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("482913")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("refusing a pending peer calls sync_refuse_enrolment and removes it", async () => {
+    syncEnrolmentStatus.mockResolvedValueOnce({
+      status: "ok",
+      data: {
+        self_enrolled: true,
+        pending: [{ peer_id: "peer-1", safety_code: "482913" }],
+      },
+    });
+    render(<SyncSettingsPane />);
+    await screen.findByText("482913");
+
+    fireEvent.click(screen.getByRole("button", { name: "Not this device" }));
+    await waitFor(() =>
+      expect(syncRefuseEnrolment).toHaveBeenCalledWith("peer-1"),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("482913")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("shows the waiting hint when not yet enrolled and nothing pending", async () => {
+    syncEnrolmentStatus.mockResolvedValueOnce({
+      status: "ok",
+      data: { self_enrolled: false, pending: [] },
+    });
+    render(<SyncSettingsPane />);
+    await screen.findByText(
+      "Waiting for one of your other devices to confirm this one.",
+    );
+  });
+
+  it("polls sync_enrolment_status again after the interval and stops on unmount", async () => {
+    vi.useFakeTimers();
+    let unmount: () => void;
+    await act(async () => {
+      ({ unmount } = render(<SyncSettingsPane />));
+      // Let the mount-effect's initial refresh (a resolved mock promise)
+      // settle before advancing the interval timer.
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(syncEnrolmentStatus).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(20_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(syncEnrolmentStatus).toHaveBeenCalledTimes(2);
+
+    act(() => unmount());
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+      await Promise.resolve();
+    });
+    expect(syncEnrolmentStatus).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+});
+
+describe("useEnrolmentStatusStore", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetStores();
+  });
+
+  it("refresh populates pending and selfEnrolled from the snapshot", async () => {
+    syncEnrolmentStatus.mockResolvedValueOnce({
+      status: "ok",
+      data: {
+        self_enrolled: true,
+        pending: [{ peer_id: "peer-1", safety_code: "111111" }],
+      },
+    });
+    await act(async () => {
+      await useEnrolmentStatusStore.getState().refresh();
+    });
+    const state = useEnrolmentStatusStore.getState();
+    expect(state.selfEnrolled).toBe(true);
+    expect(state.pending).toEqual([
+      { peer_id: "peer-1", safety_code: "111111" },
+    ]);
+  });
+
+  it("refresh sets lastError on failure", async () => {
+    syncEnrolmentStatus.mockRejectedValueOnce(new Error("boom"));
+    await act(async () => {
+      await useEnrolmentStatusStore.getState().refresh();
+    });
+    expect(useEnrolmentStatusStore.getState().lastError).toBe("boom");
+  });
+
+  it("confirm removes the peer from pending on success", async () => {
+    act(() => {
+      useEnrolmentStatusStore.setState({
+        pending: [{ peer_id: "peer-1", safety_code: "111111" }],
+      });
+    });
+    await act(async () => {
+      await useEnrolmentStatusStore.getState().confirm("peer-1");
+    });
+    expect(syncConfirmEnrolment).toHaveBeenCalledWith("peer-1");
+    expect(useEnrolmentStatusStore.getState().pending).toEqual([]);
+    expect(useEnrolmentStatusStore.getState().decidingPeerId).toBeNull();
+  });
+
+  it("refuse removes the peer from pending on success", async () => {
+    act(() => {
+      useEnrolmentStatusStore.setState({
+        pending: [{ peer_id: "peer-1", safety_code: "111111" }],
+      });
+    });
+    await act(async () => {
+      await useEnrolmentStatusStore.getState().refuse("peer-1");
+    });
+    expect(syncRefuseEnrolment).toHaveBeenCalledWith("peer-1");
+    expect(useEnrolmentStatusStore.getState().pending).toEqual([]);
   });
 });
 

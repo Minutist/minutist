@@ -52,6 +52,10 @@ uuid = { version = "1", features = ["serde", "v4"] }
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 cpal = "0.16"
+# The device's own machine name, advertised as its account-directory label
+# (0054-adjacent: real per-device names instead of a fixed per-client-type
+# string). Thin wrapper over libc gethostname / GetComputerNameExW.
+gethostname = "1"
 rubato = "0.16"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "time", "io-util"] }
 tracing-appender = "0.2"

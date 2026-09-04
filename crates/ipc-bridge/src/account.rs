@@ -94,15 +94,14 @@ pub trait AccountControl: Send + Sync {
     /// The current snapshot (live status + signed-in account, if any).
     async fn snapshot(&self) -> AccountSnapshot;
 
-    /// Erase the paired account and sign this device out (GDPR Art 17).
+    /// Sign this device out: forget its local credential and stop syncing.
     ///
-    /// Calls the account-service erase endpoint (`DELETE /v1/account`) with the
-    /// stored device credential, then — only once the server confirms the erase
-    /// (or reports the account already gone) — forgets the local credential and
-    /// moves the status to `SignedOut`, emitting the change. A failed server
-    /// call leaves the device signed in and the operation retryable. In the
-    /// free build (no credential) this is `Unsupported`.
-    async fn delete_account(&self) -> AppResult<()>;
+    /// This is local only — it does not contact the account service, does not
+    /// erase the account, and does not affect any other device. Account
+    /// deletion is a website action, not a desktop one. No credential (already
+    /// signed out) is a no-op. In the free build (no account control at all)
+    /// this is `Unsupported`.
+    async fn sign_out(&self) -> AppResult<()>;
 }
 
 /// The no-op account control used by the free build and by a connected build
@@ -130,9 +129,9 @@ impl AccountControl for DisabledAccount {
         }
     }
 
-    async fn delete_account(&self) -> AppResult<()> {
+    async fn sign_out(&self) -> AppResult<()> {
         Err(AppError::Unsupported {
-            context: "there is no connected account to delete in this build".to_string(),
+            context: "there is no connected account to sign out of in this build".to_string(),
         })
     }
 }
@@ -193,21 +192,18 @@ pub async fn account_status(state: State<'_, IpcState>) -> AppResult<AccountSnap
     Ok(state.connected.account.snapshot().await)
 }
 
-/// Erase the paired account and sign out (GDPR Art 17). `DELETE /v1/account` on
-/// the account-service erases the rauthy identity (email + credentials) and
-/// every device row; the local device credential is then forgotten. The sync
-/// engine is stopped alongside (best-effort). On success the device is fully
-/// signed out and the account is gone server-side; a failure leaves the device
-/// signed in and the call retryable.
+/// Sign this device out: forget the local credential and stop syncing. Local
+/// only — the account and every other device are untouched. The sync engine is
+/// stopped alongside (best-effort).
 #[tauri::command]
 #[specta::specta]
-pub async fn delete_account(state: State<'_, IpcState>) -> AppResult<()> {
-    state.connected.account.delete_account().await?;
+pub async fn sign_out(state: State<'_, IpcState>) -> AppResult<()> {
+    state.connected.account.sign_out().await?;
     if let Err(e) = state.connected.sync.set_enabled(false).await {
         tracing::warn!(
             target: "ipc-bridge",
             error = ?e,
-            "delete_account: stopping the sync engine failed (best-effort)"
+            "sign_out: stopping the sync engine failed (best-effort)"
         );
     }
     Ok(())
@@ -226,7 +222,7 @@ mod tests {
         ));
         assert_eq!(a.poll_pairing().await.unwrap(), AccountStatus::SignedOut);
         assert!(matches!(
-            a.delete_account().await,
+            a.sign_out().await,
             Err(AppError::Unsupported { .. })
         ));
         let snap = a.snapshot().await;

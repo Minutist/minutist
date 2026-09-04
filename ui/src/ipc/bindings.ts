@@ -1029,16 +1029,13 @@ async accountStatus() : Promise<Result<AccountSnapshot, AppError>> {
 }
 },
 /**
- * Erase the paired account and sign out (GDPR Art 17). `DELETE /v1/account` on
- * the account-service erases the rauthy identity (email + credentials) and
- * every device row; the local device credential is then forgotten. The sync
- * engine is stopped alongside (best-effort). On success the device is fully
- * signed out and the account is gone server-side; a failure leaves the device
- * signed in and the call retryable.
+ * Sign this device out: forget the local credential and stop syncing. Local
+ * only — the account and every other device are untouched. The sync engine is
+ * stopped alongside (best-effort).
  */
-async deleteAccount() : Promise<Result<null, AppError>> {
+async signOut() : Promise<Result<null, AppError>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("delete_account") };
+    return { status: "ok", data: await TAURI_INVOKE("sign_out") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1062,6 +1059,41 @@ async syncStatus() : Promise<Result<SyncStatus, AppError>> {
 async syncNow(meetingId: MeetingId) : Promise<Result<null, AppError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("sync_now", { meetingId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * The device-confirmation snapshot for the Settings → Sync pane (0054 gap 3).
+ */
+async syncEnrolmentStatus() : Promise<Result<EnrolmentSnapshot, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sync_enrolment_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Confirm a pending peer is a device the user owns. Records the decision;
+ * the account-refresh loop delivers the content key once the peer is
+ * reachable — this never dials.
+ */
+async syncConfirmEnrolment(peerId: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sync_confirm_enrolment", { peerId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Refuse a pending peer. Does not revoke a key it already holds.
+ */
+async syncRefuseEnrolment(peerId: string) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("sync_refuse_enrolment", { peerId }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -1740,6 +1772,14 @@ log_excerpt: string;
  */
 backtrace?: string | null }
 /**
+ * The device-confirmation snapshot for the Settings → Sync pane (0054 gap 3).
+ * `self_enrolled == false` on its own is NOT a prompt — it also covers
+ * "waiting for another device to confirm this one," indistinguishable from
+ * "the account directory hasn't been polled yet." Only a non-empty `pending`
+ * list is ever a decision this device must make.
+ */
+export type EnrolmentSnapshot = { self_enrolled: boolean; pending: PendingEnrolment[] }
+/**
  * GPU-acceleration mode (replaces the old `gpu_acceleration: bool`).
  * 
  * `Auto` (the default) probes GPU VRAM at each model load and offloads a model
@@ -2058,6 +2098,14 @@ verification_uri: string;
  * code in that case describes a step that never happens.
  */
 code_required: boolean }
+/**
+ * One peer the account directory has offered that has not yet been confirmed
+ * or refused, with the six-digit code to compare against that device's own
+ * screen. Mirrors `sync::PendingEnrolment` across the trait-seam boundary —
+ * plain strings only, so this crate never needs an `iroh` or crypto type
+ * (0054 gap 3).
+ */
+export type PendingEnrolment = { peer_id: string; safety_code: string }
 /**
  * A durable, syncable claim that one host owns a meeting's processing (ASR /
  * diarization / summarisation) and is the authoritative producer of its
@@ -2447,7 +2495,7 @@ output_language?: string;
  * Whether this device is signed in to a Minutist account and syncing
  * (WS4-A S5b). **Off by default**, mirroring `mcp_enabled`. Set to `true`
  * by a successful device-code pairing and back to `false` by
- * `delete_account` — there is no separate manual toggle; signing in is
+ * `sign_out` — there is no separate manual toggle; signing in is
  * what turns sync on. `app-main` (connected build only) reads this at
  * startup to auto-start the sync engine for an already-signed-in device.
  * `#[serde(default)]` defaults to `false`; an older store deserialises to

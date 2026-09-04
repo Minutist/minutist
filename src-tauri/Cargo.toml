@@ -80,6 +80,14 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `sync::confirm_enrolment`/`refuse_enrolment` take a caller-supplied RFC 3339
+# `decided_at`; `sync` deliberately keeps no clock (see `sync::enrolment`'s
+# module doc). Same workspace line `headless`/`election` already use.
+chrono = { workspace = true }
+# The machine hostname, advertised as this device's account-directory label
+# (account pairing + the periodic self-endpoint registration) instead of a
+# fixed per-client-type string.
+gethostname = { workspace = true }
 # Phase 10: high-entropy MCP bearer-token generation (256-bit, hex-encoded).
 # Optional: only compiled in the `connected` build.
 rand = { workspace = true, optional = true }

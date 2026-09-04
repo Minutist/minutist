@@ -37,6 +37,7 @@ import type {
   Collection,
   CollectionId,
   SyncStatus,
+  EnrolmentSnapshot,
   VoiceprintIdentityId,
 } from "./bindings";
 import type { MeetingListEntry, MeetingState } from "./meetings";
@@ -771,6 +772,30 @@ export const devCommands = {
     return ok({ kind: "idle" });
   },
   async syncNow(_meetingId: MeetingId): Promise<Result<null, AppError>> {
+    return ok(null);
+  },
+  // Issue 0054 gap 3: one sample pending peer so the confirmation section is
+  // visible under `vite dev` for visual QA. `syncConfirmEnrolment` /
+  // `syncRefuseEnrolment` are no-ops (the dev shim has no real engine to
+  // record a decision on).
+  async syncEnrolmentStatus(): Promise<Result<EnrolmentSnapshot, AppError>> {
+    return ok({
+      self_enrolled: true,
+      pending: [
+        {
+          peer_id:
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+          safety_code: "482913",
+        },
+      ],
+    });
+  },
+  async syncConfirmEnrolment(
+    _peerId: string,
+  ): Promise<Result<null, AppError>> {
+    return ok(null);
+  },
+  async syncRefuseEnrolment(_peerId: string): Promise<Result<null, AppError>> {
     return ok(null);
   },
   // Issue #0003 voiceprint correction / erasure paths. No-ops in the dev shim:

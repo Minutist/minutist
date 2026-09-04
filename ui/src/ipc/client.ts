@@ -185,7 +185,7 @@ export const commands: Commands = {
   // Erase the paired account (email + credentials + every device) server-side
   // and forget the local credential. In the free build (or the dev shim) it is
   // unsupported / inert.
-  deleteAccount: () => callCommand("deleteAccount", []),
+  signOut: () => callCommand("signOut", []),
   // WS4-B S5: the connected-tier peer-to-peer notes sync surface. `syncStatus`
   // reads the engine's live state; `syncNow` triggers a notes sync for a
   // meeting. Sync turns on automatically once signed in — there is no manual
@@ -193,6 +193,16 @@ export const commands: Commands = {
   // unsupported / inert.
   syncStatus: () => callCommand("syncStatus", []),
   syncNow: (meetingId) => callCommand("syncNow", [meetingId]),
+  // Issue 0054 gap 3: the device-confirmation surface. `syncEnrolmentStatus`
+  // reads which account-directory-offered peers still need a decision;
+  // `syncConfirmEnrolment`/`syncRefuseEnrolment` record one (never dial — the
+  // account-refresh loop delivers the content key to a confirmed peer on its
+  // own next sweep).
+  syncEnrolmentStatus: () => callCommand("syncEnrolmentStatus", []),
+  syncConfirmEnrolment: (peerId) =>
+    callCommand("syncConfirmEnrolment", [peerId]),
+  syncRefuseEnrolment: (peerId) =>
+    callCommand("syncRefuseEnrolment", [peerId]),
   // Issue #0003 voiceprint correction path (§2.4). `rejectMatch` clears the
   // speaker-name overlay for a label in a meeting and drops the contributing
   // (meeting, label) observation from the identity's gallery, so a rejected

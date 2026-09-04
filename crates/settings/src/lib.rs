@@ -691,7 +691,7 @@ pub struct Settings {
     /// Whether this device is signed in to a Minutist account and syncing
     /// (WS4-A S5b). **Off by default**, mirroring `mcp_enabled`. Set to `true`
     /// by a successful device-code pairing and back to `false` by
-    /// `delete_account` — there is no separate manual toggle; signing in is
+    /// `sign_out` — there is no separate manual toggle; signing in is
     /// what turns sync on. `app-main` (connected build only) reads this at
     /// startup to auto-start the sync engine for an already-signed-in device.
     /// `#[serde(default)]` defaults to `false`; an older store deserialises to

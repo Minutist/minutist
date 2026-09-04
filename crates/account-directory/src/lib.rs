@@ -19,13 +19,34 @@ use sync::{AccountEndpoint, AccountEndpointSource};
 /// The account-directory adapter. Construct with an already-authenticated
 /// [`tunnel_client::AccountDirectoryClient`] and pass as `Arc<dyn
 /// AccountEndpointSource>` wherever `sync` needs one.
+///
+/// Device labelling is deliberately NOT part of `sync::AccountEndpoint` — a
+/// human-readable name is an account-directory/HTTP concept, not something
+/// the sync engine's own peer model needs to know about. This adapter owns
+/// it instead: `with_label` sets the string advertised on every
+/// `register_self` call; a caller that never sets one gets the previous
+/// behaviour (no `label` sent, so the account-service leaves whatever name
+/// is already stored untouched).
 pub struct AccountDirectorySource {
     client: tunnel_client::AccountDirectoryClient,
+    label: Option<String>,
 }
 
 impl AccountDirectorySource {
     pub fn new(client: tunnel_client::AccountDirectoryClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            label: None,
+        }
+    }
+
+    /// Advertise `label` (e.g. the machine hostname) on every `register_self`
+    /// call from here on. Sent as `Some(label)` every time, not just once —
+    /// the account-service's absent-means-unchanged contract means a stale
+    /// hostname only self-corrects if it keeps being re-sent.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 }
 
@@ -59,7 +80,7 @@ impl AccountEndpointSource for AccountDirectorySource {
                 &endpoint.endpoint_id,
                 &endpoint.relay_url,
                 &endpoint.direct_addrs,
-                endpoint.label.as_deref(),
+                endpoint.label.as_deref().or(self.label.as_deref()),
             )
             .await
             .map_err(|e| AppError::Internal {

@@ -37,18 +37,35 @@ use minutist_common::{AccountStatus, AppError, AppEvent, AppResult};
 use serde::{Deserialize, Serialize};
 use settings::SettingsHandle;
 use tokio::sync::broadcast;
-use tunnel_client::{
-    next_interval, AccountDirectoryClient, AccountDirectoryError, DeviceCodeClient, PairingError,
-    PollOutcome,
-};
+use tunnel_client::{next_interval, DeviceCodeClient, PairingError, PollOutcome};
 
 /// The file under `{app-data}` holding the device credential. 0600 on Unix.
 const CREDENTIAL_FILE: &str = "tunnel_device.json";
 
-/// An optional device label sent with `/pair/start` so the registry row is
-/// human-readable. The host name is intentionally NOT used (no machine-
-/// identifying detail); a fixed product label keeps it simple for v1.
-const PAIRING_LABEL: &str = "Minutist desktop";
+/// This device's account-directory label: the machine hostname, so a user
+/// with several devices signed in to one account can tell them apart in the
+/// device-confirmation UI (0054-adjacent) instead of every desktop reading
+/// the same fixed string. Sent at `/pair/start` and re-sent on every
+/// `register_self_endpoint` call (`sync.rs`'s account-refresh loop) so a
+/// renamed machine — or the fallback below, if it was ever hit — self-heals
+/// on the next registration.
+///
+/// The label is untrusted, attacker-choosable text once it reaches another
+/// device (a rogue peer can call itself anything) — callers displaying it
+/// must present it as self-reported context only, never as anything
+/// verified; the six-digit safety code is the actual verified comparison.
+///
+/// Falls back to a generic label if the OS reports an empty hostname (rare —
+/// e.g. a container with no `HOSTNAME` set) so this never sends an empty
+/// string.
+pub(crate) fn device_label() -> String {
+    let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+    if hostname.is_empty() {
+        "Minutist desktop".to_string()
+    } else {
+        hostname
+    }
+}
 
 /// The persisted device credential (`{app-data}/tunnel_device.json`). The
 /// `device_credential` is the long-lived secret presented to the
@@ -184,8 +201,9 @@ impl ConnectedAccount {
 impl AccountControl for ConnectedAccount {
     async fn begin_pairing(&self) -> AppResult<PairingPrompt> {
         let client = self.pairing_client().map_err(map_pairing_err)?;
+        let label = device_label();
         let start = client
-            .start(Some(PAIRING_LABEL))
+            .start(Some(label.as_str()))
             .await
             .map_err(map_pairing_err)?;
 
@@ -281,40 +299,26 @@ impl AccountControl for ConnectedAccount {
         }
     }
 
-    async fn delete_account(&self) -> AppResult<()> {
-        // The stored credential identifies the account to erase. No credential →
-        // already signed out; nothing to do (idempotent).
-        let credential = {
+    async fn sign_out(&self) -> AppResult<()> {
+        // No credential → already signed out; nothing to do (idempotent).
+        let had_credential = {
             let rt = self.runtime.lock().expect("account runtime poisoned");
-            rt.credential.clone()
+            rt.credential.is_some()
         };
-        let Some(credential) = credential else {
+        if !had_credential {
             return Ok(());
-        };
-
-        // Ask the account service to erase the account. `DELETE /v1/account`
-        // removes the rauthy identity (email + credentials) and cascade-deletes
-        // every device row (labels, credential hashes, endpoint addressing,
-        // direct addresses). The device is identified by its credential.
-        let api = self.settings.current().relay_api_url;
-        let client = AccountDirectoryClient::new(api, credential.device_credential.clone())
-            .map_err(map_account_err)?;
-        match client.delete_account().await {
-            // Erased, or the credential no longer resolves (the account is
-            // already gone) — either way it is not there. Proceed to clear the
-            // local state. Any other error leaves the account intact and the
-            // operation retryable, so we surface it WITHOUT clearing local state.
-            Ok(()) | Err(AccountDirectoryError::Unauthorised) => {}
-            Err(e) => return Err(map_account_err(e)),
         }
 
-        // Server-side erasure confirmed: tear down the local device identity.
+        // Local only: no account-service call. The account-service has no
+        // per-device removal endpoint (only whole-account erasure), so this
+        // device's endpoint row and any confirmed-peer state other devices hold
+        // for it are not revoked server-side — see issue 0071.
         let cred_path = StoredCredential::path(&self.app_data_dir);
         if let Err(e) = std::fs::remove_file(&cred_path) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
                     target: "app-main",
-                    "delete_account: could not remove {}: {e}",
+                    "sign_out: could not remove {}: {e}",
                     cred_path.display()
                 );
             }
@@ -325,12 +329,11 @@ impl AccountControl for ConnectedAccount {
             rt.pairing = None;
             rt.status = AccountStatus::SignedOut;
         }
-        // Turn sync off — nothing should try to reconnect a deleted account.
         let _ = self.settings.update(|s| s.connector_enabled = false).await;
         let _ = self.event_tx.send(AppEvent::AccountStatusChanged {
             status: AccountStatus::SignedOut,
         });
-        tracing::info!(target: "app-main", "account erased; device signed out");
+        tracing::info!(target: "app-main", "signed out (local only)");
         Ok(())
     }
 }
@@ -363,32 +366,56 @@ fn map_pairing_err(e: PairingError) -> AppError {
     }
 }
 
-/// Map an account-directory error to the IPC command error. Coarse (no oracle)
-/// and never includes the credential. `Unauthorised` is normally handled as
-/// "already gone" before mapping; it is covered here for completeness.
-fn map_account_err(e: AccountDirectoryError) -> AppError {
-    match e {
-        AccountDirectoryError::Config => AppError::InvalidInput {
-            context: "the relay api URL must be https:// (or a loopback http://)".to_string(),
-        },
-        AccountDirectoryError::Transport(_) => AppError::Io {
-            context: "could not reach the account service".to_string(),
-        },
-        AccountDirectoryError::Unauthorised => AppError::Internal {
-            context: "the account service rejected the device credential".to_string(),
-        },
-        AccountDirectoryError::Status { status } => AppError::Internal {
-            context: format!("the account service returned status {status}"),
-        },
-        AccountDirectoryError::Decode(_) => AppError::Internal {
-            context: "the account service returned an unexpected response".to_string(),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use settings::JsonFileStore;
+
+    fn test_account(app_data: &Path) -> (Arc<ConnectedAccount>, SettingsHandle) {
+        let store = JsonFileStore::new(app_data.join("settings.store"));
+        let settings = SettingsHandle::new(store).expect("build settings handle");
+        let (event_tx, _events) = broadcast::channel(256);
+        let account = ConnectedAccount::new(settings.clone(), event_tx, app_data.to_path_buf());
+        (account, settings)
+    }
+
+    #[tokio::test]
+    async fn sign_out_forgets_the_credential_without_a_network_call() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        StoredCredential {
+            device_credential: "mdc_dev.secret".to_string(),
+            account_id: "acct-1".to_string(),
+            device_id: "dev-1".to_string(),
+        }
+        .store(dir.path())
+        .expect("store");
+
+        let (account, settings) = test_account(dir.path());
+        assert_eq!(account.snapshot().await.status, AccountStatus::SignedIn);
+
+        account.sign_out().await.expect("sign_out");
+
+        assert_eq!(account.snapshot().await.status, AccountStatus::SignedOut);
+        assert!(account.snapshot().await.account_id.is_none());
+        assert!(
+            !StoredCredential::path(dir.path()).exists(),
+            "the credential file must be removed"
+        );
+        assert!(
+            !settings.current().connector_enabled,
+            "sign_out must turn sync off"
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_out_is_idempotent_when_already_signed_out() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let (account, _settings) = test_account(dir.path());
+        assert_eq!(account.snapshot().await.status, AccountStatus::SignedOut);
+
+        account.sign_out().await.expect("sign_out is a no-op");
+        assert_eq!(account.snapshot().await.status, AccountStatus::SignedOut);
+    }
 
     #[test]
     fn stored_credential_round_trips_at_0600() {

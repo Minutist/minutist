@@ -11,7 +11,9 @@
  *    A successful pairing also turns sync on — there is no separate enable
  *    toggle.
  *  - `refresh()` re-reads `account_status`.
- *  - `deleteAccount()` erases the account and signs this device out.
+ *  - `signOut()` forgets this device's local credential and stops syncing.
+ *    Local only — it does not erase the account or touch any other device;
+ *    account deletion is a website action, not a desktop one.
  *
  * The backend emits `AppEvent::AccountStatusChanged { status }` as the pairing
  * transitions; routing that through the global dispatcher into this store lets
@@ -49,11 +51,11 @@ export type AccountStatusStore = {
   /** Begin device pairing: show the code, open the URL, and poll to completion. */
   beginPairing: () => Promise<void>;
   /**
-   * Erase the paired account and sign this device out via `delete_account`.
-   * On success the account is gone server-side and the local credential is
-   * forgotten; the snapshot flips to the signed-out state.
+   * Sign this device out via `sign_out`: forgets the local credential and
+   * stops syncing. Local only — the account and every other device are
+   * untouched.
    */
-  deleteAccount: () => Promise<void>;
+  signOut: () => Promise<void>;
   /** Dispatcher called by the global event listener. */
   handleEvent: (event: AppEvent) => void;
 };
@@ -143,10 +145,10 @@ export const useAccountStatusStore = create<AccountStatusStore>((set, get) => ({
     setTimeout(() => void poll(), PAIRING_POLL_INTERVAL_MS);
   },
 
-  deleteAccount: async () => {
+  signOut: async () => {
     try {
-      unwrap(await commands.deleteAccount());
-      // Erased server-side and locally forgotten: reflect the signed-out state.
+      unwrap(await commands.signOut());
+      // Locally forgotten: reflect the signed-out state.
       set({
         snapshot: { status: "signed_out", account_id: null },
         userCode: null,

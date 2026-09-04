@@ -15,7 +15,7 @@
 //! signed-out launch leaves the engine unbuilt and the status
 //! [`SyncStatus::Disabled`] until [`SyncControl::set_enabled`] is called (F5) —
 //! from [`crate::account::ConnectedAccount::poll_pairing`] on a successful
-//! sign-in, or from `delete_account` to turn it back off. Both paths converge
+//! sign-in, or from `sign_out` to turn it back off. Both paths converge
 //! on the same idempotent [`ConnectedSync::request_start`]: a start is
 //! requested at most once (guarded by an atomic flag), so construction-time
 //! auto-start and a later sign-in can never double-spawn the engine.
@@ -50,7 +50,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use election::{Capability, ElectionConfig, ElectionDriver};
-use ipc_bridge::{ChatHandles, SyncControl};
+use ipc_bridge::{ChatHandles, EnrolmentSnapshot, SyncControl};
 use minutist_common::{AppError, AppEvent, AppResult, HostRef, MeetingId, SyncStatus};
 use settings::SettingsHandle;
 use sync::{
@@ -161,13 +161,13 @@ impl ConnectedSync {
         index: Arc<ipc_bridge::MeetingIndex>,
     ) -> Arc<Self> {
         // `connector_enabled` is the sole gate for auto-starting, but it can drift
-        // from the real signed-in state: e.g. `delete_account`'s best-effort
-        // credential-file removal can fail (the account is erased server-side but
-        // a leftover `tunnel_device.json` survives), leaving a future launch
-        // re-derive `AccountStatus::SignedIn` (`ConnectedAccount::new` checks the
-        // file, not this setting) while `connector_enabled` stays the `false`
-        // `delete_account` persisted — the UI would then show "Signed in" with no
-        // way back to an active connector, since nothing but a fresh sign-in ever
+        // from the real signed-in state: e.g. `sign_out`'s best-effort
+        // credential-file removal can fail, leaving a leftover
+        // `tunnel_device.json` behind. A future launch then re-derives
+        // `AccountStatus::SignedIn` (`ConnectedAccount::new` checks the file, not
+        // this setting) while `connector_enabled` stays the `false` that
+        // `sign_out` persisted — the UI would then show "Signed in" with no way
+        // back to an active connector, since nothing but a fresh sign-in ever
         // flips this flag. Treat a present credential as an independent,
         // authoritative "should be enabled" signal, and self-heal the persisted
         // setting to match rather than leaving it silently wrong forever.
@@ -325,8 +325,10 @@ impl ConnectedSync {
                         cred.device_credential,
                     ) {
                         Ok(client) => {
-                            let source: Arc<dyn AccountEndpointSource> =
-                                Arc::new(account_directory::AccountDirectorySource::new(client));
+                            let source: Arc<dyn AccountEndpointSource> = Arc::new(
+                                account_directory::AccountDirectorySource::new(client)
+                                    .with_label(crate::account::device_label()),
+                            );
                             let self_endpoint = AccountEndpoint::self_report(
                                 cred.device_id,
                                 engine.endpoint_id().to_string(),
@@ -609,8 +611,8 @@ impl SyncControl for ConnectedSync {
         // (an atomic-guarded one-shot), so this is safe whether the engine is
         // already running, already starting, or has never been requested.
         //
-        // `enabled = false` (only ever called from `delete_account`, alongside
-        // `AccountControl::delete_account` persisting
+        // `enabled = false` (only ever called from `sign_out`, alongside
+        // `AccountControl::sign_out` persisting
         // `settings.connector_enabled = false` itself) does NOT tear down an
         // already-started engine: `SyncEngine` offers only an owning
         // `shutdown(self)`, and the engine `Arc` here is shared with the
@@ -626,6 +628,65 @@ impl SyncControl for ConnectedSync {
             self.request_start().await;
         }
         Ok(())
+    }
+
+    async fn enrolment_status(&self) -> AppResult<EnrolmentSnapshot> {
+        // Peek the engine directly (like `delete_meeting_blobs`) rather than
+        // `self.engine().await?`: a status read must degrade to the empty
+        // snapshot while disabled or still starting, never error, so it can
+        // never look like a false confirmation prompt (0054 gap 3 constraint:
+        // `self_enrolled == false` alone is not a call to action).
+        let rt = self.runtime.lock().await;
+        let Some(engine) = rt.engine.clone() else {
+            return Ok(EnrolmentSnapshot {
+                self_enrolled: false,
+                pending: Vec::new(),
+            });
+        };
+        drop(rt);
+        Ok(EnrolmentSnapshot {
+            self_enrolled: engine.is_enrolled_self(),
+            pending: engine
+                .pending_enrolments()
+                .into_iter()
+                .map(to_ipc_pending_enrolment)
+                .collect(),
+        })
+    }
+
+    async fn confirm_enrolment(&self, peer_id: String) -> AppResult<()> {
+        let engine = self.engine().await?;
+        engine
+            .confirm_enrolment(&peer_id, Some(now_rfc3339()))
+            .map_err(|e| AppError::Internal {
+                context: format!("confirming a paired device: {e}"),
+            })
+    }
+
+    async fn refuse_enrolment(&self, peer_id: String) -> AppResult<()> {
+        let engine = self.engine().await?;
+        engine
+            .refuse_enrolment(&peer_id, Some(now_rfc3339()))
+            .map_err(|e| AppError::Internal {
+                context: format!("refusing a paired device: {e}"),
+            })
+    }
+}
+
+/// "Now" as RFC 3339, for `decided_at`. `sync::enrolment` keeps no clock by
+/// design (see its module doc); this is the caller supplying it, exactly like
+/// `minutist-hub confirm`/`refuse`'s own `now_rfc3339`.
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Neither `sync::PendingEnrolment` nor `ipc_bridge::PendingEnrolment` is
+/// local to this crate, so a `From` impl would violate the orphan rule — a
+/// plain conversion function instead.
+fn to_ipc_pending_enrolment(p: sync::PendingEnrolment) -> ipc_bridge::PendingEnrolment {
+    ipc_bridge::PendingEnrolment {
+        peer_id: p.peer_id,
+        safety_code: p.safety_code,
     }
 }
 
@@ -893,7 +954,7 @@ mod tests {
 
     /// Construction with a signed-in credential (`tunnel_device.json` present)
     /// but `connector_enabled = false` (the drifted state a failed
-    /// `delete_account` file removal can leave behind) must both start the
+    /// `sign_out` file removal can leave behind) must both start the
     /// engine anyway AND self-heal the persisted setting, rather than leaving
     /// the device permanently signed-in-but-disabled with no way back short of
     /// hand-editing the settings store.
@@ -960,6 +1021,44 @@ mod tests {
             healed.is_ok(),
             "connector_enabled must be self-healed to true for a signed-in device"
         );
+    }
+
+    /// Before any bind (connector disabled, `runtime.engine` still `None`),
+    /// `enrolment_status` must report the empty snapshot rather than erroring
+    /// — the same "never a false prompt" contract `DisabledSync` upholds.
+    #[tokio::test]
+    async fn enrolment_status_is_empty_before_bind() {
+        let app_data = tempfile::TempDir::new().expect("app-data tempdir");
+        let meetings = tempfile::TempDir::new().expect("meetings tempdir");
+        let store = JsonFileStore::new(app_data.path().join("settings.store"));
+        let settings = SettingsHandle::new(store).expect("build settings handle");
+        let (event_tx, _events) = broadcast::channel(256);
+        let index = Arc::new(
+            ipc_bridge::MeetingIndex::open(":memory:")
+                .await
+                .expect("open in-memory index"),
+        );
+        let sync = ConnectedSync::new(
+            settings,
+            event_tx,
+            app_data.path().to_path_buf(),
+            meetings.path().to_path_buf(),
+            None,
+            index,
+        );
+
+        let snapshot = sync.enrolment_status().await.expect("must not error");
+        assert!(!snapshot.self_enrolled);
+        assert!(snapshot.pending.is_empty());
+
+        assert!(matches!(
+            sync.confirm_enrolment("some-peer".to_string()).await,
+            Err(AppError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            sync.refuse_enrolment("some-peer".to_string()).await,
+            Err(AppError::Unsupported { .. })
+        ));
     }
 
     /// A handle to a built `ConnectedSync` plus its event receiver and the temp
@@ -1255,6 +1354,104 @@ mod tests {
         assert!(
             drained_sync_ready(&mut device.events, meeting),
             "the peer-empty sync_now must publish a SyncReady for the meeting"
+        );
+    }
+
+    /// The `SyncControl` enrolment surface (0054 gap 3) wired through
+    /// `ConnectedSync` to the real engine: a ticket-paired peer shows up as
+    /// pending (nothing has decided about it yet), `confirm_enrolment` clears
+    /// it from the pending list, and a second device's `refuse_enrolment`
+    /// clears it there too. Engine-level enrolment semantics (the safety code,
+    /// the persisted verdict store) are already covered by
+    /// `crates/sync/tests/enrolment_sync.rs`; this only proves the trait
+    /// wiring end to end.
+    #[tokio::test]
+    async fn enrolment_status_and_decisions_through_sync_control() {
+        let Some(_token) = relay_token() else {
+            eprintln!(
+                "SKIP enrolment_status_and_decisions_through_sync_control: set MINUTIST_SYNC_TOKEN to run the live relay test"
+            );
+            return;
+        };
+
+        let device_a = bound_device().await;
+        let device_b = bound_device().await;
+
+        let engine_a = device_a
+            .sync
+            .runtime
+            .lock()
+            .await
+            .engine
+            .clone()
+            .expect("A must be bound");
+        let engine_b = device_b
+            .sync
+            .runtime
+            .lock()
+            .await
+            .engine
+            .clone()
+            .expect("B must be bound");
+        let ticket_a = engine_a.my_ticket();
+        let ticket_b = engine_b.my_ticket();
+        let peer_a = engine_a.endpoint_id().to_string();
+        let peer_b = engine_b.endpoint_id().to_string();
+        engine_a.add_peer_from_ticket(&ticket_b).expect("A pairs B");
+        engine_b.add_peer_from_ticket(&ticket_a).expect("B pairs A");
+
+        // Freshly paired, undecided: each side's snapshot lists the other as
+        // pending, and neither reports itself enrolled (no content key minted
+        // without a running account-refresh loop in this direct-pairing test).
+        let snapshot_a = device_a
+            .sync
+            .enrolment_status()
+            .await
+            .expect("A enrolment_status");
+        assert!(
+            snapshot_a.pending.iter().any(|p| p.peer_id == peer_b),
+            "A must list B as a pending enrolment after pairing"
+        );
+
+        // A confirms B: B must leave A's pending list.
+        device_a
+            .sync
+            .confirm_enrolment(peer_b.clone())
+            .await
+            .expect("A confirms B");
+        let snapshot_a = device_a
+            .sync
+            .enrolment_status()
+            .await
+            .expect("A enrolment_status after confirm");
+        assert!(
+            !snapshot_a.pending.iter().any(|p| p.peer_id == peer_b),
+            "B must no longer be pending on A after confirm_enrolment"
+        );
+
+        // B refuses A: A must leave B's pending list.
+        let snapshot_b = device_b
+            .sync
+            .enrolment_status()
+            .await
+            .expect("B enrolment_status");
+        assert!(
+            snapshot_b.pending.iter().any(|p| p.peer_id == peer_a),
+            "B must list A as a pending enrolment after pairing"
+        );
+        device_b
+            .sync
+            .refuse_enrolment(peer_a.clone())
+            .await
+            .expect("B refuses A");
+        let snapshot_b = device_b
+            .sync
+            .enrolment_status()
+            .await
+            .expect("B enrolment_status after refuse");
+        assert!(
+            !snapshot_b.pending.iter().any(|p| p.peer_id == peer_a),
+            "A must no longer be pending on B after refuse_enrolment"
         );
     }
 }

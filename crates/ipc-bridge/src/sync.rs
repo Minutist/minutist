@@ -27,10 +27,34 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use minutist_common::{AppResult, HostRef, MeetingId, SyncStatus};
+use minutist_common::{AppError, AppResult, HostRef, MeetingId, SyncStatus};
+use serde::{Deserialize, Serialize};
+use specta::Type;
 
 use crate::IpcState;
 use tauri::State;
+
+/// One peer the account directory has offered that has not yet been confirmed
+/// or refused, with the six-digit code to compare against that device's own
+/// screen. Mirrors `sync::PendingEnrolment` across the trait-seam boundary —
+/// plain strings only, so this crate never needs an `iroh` or crypto type
+/// (0054 gap 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PendingEnrolment {
+    pub peer_id: String,
+    pub safety_code: String,
+}
+
+/// The device-confirmation snapshot for the Settings → Sync pane (0054 gap 3).
+/// `self_enrolled == false` on its own is NOT a prompt — it also covers
+/// "waiting for another device to confirm this one," indistinguishable from
+/// "the account directory hasn't been polled yet." Only a non-empty `pending`
+/// list is ever a decision this device must make.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct EnrolmentSnapshot {
+    pub self_enrolled: bool,
+    pub pending: Vec<PendingEnrolment>,
+}
 
 /// The control surface `app-main` injects so the IPC commands can drive the sync
 /// engine without `ipc-bridge` depending on `sync`.
@@ -82,6 +106,25 @@ pub trait SyncControl: Send + Sync {
     /// for what each actually does). Never errors: a start failure is logged
     /// and reflected in [`Self::status`].
     async fn set_enabled(&self, enabled: bool) -> AppResult<()>;
+
+    /// The device-confirmation snapshot for the Settings → Sync pane (0054
+    /// gap 3). Never errors — an engine not yet bound reports
+    /// `self_enrolled: false, pending: []`, same spirit as [`Self::status`]
+    /// never erroring.
+    async fn enrolment_status(&self) -> AppResult<EnrolmentSnapshot>;
+
+    /// Record that the user confirmed `peer_id` is a device they own.
+    /// Records only — no dial. The account-refresh loop's existing
+    /// `deliver_pending_keys()` sweep (already running every poll) hands the
+    /// peer the content key on its own once it's reachable; this must NOT be
+    /// wired to the dialing `confirm_and_offer` engine method, which can hang
+    /// on a sleeping peer.
+    async fn confirm_enrolment(&self, peer_id: String) -> AppResult<()>;
+
+    /// Record that the user refused `peer_id` and drop it from the peer
+    /// directory. Does not revoke a key it already holds — nothing rotates
+    /// the account content key yet.
+    async fn refuse_enrolment(&self, peer_id: String) -> AppResult<()>;
 }
 
 /// The no-op sync control used by the free build and by a connected build with
@@ -121,6 +164,25 @@ impl SyncControl for DisabledSync {
         // No engine in this build — nothing to start or stop.
         Ok(())
     }
+
+    async fn enrolment_status(&self) -> AppResult<EnrolmentSnapshot> {
+        Ok(EnrolmentSnapshot {
+            self_enrolled: false,
+            pending: Vec::new(),
+        })
+    }
+
+    async fn confirm_enrolment(&self, _peer_id: String) -> AppResult<()> {
+        Err(AppError::Unsupported {
+            context: SYNC_UNAVAILABLE.to_string(),
+        })
+    }
+
+    async fn refuse_enrolment(&self, _peer_id: String) -> AppResult<()> {
+        Err(AppError::Unsupported {
+            context: SYNC_UNAVAILABLE.to_string(),
+        })
+    }
 }
 
 /// The default sync control: a [`DisabledSync`] behind an `Arc`. `app-main`
@@ -149,6 +211,29 @@ pub async fn sync_now(state: State<'_, IpcState>, meeting_id: MeetingId) -> AppR
     state.connected.sync.sync_now(meeting_id).await
 }
 
+/// The device-confirmation snapshot for the Settings → Sync pane (0054 gap 3).
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_enrolment_status(state: State<'_, IpcState>) -> AppResult<EnrolmentSnapshot> {
+    state.connected.sync.enrolment_status().await
+}
+
+/// Confirm a pending peer is a device the user owns. Records the decision;
+/// the account-refresh loop delivers the content key once the peer is
+/// reachable — this never dials.
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_confirm_enrolment(state: State<'_, IpcState>, peer_id: String) -> AppResult<()> {
+    state.connected.sync.confirm_enrolment(peer_id).await
+}
+
+/// Refuse a pending peer. Does not revoke a key it already holds.
+#[tauri::command]
+#[specta::specta]
+pub async fn sync_refuse_enrolment(state: State<'_, IpcState>, peer_id: String) -> AppResult<()> {
+    state.connected.sync.refuse_enrolment(peer_id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +249,26 @@ mod tests {
         ));
         assert!(s.delete_meeting_blobs(MeetingId::new()).await.is_ok());
         assert!(s.set_enabled(true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn disabled_sync_reports_empty_enrolment_and_rejects_decisions() {
+        let s = DisabledSync;
+        assert_eq!(
+            s.enrolment_status().await.unwrap(),
+            EnrolmentSnapshot {
+                self_enrolled: false,
+                pending: Vec::new(),
+            }
+        );
+        assert!(matches!(
+            s.confirm_enrolment("peer".to_string()).await,
+            Err(AppError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            s.refuse_enrolment("peer".to_string()).await,
+            Err(AppError::Unsupported { .. })
+        ));
     }
 
     #[tokio::test]

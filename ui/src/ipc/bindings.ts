@@ -2294,6 +2294,11 @@ autosave_interval_secs?: number;
  * drives summarisation. A non-empty value is a user override and wins over
  * the preset. The `summariser` forwards the effective prompt verbatim as the
  * `system` message when generating `summary.md`.
+ * 
+ * A persisted value that is byte-identical to a built-in preset prompt is
+ * dropped on load (see [`deserialize_summary_system_prompt`]) — it carries
+ * no user intent, and keeping it would silently pin summarisation to that
+ * text no matter which preset the picker shows.
  */
 summary_system_prompt?: string; 
 /**

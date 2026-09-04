@@ -103,8 +103,8 @@
 //! `[truncated]` marker on any trimmed part) if the full prompt would
 //! overflow `n_ctx` minus reserves for transcript, notes, and generation
 //! headroom — this crate has no `n_ctx` awareness of its own for that
-//! purpose beyond [`check_context_budget`], which validates prompt tokens
-//! plus `max_tokens` against `n_ctx` at generation time.
+//! purpose beyond [`fit_generation_budget`], which clamps the generation
+//! ceiling to the context left after the prompt at generation time.
 //!
 //! # Auxiliary generation surfaces
 //!
@@ -200,7 +200,10 @@ pub struct SummariserConfig {
     pub n_ctx: u32,
     /// Per-decode batch size — the chunked-prefill chunk size.
     pub n_batch: u32,
-    /// Hard cap on generated tokens for one summary.
+    /// Ceiling on generated tokens for one summary, clamped down at generation
+    /// time to whatever the context window leaves after the prompt (see
+    /// [`fit_generation_budget`]). Generation stops at the model's EOG token, so
+    /// this only bounds the longest possible output.
     pub max_tokens: usize,
     /// CPU threads for llama.cpp inference. Default: `(num_cpus / 2).min(8)`,
     /// min 1 — matching `asr-runtime`.
@@ -223,7 +226,11 @@ impl Default for SummariserConfig {
             // transcript + notes + prompt and bounds KV memory on-device.
             n_ctx: 32_768,
             n_batch: 512,
-            max_tokens: 2_048,
+            // The Detailed preset walks the whole meeting, so a dense hour needs
+            // far more than a headline summary's worth of tokens. Sized as a
+            // ceiling, not a target: generation stops at EOG, and a long prompt
+            // clamps this down to the free context.
+            max_tokens: 8_192,
             threads,
             n_gpu_layers: gpu_layers(),
         }
@@ -907,9 +914,9 @@ fn generate_with_config(
     // The prompt AND the tokens it will generate must both fit the context
     // window: generation grows the KV cache by one slot per token, so a
     // prompt that fits on its own can still overflow mid-generation. Reserve
-    // `max_tokens` of headroom up front rather than aborting partway and
+    // the generation headroom up front rather than aborting partway and
     // losing the output.
-    check_context_budget(tokens.len(), config.max_tokens, config.n_ctx)?;
+    let max_tokens = fit_generation_budget(tokens.len(), config.max_tokens, config.n_ctx)?;
 
     // --- Chunked prefill ---
     let plan = plan_prefill(tokens.len(), config.n_batch);
@@ -948,13 +955,8 @@ fn generate_with_config(
         &mut llama_ctx,
         &mut batch,
         n_past,
-        config.max_tokens,
-        |done| {
-            on_progress(SummariseProgress::Generate {
-                done,
-                max: config.max_tokens,
-            })
-        },
+        max_tokens,
+        |done| on_progress(SummariseProgress::Generate { done, max: max_tokens }),
     )?;
 
     Ok(text)
@@ -1256,31 +1258,39 @@ pub fn plan_prefill(prompt_len: usize, n_batch: u32) -> PrefillPlan {
 // Context-budget guard (pure, unit-tested)
 // ---------------------------------------------------------------------------
 
-/// Verify the prompt plus its generation headroom fit the context window.
+/// The generation headroom below which a prompt is rejected outright rather
+/// than generated into: a summary truncated to a couple of hundred tokens is
+/// worse than a clear error saying the meeting did not fit.
+const MIN_GENERATION_TOKENS: usize = 256;
+
+/// Resolve the generation budget for a prompt: the caller's ceiling, clamped to
+/// the context window's free space.
 ///
 /// The KV cache holds the prompt AND every generated token, so the budget is
-/// `prompt_tokens + max_tokens`. Checking only `prompt_tokens` (as a naïve
-/// guard does) lets a prompt in `(n_ctx - max_tokens, n_ctx)` pass, then
-/// overflow the KV cache part-way through generation — losing the whole
-/// summary. Requiring `prompt_tokens + max_tokens <= n_ctx` reserves room for
-/// the full generation up front.
+/// `prompt_tokens + max_tokens`. A prompt in `(n_ctx - max_tokens, n_ctx)`
+/// passes a naïve prompt-only guard and then overflows the cache part-way
+/// through generation, losing the whole summary. Rather than reserving a fixed
+/// ceiling and failing a long meeting that would otherwise summarise fine, the
+/// ceiling is clamped to what is actually free; only a prompt that leaves less
+/// than the caller's ceiling or [`MIN_GENERATION_TOKENS`] (whichever is
+/// smaller) is an error.
 ///
 /// Pure (no llama.cpp state) so the boundary is unit-tested without a model.
-/// The error carries the three quantities so the caller can see why it didn't
-/// fit. `usize` addition is saturating to stay total even with absurd inputs.
-fn check_context_budget(
+/// The error carries the quantities so the caller can see why it didn't fit.
+fn fit_generation_budget(
     prompt_tokens: usize,
     max_tokens: usize,
     n_ctx: u32,
-) -> Result<(), Error> {
-    let required = prompt_tokens.saturating_add(max_tokens);
-    if required > n_ctx as usize {
+) -> Result<usize, Error> {
+    let headroom = (n_ctx as usize).saturating_sub(prompt_tokens);
+    let floor = MIN_GENERATION_TOKENS.min(max_tokens);
+    if headroom < floor {
         return Err(Error::ContextOverflow(format!(
-            "prompt is {prompt_tokens} tokens and generation reserves {max_tokens} more \
-             ({required} total) but the context window is only {n_ctx}"
+            "prompt is {prompt_tokens} tokens and the context window is only {n_ctx}, \
+             leaving {headroom} for generation (at least {floor} needed)"
         )));
     }
-    Ok(())
+    Ok(max_tokens.min(headroom))
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,65 +1395,59 @@ mod tests {
     // Context-budget guard — pure, always runs, no model
     // -----------------------------------------------------------------------
 
-    /// Regression for the headroom bug: a prompt that fits the context window
-    /// on its own (`prompt < n_ctx`) but leaves no room for generation
-    /// (`prompt + max_tokens > n_ctx`) MUST be rejected. The old guard only
-    /// compared `prompt >= n_ctx`, so this case slipped through and overflowed
-    /// the KV cache mid-generation.
+    /// A prompt that fits the window on its own but leaves less than the
+    /// minimum useful generation room MUST be rejected, not generated into: the
+    /// KV cache holds the prompt AND every generated token, so the overflow
+    /// would otherwise land part-way through and lose the whole summary.
     #[test]
-    fn context_budget_rejects_prompt_that_starves_generation() {
-        // n_ctx = 1000, max_tokens = 100. A 950-token prompt is < n_ctx (passes
-        // the old guard) but 950 + 100 = 1050 > 1000, so it must now fail.
+    fn generation_budget_rejects_prompt_that_starves_generation() {
         let n_ctx = 1_000;
-        let max_tokens = 100;
         let prompt_tokens = 950;
-        assert!(prompt_tokens < n_ctx as usize, "precondition: old guard would pass");
+        assert!(prompt_tokens < n_ctx as usize, "precondition: the prompt itself fits");
 
-        let result = check_context_budget(prompt_tokens, max_tokens, n_ctx);
-        let err = result.expect_err("prompt that starves generation must be rejected");
+        let err = fit_generation_budget(prompt_tokens, 100, n_ctx)
+            .expect_err("prompt that starves generation must be rejected");
         match err {
             Error::ContextOverflow(msg) => {
                 assert!(msg.contains("950"), "error must report the prompt size: {msg}");
-                assert!(msg.contains("100"), "error must report the reserved headroom: {msg}");
                 assert!(msg.contains("1000"), "error must report the context window: {msg}");
             }
             other => panic!("expected ContextOverflow, got {other:?}"),
         }
     }
 
-    /// The exact boundary: `prompt + max_tokens == n_ctx` fits (the KV cache
-    /// holds exactly the prompt plus the full generation).
+    /// A long prompt under a generous ceiling generates into whatever the window
+    /// leaves rather than failing — the ceiling is a cap, not a reservation.
     #[test]
-    fn context_budget_accepts_exact_fit() {
-        assert!(check_context_budget(900, 100, 1_000).is_ok());
+    fn generation_budget_clamps_to_free_context() {
+        assert_eq!(fit_generation_budget(500, 8_192, 1_000).expect("fits"), 500);
     }
 
-    /// One token over the boundary fails.
+    /// With room to spare, the caller's ceiling is honoured unchanged.
     #[test]
-    fn context_budget_rejects_one_token_over() {
-        assert!(check_context_budget(901, 100, 1_000).is_err());
+    fn generation_budget_keeps_ceiling_when_context_allows() {
+        assert_eq!(fit_generation_budget(500, 100, 1_000).expect("fits"), 100);
     }
 
-    /// A comfortable prompt with headroom to spare passes.
+    /// The exact boundary: headroom equal to the ceiling fits.
     #[test]
-    fn context_budget_accepts_prompt_with_headroom() {
-        assert!(check_context_budget(500, 100, 1_000).is_ok());
+    fn generation_budget_accepts_exact_fit() {
+        assert_eq!(fit_generation_budget(900, 100, 1_000).expect("fits"), 100);
     }
 
-    /// Saturating addition keeps the guard total: an absurd `max_tokens` near
-    /// `usize::MAX` must reject (not panic on overflow) rather than wrap to a
-    /// small value that spuriously passes.
+    /// Saturating arithmetic keeps the guard total: an absurd prompt length must
+    /// reject rather than wrap to a small value that spuriously passes.
     #[test]
-    fn context_budget_saturates_on_overflow() {
-        assert!(check_context_budget(usize::MAX, usize::MAX, u32::MAX).is_err());
+    fn generation_budget_saturates_on_overflow() {
+        assert!(fit_generation_budget(usize::MAX, usize::MAX, u32::MAX).is_err());
     }
 
     /// The guard maps to `AppError::InvalidInput` (via `Error::ContextOverflow`)
     /// so the caller surfaces it as caller-input, never a panic.
     #[test]
-    fn context_budget_error_maps_to_invalid_input() {
+    fn generation_budget_error_maps_to_invalid_input() {
         use minutist_common::AppError;
-        let err = check_context_budget(950, 100, 1_000).unwrap_err();
+        let err = fit_generation_budget(950, 100, 1_000).unwrap_err();
         let app: AppError = err.into();
         assert!(matches!(app, AppError::InvalidInput { .. }));
     }

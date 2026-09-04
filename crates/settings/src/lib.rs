@@ -342,6 +342,36 @@ where
     }
 }
 
+/// Deserialize `summary_system_prompt`, dropping a value that is byte-identical
+/// (ignoring surrounding whitespace) to one of the built-in preset prompts.
+///
+/// The field predates the preset picker, and its old default was the text that
+/// is now `SummaryPreset::Default`. Stores written back then carry that string,
+/// and because an override beats the preset
+/// ([`Settings::effective_summary_prompt`]) they keep summarising with the
+/// concise preset however the picker is set. A value equal to a built-in prompt
+/// expresses no user choice, so it deserialises to empty and the preset drives.
+fn deserialize_summary_system_prompt<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    let trimmed = s.trim();
+    let is_builtin = [
+        SummaryPreset::Default,
+        SummaryPreset::FilterChitChat,
+        SummaryPreset::ActionItems,
+        SummaryPreset::Detailed,
+    ]
+    .into_iter()
+    .any(|preset| preset_prompt(preset) == trimmed);
+    if is_builtin {
+        Ok(String::new())
+    } else {
+        Ok(s)
+    }
+}
+
 /// Built-in summary prompt presets (Phase 9 — D4).
 ///
 /// Each preset maps to a built-in system prompt via [`preset_prompt`]. The
@@ -407,19 +437,30 @@ pub fn preset_prompt(preset: SummaryPreset) -> &'static str {
              not present in the transcript or notes."
         }
         SummaryPreset::Detailed => {
-            "You are a meeting-notes assistant. Produce a THOROUGH, DETAILED Markdown \
-             record of the meeting from the transcript and the user's notes — capture \
-             every substantive point, not a high-level overview. Skip only greetings, \
-             small-talk, and sign-off chit-chat. Structure it as: a brief `## Summary` \
-             (two to four sentences of context), then `## Discussion` with one `###` \
-             subsection per topic that captures the points raised, the reasoning behind \
-             them, and every question asked together with its answer; then `## Decisions` \
-             (a bulleted list of what was decided) and `## Action Items` (a bulleted list \
-             of follow-ups, naming the owner and any due date when stated). Within the \
-             discussion, prefer specific detail — names, numbers, figures, and concrete \
-             suggestions exactly as stated — over generic paraphrase. Omit any section \
-             that has no content. Be factual: include only what is present in the \
-             transcript or notes; do not invent information."
+            "You are a meeting-notes assistant. Produce a THOROUGH Markdown record of the \
+             meeting from the transcript and the user's notes. The reader must be able to \
+             learn everything that was discussed WITHOUT reading the transcript line by \
+             line, so do not compress the meeting into headlines: a long meeting needs a \
+             long record, and length is expected.\n\n\
+             Structure it as:\n\
+             - `## Summary` — three to six sentences: what the meeting was about, who was \
+             involved, and where it landed.\n\
+             - `## Discussion` — walk through the meeting IN THE ORDER IT HAPPENED, one \
+             `###` subsection per topic as it came up. Within each topic record what was \
+             said and by whom, the reasoning and any disagreement, every question together \
+             with the answer it got, the options weighed and why they were kept or \
+             dropped, and the specific names, numbers, figures, dates, tools and examples \
+             exactly as stated. Cover EVERY substantive topic — one that took a minute \
+             still gets its own paragraph. Do not merge unrelated topics together and do \
+             not drop one because it seems minor.\n\
+             - `## Decisions` — a bulleted list of what was decided.\n\
+             - `## Action Items` — a bulleted list of follow-ups, naming the owner and any \
+             due date when stated.\n\n\
+             Skip greetings, small-talk, scheduling chatter and sign-off pleasantries at \
+             the start and end, unless something substantive is said among them. Prefer \
+             specific detail over generic paraphrase. Be factual: include only what is \
+             present in the transcript or notes; never invent information. Omit any \
+             section that has no content."
         }
     }
 }
@@ -487,7 +528,12 @@ pub struct Settings {
     /// drives summarisation. A non-empty value is a user override and wins over
     /// the preset. The `summariser` forwards the effective prompt verbatim as the
     /// `system` message when generating `summary.md`.
-    #[serde(default)]
+    ///
+    /// A persisted value that is byte-identical to a built-in preset prompt is
+    /// dropped on load (see [`deserialize_summary_system_prompt`]) — it carries
+    /// no user intent, and keeping it would silently pin summarisation to that
+    /// text no matter which preset the picker shows.
+    #[serde(default, deserialize_with = "deserialize_summary_system_prompt")]
     pub summary_system_prompt: String,
 
     /// Selected LLM model for summarisation (FR-35).
@@ -1516,6 +1562,42 @@ mod tests {
         assert_ne!(prompts[0], prompts[1]);
         assert_ne!(prompts[0], prompts[2]);
         assert_ne!(prompts[0], prompts[3]);
+    }
+
+    #[test]
+    fn detailed_preset_asks_for_an_ordered_walk_through() {
+        // The point of the Detailed preset: a record the reader can use instead
+        // of the transcript, walked in meeting order, with the chit-chat cut.
+        let p = preset_prompt(SummaryPreset::Detailed);
+        assert!(p.contains("## Discussion"));
+        assert!(p.contains("IN THE ORDER IT HAPPENED"));
+        assert!(p.to_lowercase().contains("small-talk"));
+        assert!(p.contains("WITHOUT reading the transcript"));
+    }
+
+    #[test]
+    fn persisted_builtin_prompt_is_not_treated_as_an_override() {
+        // A store written before the preset picker existed carries the old
+        // default prompt (now `SummaryPreset::Default`) in the override field;
+        // it must not pin summarisation to the concise preset.
+        let json = format!(
+            r#"{{"summary_system_prompt":{},"summary_preset":"detailed"}}"#,
+            serde_json::to_string(preset_prompt(SummaryPreset::Default)).expect("encode")
+        );
+        let restored: Settings = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(restored.summary_system_prompt, "");
+        assert_eq!(
+            restored.effective_summary_prompt(),
+            preset_prompt(SummaryPreset::Detailed)
+        );
+    }
+
+    #[test]
+    fn a_genuine_custom_prompt_survives_deserialisation() {
+        let json = r#"{"summary_system_prompt":"Bullet points only.","summary_preset":"detailed"}"#;
+        let restored: Settings = serde_json::from_str(json).expect("deserialise");
+        assert_eq!(restored.summary_system_prompt, "Bullet points only.");
+        assert_eq!(restored.effective_summary_prompt(), "Bullet points only.");
     }
 
     #[test]

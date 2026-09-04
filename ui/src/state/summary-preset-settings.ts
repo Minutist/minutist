@@ -4,10 +4,13 @@
  * Two related fields drive the effective summary prompt:
  *
  *   - `settings.summary_preset` — a `SummaryPreset` enum selecting a built-in
- *     prompt (the four presets). Defaults to `"default"` (the prior behaviour).
+ *     prompt (the four presets). Defaults to `"detailed"` (the app default — a
+ *     full-detail record of the meeting).
  *   - `settings.summary_system_prompt` — an OPTIONAL custom override. Empty (the
  *     common case) means "use the selected preset"; a non-empty value wins over
- *     the preset (the backend's `Settings::effective_summary_prompt`).
+ *     the preset (the backend's `Settings::effective_summary_prompt`). A stored
+ *     value that matches a built-in preset prompt verbatim is dropped on load by
+ *     the `settings` crate, so it never silently pins the preset picker.
  *
  * Both fields are owned by the `settings` crate and are first-class members of
  * the generated `Settings` type (the Phase-9 backend JOIN regenerated
@@ -23,26 +26,26 @@ export const SUMMARY_PRESET_LABELS: Record<SummaryPreset, string> = {
   default: "Structured (Summary / Decisions / Actions)",
   filter_chit_chat: "Structured, skip chit-chat",
   action_items: "Action items + owners",
-  detailed: "Detailed, sectioned",
+  detailed: "Detailed walkthrough (default)",
 };
 
-/** The presets in display order (mirrors the wire enum order). */
+/** The presets in display order — the default (Detailed) leads the picker. */
 export const SUMMARY_PRESETS: SummaryPreset[] = [
+  "detailed",
   "default",
   "filter_chit_chat",
   "action_items",
-  "detailed",
 ];
 
 /**
  * Read the selected summary preset from a settings snapshot.
  *
- * Defaults to `"default"` (the schema default) when the field is absent (an
+ * Defaults to `"detailed"` (the schema default) when the field is absent (an
  * older store written before it existed) or the snapshot is `null`.
  */
 export function readSummaryPreset(settings: Settings | null): SummaryPreset {
-  if (settings === null) return "default";
-  return settings.summary_preset ?? "default";
+  if (settings === null) return "detailed";
+  return settings.summary_preset ?? "detailed";
 }
 
 /**

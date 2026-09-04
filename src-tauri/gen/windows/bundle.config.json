@@ -1,6 +1,7 @@
 {
-  "publisher": "CN=REPLACE_WITH_PARTNER_CENTER_PUBLISHER_ID",
-  "publisherDisplayName": "Minutist",
+  "identifier": "AndrewLeech.Minutist",
+  "publisher": "CN=45905A53-1C10-4D0D-804D-8E5A2A5A40EA",
+  "publisherDisplayName": "Andrew Leech",
   "capabilities": {
     "general": [
       "internetClient"

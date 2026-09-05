@@ -8354,6 +8354,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "settings",
  "thiserror 1.0.69",
  "tracing",
  "tracing-subscriber",

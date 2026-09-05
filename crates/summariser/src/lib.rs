@@ -208,6 +208,20 @@ pub struct SummariserConfig {
     /// CPU threads for llama.cpp inference. Default: `(num_cpus / 2).min(8)`,
     /// min 1 — matching `asr-runtime`.
     pub threads: i32,
+    /// Text appended to the rendered prompt, after the assistant-turn opener —
+    /// the standard llama.cpp "assistant prefill" technique: whatever is put
+    /// here is treated as the start of the model's own reply.
+    ///
+    /// Empty by default (no prefill), which is byte-identical to the prior
+    /// behaviour. Its purpose is hybrid reasoning models: Qwen3.5's chat
+    /// template emits a pre-closed `<think>\n\n</think>` block to signal
+    /// non-thinking mode, but `llama_chat_apply_template` is the legacy
+    /// substring-matching renderer, not Jinja — it recognises the template as
+    /// ChatML and drops that logic, so the model is free to open a `<think>`
+    /// block and spend the whole generation budget inside it. Prefilling the
+    /// closed block restores the intended non-thinking mode.
+    pub assistant_prefill: String,
+
     /// Number of model layers to offload to the GPU.
     ///
     /// Default is the compile-time [`gpu_layers`] ceiling (`u32::MAX` in a
@@ -232,6 +246,7 @@ impl Default for SummariserConfig {
             // clamps this down to the free context.
             max_tokens: 8_192,
             threads,
+            assistant_prefill: String::new(),
             n_gpu_layers: gpu_layers(),
         }
     }
@@ -786,8 +801,9 @@ impl LlamaSummariser {
         let user_msg = LlamaChatMessage::new("user".to_string(), combined.clone())
             .map_err(|e| Error::Template(format!("user message: {e}")))?;
 
+        let prefill = self.config.assistant_prefill.as_str();
         match self.model.apply_chat_template(&template, &[user_msg], true) {
-            Ok(prompt) => Ok(prompt),
+            Ok(prompt) => Ok(format!("{prompt}{prefill}")),
             Err(e) => {
                 // The bundled llama.cpp cannot RENDER some newer chat templates
                 // (Gemma 4 postdates the vendored build) — `apply_chat_template`
@@ -802,7 +818,7 @@ impl LlamaSummariser {
                     target: "summariser",
                     "apply_chat_template failed ({e}); using model-probed turn-format fallback"
                 );
-                Ok(model_turn_prompt(&self.model, &combined))
+                Ok(format!("{}{prefill}", model_turn_prompt(&self.model, &combined)))
             }
         }
     }

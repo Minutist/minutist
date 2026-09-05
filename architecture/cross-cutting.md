@@ -616,6 +616,42 @@ chunked-prefill.
 `asr-runtime` is not affected: `mtmd_helper_eval_chunks` performs the
 chunking internally for audio-bearing prompts.
 
+## Summarisation decoding policy
+
+Three settings on `SummariserConfig` are decisions, not defaults to tune
+casually. Each was measured on two real meetings (30 min / 5.4k prompt tokens
+and 1 h / 19.5k) against fact-coverage probes; see
+`planning/research/summariser-model-bakeoff-2026-09-05.md` for the numbers.
+
+**Sampling is greedy.** `Sampling::Greedy` (argmax) is the default and what the
+bundled model ships with. Every stochastic alternative tested LOWERED fact
+coverage: the model card's own top-p/top-k row cost ~1 probe on the dense
+meeting, and Mirostat v2 was far worse. `Sampling::TopPK` and
+`Sampling::MirostatV2` exist because greedy is not universally safe — a model
+whose training assumes stochastic decoding can repeat one sentence to the token
+cap — but they are a cure for degeneration, not a quality lever. A candidate
+model that loops under argmax is a model that will loop for users: treat
+"survives greedy" as a gate when evaluating any replacement.
+
+**Reasoning/thinking is OFF.** Summarisation compresses a source already fully
+in context; it is not a reasoning task, and on-device generation is a few tokens
+per second. A hybrid reasoning model left in thinking mode spent an entire
+8192-token budget inside `<think>` and returned nothing.
+`SummariserConfig::assistant_prefill` forces non-thinking by prefilling the
+closed block, because `llama_chat_apply_template` is the legacy substring
+renderer rather than Jinja and therefore drops the template's own
+`enable_thinking` logic (the supported fix is the oaicompat path — see
+`planning/DESIGN_llama-cpp-2-oaicompat-restore.md`).
+
+**The K/V cache stays `f16`.** Quantising it buys context headroom at the cost
+of summary quality; `Q5_1` is the floor if that trade is ever taken, never
+`Q4_*`.
+
+Binding on `summariser`, and on anyone selecting a bundled LLM: prefer
+quantisation-AWARE-trained weights over post-training quants of the same model.
+Measured on the shipped model, QAT `q4_0` beat `Q4_K_M` by 7 probes of 37 at a
+smaller file size, and on the E2B variant QAT `q4_0` beat `Q6_K` outright.
+
 ## llama.cpp build + version policy
 
 Both `asr-runtime` (mtmd audio) and `summariser` (text) drive llama.cpp

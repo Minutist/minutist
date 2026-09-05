@@ -5,6 +5,10 @@
 //!
 //! `sampling` is one of `greedy` (default), `qwen` (the Qwen3.5 non-thinking
 //! card: temp 0.7 / top_p 0.8 / top_k 20 / presence 1.5) or `mirostat`.
+//! A 7th argument names a file whose contents are appended to the preset
+//! prompt, for testing prompt wording without touching the preset; an 8th
+//! overrides `max_tokens` (a reasoning model needs far more than a summary's
+//! worth of budget).
 //!
 //! `nothink` prefills Qwen's closed `<think></think>` block so a hybrid
 //! reasoning model answers directly instead of reasoning to the token cap.
@@ -73,6 +77,10 @@ fn main() {
         threads,
         sampling,
         assistant_prefill,
+        max_tokens: args
+            .get(8)
+            .map(|s| s.parse().unwrap())
+            .unwrap_or_else(|| SummariserConfig::default().max_tokens),
         ..SummariserConfig::default()
     };
     eprintln!(
@@ -90,8 +98,12 @@ fn main() {
     let mut prefill_done_at = None;
     let mut generated = 0usize;
     let mut hit_cap = false;
+    let mut system_prompt = preset_prompt(preset).to_string();
+    if let Some(path) = args.get(7).filter(|p| p.as_str() != "none") {
+        system_prompt.push_str(&std::fs::read_to_string(path).unwrap());
+    }
     let out = s
-        .summarise_with_progress(&segments, &[], "", preset_prompt(preset), &mut |p| match p {
+        .summarise_with_progress(&segments, &[], "", &system_prompt, &mut |p| match p {
             SummariseProgress::Prefill { done, total } => {
                 prompt_tokens = total;
                 if done == total {

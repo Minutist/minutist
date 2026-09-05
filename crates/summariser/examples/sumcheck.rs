@@ -4,7 +4,8 @@
 //! usage: sumcheck <model.gguf> <transcript.json> <preset> [threads] [nothink] [sampling]
 //!
 //! `sampling` is one of `greedy` (default), `qwen` (the Qwen3.5 non-thinking
-//! card: temp 0.7 / top_p 0.8 / top_k 20 / presence 1.5) or `mirostat`.
+//! card: temp 0.7 / top_p 0.8 / top_k 20 / presence 1.5), `lowtemp`
+//! (temp 0.2 / top_p 0.9 / min_p 0.02 / presence 0) or `mirostat`.
 //! A 7th argument names a file whose contents are appended to the preset
 //! prompt, for testing prompt wording without touching the preset; an 8th
 //! overrides `max_tokens` (a reasoning model needs far more than a summary's
@@ -32,6 +33,23 @@ fn main() {
         other => panic!("unknown preset {other}"),
     };
     let threads: i32 = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(8);
+
+    // `dumpprompt` mode: print the exact system prompt + rendered transcript
+    // this harness would send, without loading a model. Used to drive a remote
+    // endpoint with byte-identical content.
+    if args[1] == "dumpprompt" {
+        let segments: Vec<Segment> =
+            serde_json::from_str(&std::fs::read_to_string(&args[2]).unwrap()).unwrap();
+        let mut system_prompt = preset_prompt(preset).to_string();
+        if let Some(path) = args.get(7).filter(|p| p.as_str() != "none") {
+            system_prompt.push_str(&std::fs::read_to_string(path).unwrap());
+        }
+        print!(
+            "{system_prompt}\n\n{}",
+            summariser::render_user_content(&segments, &[], "")
+        );
+        return;
+    }
 
     // `dumptemplate` mode: load the model, print its baked-in chat template, exit.
     // Used to work out how a model gates its reasoning mode.
@@ -61,13 +79,27 @@ fn main() {
     };
     let sampling = match args.get(6).map(String::as_str).unwrap_or("greedy") {
         "greedy" => Sampling::Greedy,
+        // The Qwen card's non-thinking row, presence penalty included.
         "qwen" => Sampling::TopPK {
             temperature: 0.7,
             top_p: 0.8,
             top_k: 20,
+            min_p: 0.0,
             penalty_last_n: 256,
             penalty_repeat: 1.0,
             penalty_present: 1.5,
+            seed: 1234,
+        },
+        // Low temperature WITHOUT the presence penalty, to separate the two
+        // effects (titan-router's grid).
+        "lowtemp" => Sampling::TopPK {
+            temperature: 0.2,
+            top_p: 0.9,
+            top_k: 20,
+            min_p: 0.02,
+            penalty_last_n: 256,
+            penalty_repeat: 1.0,
+            penalty_present: 0.0,
             seed: 1234,
         },
         "mirostat" => Sampling::MirostatV2 { tau: 5.0, eta: 0.1, seed: 1234 },

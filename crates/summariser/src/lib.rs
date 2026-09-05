@@ -216,11 +216,17 @@ pub enum Sampling {
         top_p: f32,
         /// Keep only the k most likely tokens (0 disables).
         top_k: i32,
+        /// Floor on a token's probability relative to the most likely one
+        /// (0.0 disables).
+        min_p: f32,
         /// How many recent tokens the penalties consider (0 disables).
         penalty_last_n: i32,
         /// Repetition penalty; 1.0 disables.
         penalty_repeat: f32,
-        /// Presence penalty; 0.0 disables.
+        /// Presence penalty; 0.0 disables. Note this suppresses re-mentioning a
+        /// token already emitted, so on a fact-dense summary it costs coverage of
+        /// repeated names, figures and entities — it is an anti-repetition-loop
+        /// knob, not a faithfulness one.
         penalty_present: f32,
         /// RNG seed, so a run is reproducible.
         seed: u32,
@@ -246,6 +252,7 @@ impl Sampling {
                 temperature,
                 top_p,
                 top_k,
+                min_p,
                 penalty_last_n,
                 penalty_repeat,
                 penalty_present,
@@ -254,6 +261,7 @@ impl Sampling {
                 LlamaSampler::penalties(penalty_last_n, penalty_repeat, 0.0, penalty_present),
                 LlamaSampler::top_k(top_k),
                 LlamaSampler::top_p(top_p, 1),
+                LlamaSampler::min_p(min_p, 1),
                 LlamaSampler::temp(temperature),
                 LlamaSampler::dist(seed),
             ]),
@@ -1153,20 +1161,7 @@ fn detect_model_turn_markers(model: &LlamaModel) -> (&'static str, &'static str)
     }
     ("<start_of_turn>", "<end_of_turn>")
 }
-
-/// Render the transcript + notes into the single `user` message body (#70).
-///
-/// When at least one note paragraph is anchored to the recording clock, the
-/// transcript and the anchored notes are merged into ONE chronological timeline,
-/// each line prefixed with its `[m:ss]` timestamp, so the model sees each note
-/// beside what was being said when it was written ("woven in at the time").
-/// Un-anchored notes (and the prior `# Notes` block) follow the timeline.
-///
-/// When NO note is anchored — the meeting was recorded without live note-taking,
-/// or notes were typed while idle / imported — the transcript renders WITHOUT
-/// per-line timestamps (the prior format), so the common case spends no extra
-/// context tokens and the no-notes prompt is byte-for-byte unchanged.
-fn render_user_content(
+pub fn render_user_content(
     transcript: &[Segment],
     notes: &[NoteBlock],
     attachments_markdown: &str,

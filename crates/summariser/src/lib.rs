@@ -194,6 +194,76 @@ pub enum SummariseProgress {
 
 /// Runtime knobs for the summariser. Defaults follow the cross-cutting
 /// chunked-prefill rule (`n_batch` is the per-decode chunk size).
+/// Token-selection strategy for generation.
+///
+/// Greedy (argmax) is the default and is what the bundled Gemma ships with: it
+/// is deterministic and, for that model, well behaved. It is NOT universally
+/// safe — a model whose training assumes stochastic decoding can fall into a
+/// repetition loop under argmax and emit the same sentence until the token cap.
+/// The other variants exist for those models.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sampling {
+    /// Always take the most likely token. Deterministic.
+    Greedy,
+    /// Truncation sampling: `top_k` -> `top_p` -> `temp` -> distribution, with a
+    /// repetition/presence penalty applied first. The shape most model cards
+    /// publish (e.g. Qwen3.5 non-thinking: temp 0.7, top_p 0.8, top_k 20,
+    /// presence_penalty 1.5).
+    TopPK {
+        /// Softmax temperature. Higher is more random.
+        temperature: f32,
+        /// Nucleus-sampling mass to keep.
+        top_p: f32,
+        /// Keep only the k most likely tokens (0 disables).
+        top_k: i32,
+        /// How many recent tokens the penalties consider (0 disables).
+        penalty_last_n: i32,
+        /// Repetition penalty; 1.0 disables.
+        penalty_repeat: f32,
+        /// Presence penalty; 0.0 disables.
+        penalty_present: f32,
+        /// RNG seed, so a run is reproducible.
+        seed: u32,
+    },
+    /// Mirostat v2: targets a constant output perplexity instead of truncating
+    /// the tail, which keeps long generations from drifting into repetition.
+    MirostatV2 {
+        /// Target cross-entropy (surprise).
+        tau: f32,
+        /// Learning rate for the feedback loop.
+        eta: f32,
+        /// RNG seed.
+        seed: u32,
+    },
+}
+
+impl Sampling {
+    /// Build the llama.cpp sampler chain this strategy describes.
+    fn chain(&self) -> LlamaSampler {
+        match *self {
+            Sampling::Greedy => LlamaSampler::chain_simple([LlamaSampler::greedy()]),
+            Sampling::TopPK {
+                temperature,
+                top_p,
+                top_k,
+                penalty_last_n,
+                penalty_repeat,
+                penalty_present,
+                seed,
+            } => LlamaSampler::chain_simple([
+                LlamaSampler::penalties(penalty_last_n, penalty_repeat, 0.0, penalty_present),
+                LlamaSampler::top_k(top_k),
+                LlamaSampler::top_p(top_p, 1),
+                LlamaSampler::temp(temperature),
+                LlamaSampler::dist(seed),
+            ]),
+            Sampling::MirostatV2 { tau, eta, seed } => {
+                LlamaSampler::chain_simple([LlamaSampler::mirostat_v2(seed, tau, eta)])
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SummariserConfig {
     /// Context window to allocate, in tokens.
@@ -208,6 +278,11 @@ pub struct SummariserConfig {
     /// CPU threads for llama.cpp inference. Default: `(num_cpus / 2).min(8)`,
     /// min 1 — matching `asr-runtime`.
     pub threads: i32,
+    /// How tokens are picked during generation. Defaults to [`Sampling::Greedy`]
+    /// (argmax), which is what the bundled Gemma has always used and is
+    /// reproducible run to run.
+    pub sampling: Sampling,
+
     /// Text appended to the rendered prompt, after the assistant-turn opener —
     /// the standard llama.cpp "assistant prefill" technique: whatever is put
     /// here is treated as the start of the model's own reply.
@@ -246,6 +321,7 @@ impl Default for SummariserConfig {
             // clamps this down to the free context.
             max_tokens: 8_192,
             threads,
+            sampling: Sampling::Greedy,
             assistant_prefill: String::new(),
             n_gpu_layers: gpu_layers(),
         }
@@ -747,6 +823,7 @@ impl LlamaSummariser {
             &mut batch,
             n_past,
             self.config.max_tokens,
+            &self.config.sampling,
             |_done| {},
         )?;
 
@@ -975,14 +1052,16 @@ fn generate_with_config(
         &mut batch,
         n_past,
         max_tokens,
+        &config.sampling,
         |done| on_progress(SummariseProgress::Generate { done, max: max_tokens }),
     )?;
 
     Ok(text)
 }
 
-/// Greedily decode from an already-prefilled context until an EOG token or
-/// `max_tokens` is reached, appending each detokenised piece.
+/// Decode from an already-prefilled context until an EOG token or `max_tokens`
+/// is reached, appending each detokenised piece. `sampling` selects the token
+/// at each step (argmax by default).
 ///
 /// `n_past` is the KV-cache position immediately after prefill; `batch` is
 /// reused (cleared each iteration) rather than reallocated per token.
@@ -1000,9 +1079,10 @@ fn greedy_decode(
     batch: &mut LlamaBatch,
     mut n_past: i32,
     max_tokens: usize,
+    sampling: &Sampling,
     mut on_token: impl FnMut(usize),
 ) -> Result<String, Error> {
-    let mut sampler = LlamaSampler::chain_simple([LlamaSampler::greedy()]);
+    let mut sampler = sampling.chain();
     let mut decoder = UTF_8.new_decoder();
     let mut text = String::new();
 

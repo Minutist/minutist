@@ -1,7 +1,10 @@
 //! Throwaway bake-off harness: summarise a real `transcript.json` with a chosen
 //! model + preset, reporting prefill / generation timings.
 //!
-//! usage: sumcheck <model.gguf> <transcript.json> <preset> [threads] [nothink]
+//! usage: sumcheck <model.gguf> <transcript.json> <preset> [threads] [nothink] [sampling]
+//!
+//! `sampling` is one of `greedy` (default), `qwen` (the Qwen3.5 non-thinking
+//! card: temp 0.7 / top_p 0.8 / top_k 20 / presence 1.5) or `mirostat`.
 //!
 //! `nothink` prefills Qwen's closed `<think></think>` block so a hybrid
 //! reasoning model answers directly instead of reasoning to the token cap.
@@ -9,7 +12,7 @@ use llama_cpp_2::context::params::LlamaContextParams;
 use minutist_common::Segment;
 use settings::{preset_prompt, SummaryPreset};
 use std::time::Instant;
-use summariser::{LlamaSummariser, SummariseProgress, SummariserConfig};
+use summariser::{LlamaSummariser, Sampling, SummariseProgress, SummariserConfig};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -52,14 +55,30 @@ fn main() {
     } else {
         String::new()
     };
+    let sampling = match args.get(6).map(String::as_str).unwrap_or("greedy") {
+        "greedy" => Sampling::Greedy,
+        "qwen" => Sampling::TopPK {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            penalty_last_n: 256,
+            penalty_repeat: 1.0,
+            penalty_present: 1.5,
+            seed: 1234,
+        },
+        "mirostat" => Sampling::MirostatV2 { tau: 5.0, eta: 0.1, seed: 1234 },
+        other => panic!("unknown sampling {other}"),
+    };
     let config = SummariserConfig {
         threads,
+        sampling,
         assistant_prefill,
         ..SummariserConfig::default()
     };
     eprintln!(
-        "STAT model={} n_ctx={} max_tokens={} threads={} prefill={:?}",
-        args[1], config.n_ctx, config.max_tokens, config.threads, config.assistant_prefill
+        "STAT model={} n_ctx={} max_tokens={} threads={} prefill={:?} sampling={:?}",
+        args[1], config.n_ctx, config.max_tokens, config.threads, config.assistant_prefill,
+        config.sampling
     );
 
     let t_load = Instant::now();

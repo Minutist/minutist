@@ -106,6 +106,13 @@ const FLUSH_MIN_SECS: f32 = 3.0;
 // on the 890M under Vulkan it transcribes 60 s in one call with no repetition
 // and a constant word rate, so the ceiling is set for live-transcript latency
 // rather than for the model.
+//
+// Replayed over the evaluation corpus, the choice is between two values (VAD
+// segments are ~10 s, so the curve steps): 20 s leaves 34.5% of force-split
+// cuts on a batch edge at a p95 batch of 22.4 s, and 30 s leaves 16.5% at a p95
+// of 31.7 s. Median batch length is ~10 s either way, so the cost falls only on
+// unbroken speech, where the speaker has not finished the sentence anyway.
+// Lower this to 20.0 if the live transcript pane feels laggy on dense meetings.
 const MAX_FLUSH_SECS: f32 = 30.0;
 const LATENCY_WINDOW_SECS: f32 = 2.0;
 const MAX_GAP_MS: u64 = 3000;

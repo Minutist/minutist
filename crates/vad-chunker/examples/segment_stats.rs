@@ -108,4 +108,10 @@ fn main() {
     for t in &forced {
         println!("  {t}");
     }
+
+    // Every segment, for offline analysis of what a different cap would change.
+    println!("segments (start_ms end_ms):");
+    for (a, b) in &segments {
+        println!("  SEG {a} {b}");
+    }
 }

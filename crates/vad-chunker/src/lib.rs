@@ -203,6 +203,15 @@ pub enum VadEvent {
         /// 16 kHz mono f32 samples for the entire segment (including pre-roll
         /// and up to the last voiced frame, hangover silence trimmed).
         samples: Vec<f32>,
+        /// True when the segment ended at `max_segment_ms` rather than at a
+        /// genuine end of speech, so the next segment starts at exactly
+        /// `end_ms` with no gap and the speech runs across the boundary.
+        ///
+        /// A consumer that batches segments must not treat such a boundary as a
+        /// safe place to cut: a word spanning it is handed to the ASR as two
+        /// acoustic halves and is deleted at roughly twice the base rate
+        /// (issue 0074).
+        continues: bool,
     },
 }
 
@@ -519,6 +528,7 @@ impl VadChunker {
                 start_ms: seg.start_ms,
                 end_ms: seg.last_voice_end_ms,
                 samples: seg.samples,
+                continues: false,
             });
         }
 
@@ -655,6 +665,7 @@ impl VadChunker {
                             start_ms: seg.start_ms,
                             end_ms: seg.last_voice_end_ms,
                             samples: seg.samples,
+                            continues: true,
                         });
                         self.current_segment = Some(InProgressSegment {
                             start_ms: frame_end_ms,
@@ -697,6 +708,7 @@ impl VadChunker {
                         start_ms: seg.start_ms,
                         end_ms: seg.last_voice_end_ms,
                         samples: seg.samples,
+                        continues: false,
                     });
                 }
             }

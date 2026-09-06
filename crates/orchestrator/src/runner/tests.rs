@@ -107,11 +107,11 @@ fn accumulator_zero_pads_gap_between_two_segments() {
 
     // Segment 1: 0 – 1000 ms (1 s).
     let seg1_samples = vec![0.5f32; ms_to_samples(1000)];
-    acc.append(0, 1000, &seg1_samples, None);
+    acc.append(0, 1000, &seg1_samples, None, false);
 
     // Segment 2: 2000 – 3000 ms (1 s). Gap = 1000 ms.
     let seg2_samples = vec![0.5f32; ms_to_samples(1000)];
-    acc.append(2000, 3000, &seg2_samples, None);
+    acc.append(2000, 3000, &seg2_samples, None, false);
 
     // Expected buffer: 3 s = 48_000 samples.
     let expected_len = ms_to_samples(3000);
@@ -144,11 +144,11 @@ fn accumulator_caps_large_gap_at_max_gap_ms() {
     let mut acc = Accumulator::new();
 
     let seg1 = vec![0.5f32; ms_to_samples(1000)];
-    acc.append(0, 1000, &seg1, None);
+    acc.append(0, 1000, &seg1, None, false);
 
     // Segment 2 starts at 6000 ms — gap is 5000 ms, exceeds MAX_GAP_MS=3000 ms.
     let seg2 = vec![0.5f32; ms_to_samples(1000)];
-    acc.append(6000, 7000, &seg2, None);
+    acc.append(6000, 7000, &seg2, None, false);
 
     // Buffer should be: 1 s speech + 3 s capped silence + 1 s speech = 5 s.
     let expected_len = ms_to_samples(1000) + ms_to_samples(MAX_GAP_MS) + ms_to_samples(1000);
@@ -173,7 +173,7 @@ fn accumulator_flush_triggers_on_size() {
 
     let mut under = Accumulator::new();
     let s = vec![0.0f32; ms_to_samples(flush_ms.saturating_sub(500))];
-    under.append(0, flush_ms.saturating_sub(500), &s, None);
+    under.append(0, flush_ms.saturating_sub(500), &s, None, false);
     assert!(
         under.duration_secs() < FLUSH_MIN_SECS,
         "sub-threshold buffer ({} s) should NOT trigger a size flush",
@@ -182,7 +182,7 @@ fn accumulator_flush_triggers_on_size() {
 
     let mut over = Accumulator::new();
     let s = vec![0.0f32; ms_to_samples(flush_ms + 1000)];
-    over.append(0, flush_ms + 1000, &s, None);
+    over.append(0, flush_ms + 1000, &s, None, false);
     assert!(
         over.duration_secs() >= FLUSH_MIN_SECS,
         "over-threshold buffer ({} s) must trigger a size flush at {} s",
@@ -205,7 +205,7 @@ fn accumulator_flush_triggers_on_size() {
 fn accumulator_flush_triggers_on_latency() {
     let mut acc = Accumulator::new();
     let seg = vec![0.0f32; ms_to_samples(1000)]; // 1 s — below flush_min
-    acc.append(0, 1000, &seg, None);
+    acc.append(0, 1000, &seg, None, false);
 
     // Simulate elapsed time comfortably beyond the latency window.
     acc.last_vad_end_at =
@@ -339,9 +339,9 @@ fn proportional_allocation_mixed_labels_preserved() {
 fn accumulator_carries_speaker_ids_in_lockstep_and_drains() {
     let mut acc = Accumulator::new();
     let s = vec![0.5f32; ms_to_samples(500)];
-    acc.append(0, 500, &s, Some("A".to_string()));
-    acc.append(500, 1000, &s, None);
-    acc.append(1000, 1500, &s, Some("B".to_string()));
+    acc.append(0, 500, &s, Some("A".to_string()), false);
+    acc.append(500, 1000, &s, None, false);
+    acc.append(1000, 1500, &s, Some("B".to_string()), false);
 
     assert_eq!(
         acc.speaker_ids.len(),
@@ -368,9 +368,9 @@ fn accumulator_carries_speaker_ids_in_lockstep_and_drains() {
 fn accumulator_gap_cap_preserves_label_correspondence() {
     let mut acc = Accumulator::new();
     let seg = vec![0.5f32; ms_to_samples(1000)];
-    acc.append(0, 1000, &seg, Some("A".to_string()));
+    acc.append(0, 1000, &seg, Some("A".to_string()), false);
     // 5 s gap → capped at MAX_GAP_MS; label still rides segment 2.
-    acc.append(6000, 7000, &seg, Some("B".to_string()));
+    acc.append(6000, 7000, &seg, Some("B".to_string()), false);
 
     let (_samples, vad_segments, speaker_ids) = acc.drain();
     assert_eq!(speaker_ids.len(), vad_segments.len());
@@ -974,4 +974,70 @@ fn embedding_model_resolution_predicate_is_identical_for_offline_and_online() {
         DIARIZE_EMB_MODEL_ID, "3dspeaker-campplus-zh-en-advanced",
         "DIARIZE_EMB_MODEL_ID must not diverge between offline and online paths"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Force-split continuations are not flushed apart
+// ---------------------------------------------------------------------------
+
+/// A segment the VAD force-split must not trigger a size flush: its
+/// continuation abuts it, and cutting the ASR batch there hands the model two
+/// acoustic halves of the word spanning the join (issue 0074).
+#[test]
+fn accumulator_defers_size_flush_across_a_force_split() {
+    let mut acc = Accumulator::new();
+
+    // 10 s force-split segment: over FLUSH_MIN_SECS, but the speech continues.
+    let seg = vec![0.5f32; ms_to_samples(10_000)];
+    acc.append(0, 10_000, &seg, None, true);
+    assert!(
+        !acc.should_size_flush(),
+        "a force-split segment must not trigger a size flush at {} s",
+        acc.duration_secs()
+    );
+
+    // The continuation ends at a genuine end of speech, so now it may flush.
+    let cont = vec![0.5f32; ms_to_samples(4_000)];
+    acc.append(10_000, 14_000, &cont, None, false);
+    assert!(
+        acc.should_size_flush(),
+        "a genuine segment end past FLUSH_MIN_SECS must flush"
+    );
+}
+
+/// The deferral yields at MAX_FLUSH_SECS so an unbroken monologue, which
+/// force-splits every `max_segment_ms`, cannot grow the batch without limit.
+#[test]
+fn accumulator_force_split_deferral_yields_at_the_ceiling() {
+    let mut acc = Accumulator::new();
+    let seg = vec![0.5f32; ms_to_samples(10_000)];
+
+    acc.append(0, 10_000, &seg, None, true);
+    acc.append(10_000, 20_000, &seg, None, true);
+    assert!(!acc.should_size_flush(), "20 s is still under the ceiling");
+
+    acc.append(20_000, 30_000, &seg, None, true);
+    assert!(
+        acc.should_size_flush(),
+        "the buffer reached {} s and must flush despite the continuation",
+        acc.duration_secs()
+    );
+
+    // Draining clears the deferral so the next batch starts clean.
+    let _ = acc.drain();
+    let short = vec![0.5f32; ms_to_samples(4_000)];
+    acc.append(30_000, 34_000, &short, None, false);
+    assert!(acc.should_size_flush());
+}
+
+/// An ordinary segment past FLUSH_MIN_SECS still flushes immediately, so the
+/// live transcript is not delayed on normal conversational speech.
+#[test]
+fn accumulator_size_flush_unchanged_for_ordinary_segments() {
+    let mut acc = Accumulator::new();
+    let short = vec![0.5f32; ms_to_samples(2_000)];
+    acc.append(0, 2_000, &short, None, false);
+    assert!(!acc.should_size_flush(), "2 s is under FLUSH_MIN_SECS");
+    acc.append(2_000, 4_000, &short, None, false);
+    assert!(acc.should_size_flush(), "4 s is over FLUSH_MIN_SECS");
 }

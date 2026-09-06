@@ -27,10 +27,11 @@ pub(super) fn drain_samples_through_vad(
                             start_ms,
                             end_ms,
                             samples,
+                            continues,
                         } = ev
                         {
                             let label = live_segment_label(online_diarizer, &samples);
-                            acc.append(start_ms, end_ms, &samples, label);
+                            acc.append(start_ms, end_ms, &samples, label, continues);
                         }
                     }
                 }

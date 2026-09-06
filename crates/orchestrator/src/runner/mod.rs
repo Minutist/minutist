@@ -20,19 +20,23 @@
 //!
 //! ## Flush-sizing constants
 //!
-//! These bound the audio handed to one `transcribe_chunk` call. Qwen3-ASR mtmd
-//! hallucinates and loops on over-long input (observed at ~26 s), so the batch
-//! must stay well under that. The bound is `FLUSH_MIN_SECS` plus at most one
-//! VAD segment (`VadConfig::max_segment_ms`, ~10 s), i.e. ~13 s.
+//! These bound the audio handed to one `transcribe_chunk` call. An ordinary
+//! batch is `FLUSH_MIN_SECS` plus at most one VAD segment
+//! (`VadConfig::max_segment_ms`, ~10 s), i.e. ~13 s, which keeps the live
+//! transcript prompt.
 //!
 //! - `FLUSH_MIN_SECS = 3.0` — minimum buffer duration before a size-triggered flush.
+//! - `MAX_FLUSH_SECS = 30.0` — ceiling on a batch held back across VAD
+//!   force-splits, so an unbroken monologue cannot defer a flush indefinitely.
 //! - `LATENCY_WINDOW_SECS = 2.0` — wall-clock seconds of quiet after which a
 //!   non-empty buffer is flushed (also the live-transcript latency after a pause).
 //! - `MAX_GAP_MS = 3000` — maximum inter-segment silence gap (zero-padded, not
 //!   compacted) inserted between VAD segments in the accumulator.
 //!
-//! Originally 25 s / 10 s (Phase 2), which fed the ASR ~25 s blobs and
-//! triggered the repetition loop; lowered here after that was observed live.
+//! A force-split boundary is not a safe place to end a batch: the continuation
+//! abuts it with no gap, so a word spanning the join reaches the ASR as two
+//! acoustic halves and is lost. The size-triggered flush is therefore suppressed
+//! while the last segment was force-split (issue 0074).
 //!
 //! ## Threading
 //!
@@ -85,12 +89,24 @@ pub(crate) use word_allocation::*;
 // Locked constants (Phase 2 — do NOT change without arch review)
 // ---------------------------------------------------------------------------
 
-// Bounded so a single `transcribe_chunk` never receives more than roughly
-// `FLUSH_MIN_SECS + VadConfig::max_segment_ms` (~13 s) of audio: Qwen3-ASR mtmd
-// hallucinates and enters a greedy-decode repetition loop on over-long input
-// (observed at ~26 s). The original 25 s batch produced exactly that. Smaller
-// batches also make live transcript appear promptly rather than at stop.
+// A size-triggered flush happens once `FLUSH_MIN_SECS` of audio is buffered, so
+// an ordinary batch is at most `FLUSH_MIN_SECS + VadConfig::max_segment_ms`
+// (~13 s). Small batches make live transcript appear promptly rather than at
+// stop.
+//
+// The exception is a VAD force-split. Its continuation abuts the segment before
+// it with no gap, so flushing between them hands the ASR two acoustic halves of
+// whatever word spans the join, and that word is then deleted at roughly twice
+// the base rate (issue 0074). The accumulator therefore holds a force-split
+// segment back until the speech genuinely ends, bounded by `MAX_FLUSH_SECS` so
+// an unbroken monologue cannot grow the batch without limit.
 const FLUSH_MIN_SECS: f32 = 3.0;
+// Ceiling on a deferred batch. Qwen3-ASR mtmd was once observed to loop on
+// over-long input at ~26 s, which is why this bound used to be ~13 s; measured
+// on the 890M under Vulkan it transcribes 60 s in one call with no repetition
+// and a constant word rate, so the ceiling is set for live-transcript latency
+// rather than for the model.
+const MAX_FLUSH_SECS: f32 = 30.0;
 const LATENCY_WINDOW_SECS: f32 = 2.0;
 const MAX_GAP_MS: u64 = 3000;
 const SAMPLE_RATE_HZ: u64 = 16_000;
@@ -280,6 +296,9 @@ pub(crate) struct Accumulator {
     pub(crate) speaker_ids: Vec<Option<String>>,
     /// Wall-clock instant the most recent VAD segment ended.
     pub(crate) last_vad_end_at: Option<Instant>,
+    /// True when the most recently appended segment was force-split, so its
+    /// continuation abuts it and the buffer must not be flushed here.
+    awaiting_continuation: bool,
 }
 
 impl Accumulator {
@@ -290,6 +309,7 @@ impl Accumulator {
             vad_segments: Vec::new(),
             speaker_ids: Vec::new(),
             last_vad_end_at: None,
+            awaiting_continuation: false,
         }
     }
 
@@ -298,12 +318,17 @@ impl Accumulator {
     /// `label` is the live provisional speaker id for this VAD segment (Phase B),
     /// pushed in lockstep with the segment so the `speaker_ids` column stays
     /// 1:1 with `vad_segments`.
+    ///
+    /// `continues` is the segment's `VadEvent::SegmentEnd::continues`: true when
+    /// the VAD force-split it at the cap, so the speech runs on into the next
+    /// segment and this is not a safe place to end a batch.
     pub(crate) fn append(
         &mut self,
         start_ms: u64,
         end_ms: u64,
         seg_samples: &[f32],
         label: Option<String>,
+        continues: bool,
     ) {
         let buffer_start = *self.buffer_start_ms.get_or_insert(start_ms);
 
@@ -323,6 +348,21 @@ impl Accumulator {
         self.vad_segments.push((start_ms, end_ms));
         self.speaker_ids.push(label);
         self.last_vad_end_at = Some(Instant::now());
+        self.awaiting_continuation = continues;
+    }
+
+    /// Whether a size-triggered flush should fire now.
+    ///
+    /// Holding back at a force-split keeps the bisected word whole inside one
+    /// ASR call, but an unbroken monologue force-splits repeatedly, so the
+    /// deferral yields at `MAX_FLUSH_SECS`. That ceiling is itself a
+    /// force-split boundary, so it trades a cut every `max_segment_ms` for one
+    /// every `MAX_FLUSH_SECS`.
+    pub(crate) fn should_size_flush(&self) -> bool {
+        if self.duration_secs() >= MAX_FLUSH_SECS {
+            return true;
+        }
+        !self.awaiting_continuation && self.duration_secs() >= FLUSH_MIN_SECS
     }
 
     /// Duration of buffered audio in seconds.
@@ -345,6 +385,7 @@ impl Accumulator {
         let speaker_ids = std::mem::take(&mut self.speaker_ids);
         self.buffer_start_ms = None;
         self.last_vad_end_at = None;
+        self.awaiting_continuation = false;
         (samples, segments, speaker_ids)
     }
 }

@@ -530,11 +530,11 @@ pub(super) fn finalise_on_stop(
         match vad.flush_end_of_stream() {
             Ok(events) => {
                 for ev in events {
-                    if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev {
+                    if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
                         // Live label from the un-padded slice (Phase B); this
                         // end-of-stream flush is a SegmentEnd site too.
                         let label = live_segment_label(online_diarizer, &samples);
-                        acc.append(start_ms, end_ms, &samples, label);
+                        acc.append(start_ms, end_ms, &samples, label, continues);
                     }
                 }
             }

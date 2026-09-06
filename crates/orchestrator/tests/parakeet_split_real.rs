@@ -59,12 +59,12 @@ fn parakeet_segments(pcm: &[f32], parakeet_dir: &str) -> Vec<Segment> {
 
     let mut ends: Vec<(u64, u64, Vec<f32>)> = Vec::new();
     for ev in vad.process_samples(pcm, 0).expect("vad process") {
-        if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev {
+        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, .. } = ev {
             ends.push((start_ms, end_ms, samples));
         }
     }
     for ev in vad.flush_end_of_stream().expect("vad flush") {
-        if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev {
+        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, .. } = ev {
             ends.push((start_ms, end_ms, samples));
         }
     }

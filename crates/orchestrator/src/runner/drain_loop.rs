@@ -278,12 +278,12 @@ pub(super) fn run_drain_loop(
                     match vad.process_samples(&batch.samples, batch.start_ms) {
                         Ok(events) => {
                             for ev in events {
-                                if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev {
+                                if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
                                     // Live label from the still-un-padded
                                     // per-segment slice (Phase B).
                                     let label =
                                         live_segment_label(online_diarizer.as_ref(), &samples);
-                                    acc.append(start_ms, end_ms, &samples, label);
+                                    acc.append(start_ms, end_ms, &samples, label, continues);
                                 }
                             }
                         }
@@ -297,7 +297,7 @@ pub(super) fn run_drain_loop(
                 }
 
                 // Size-triggered flush.
-                if acc.duration_secs() >= FLUSH_MIN_SECS {
+                if acc.should_size_flush() {
                     let (samples, vad_segments, speaker_ids) = acc.drain();
                     let payload = FlushPayload {
                         samples,
@@ -342,14 +342,14 @@ pub(super) fn run_drain_loop(
                         match vad.flush_end_of_stream() {
                             Ok(events) => {
                                 for ev in events {
-                                    if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev
+                                    if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev
                                     {
                                         // Live label from the un-padded slice (Phase B).
                                         let label = live_segment_label(
                                             online_diarizer.as_ref(),
                                             &samples,
                                         );
-                                        acc.append(start_ms, end_ms, &samples, label);
+                                        acc.append(start_ms, end_ms, &samples, label, continues);
                                     }
                                 }
                             }

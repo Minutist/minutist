@@ -360,35 +360,38 @@ the regen step.
 
 ## ASR chunking constraint
 
-llama.cpp's mtmd audio encoder uses a
-fixed 30 s window. Sub-30 s inputs are silence-padded internally and the
-model hallucinates into the pad. This is binding on every `AsrBackend`
-caller until upstream issue ggml-org/llama.cpp#20914 lands (multi-phase
-streaming work; not in v1's timeframe).
-
-**Verified still binding.** #20914 (realtime/streaming ASR) has NOT
-landed — its Phase-1 APIs are absent from llama.cpp master (the original
-monolithic PRs were rejected) — and the audio encoder
-window is still a fixed 30 s everywhere. The pinned `llama-cpp-2 =0.1.154`
-vendors a current llama.cpp (commit `5f55650a78f9`, build b10200) that includes
-Qwen3-ASR mtmd audio, so there is no version lag
-to chase. The silence-preservation and `</asr_text>` early-stop sub-rules
-below remain mandatory.
+The orchestrator shapes every `AsrBackend::transcribe_chunk` call. Two rules
+bind: an upper bound on batch length, and where a batch is allowed to end.
 
 **Chunk sizing.**
-The orchestrator must bound each `AsrBackend::transcribe_chunk` call to
-**roughly 5–13 s** of audio, NOT fill the 30 s window. Filling toward the 30 s
-window risks a failure mode at the upper end: a ~26 s chunk can drive
-Qwen3-ASR into a greedy-decode **repetition loop**
-(the same failure the silence-preservation rule guards against, but triggered
-by over-long input rather than compaction). Short chunks do NOT hallucinate
-into the pad in practice because the `</asr_text>` early-stop truncates any
-post-transcript continuation. So the binding rule is an upper bound:
+A `transcribe_chunk` call receives at most `MAX_FLUSH_SECS` (30 s):
 - **VAD force-splits** any single speech segment at `VadConfig::max_segment_ms`
-  (10 s) — see `vad-chunker`.
-- The **batched-VAD accumulator** flushes at `FLUSH_MIN_SECS` (3 s) or after
-  `LATENCY_WINDOW_SECS` (2 s) of quiet, so a `transcribe_chunk` call receives at
-  most ~`FLUSH_MIN_SECS + max_segment_ms` ≈ 13 s — see `orchestrator::runner`.
+  (10 s) — see `vad-chunker`. This bounds what the DIARIZER sees, which is what
+  the cap is for; a longer segment is more likely to span a speaker change.
+- The **batched-VAD accumulator** flushes at `FLUSH_MIN_SECS` (3 s), after
+  `LATENCY_WINDOW_SECS` (2 s) of quiet, or at `MAX_FLUSH_SECS` — see
+  `orchestrator::runner`.
+
+**A batch must not end at a force-split.** `VadEvent::SegmentEnd` carries
+`continues: true` when the VAD split at the cap rather than at a genuine end of
+speech. The continuation abuts that boundary with no gap, so flushing there
+hands the ASR two acoustic halves of any word spanning the join, and that word
+is deleted at roughly twice the base rate (measured: 28% against a 13% base
+rate, n=260). The accumulator therefore suppresses the size-triggered flush
+while `continues` was set, yielding at `MAX_FLUSH_SECS` so an unbroken monologue
+cannot defer indefinitely.
+
+**Previously believed and now measured false.** This section used to state that
+mtmd's audio encoder has a fixed 30 s window, silence-pads shorter input and
+hallucinates into the pad, and that a ~26 s chunk drives Qwen3-ASR into a
+greedy-decode repetition loop — which is why the bound was ~13 s. Measured on
+the shipping configuration (890M under Vulkan, `llama-cpp-2 =0.1.154`, the app's
+own `asr-runtime` path): no repetition at 10/13/20/26/30/40/60 s, a constant
+word rate throughout, and correct text at 60 s verified against the 30 s output.
+The encoder slices at **7.5 s / 104 tokens**, not 30 s, and the final partial
+slice emits tokens proportional to the audio it holds, so there is no large
+padded region. The `</asr_text>` early-stop and silence-preservation sub-rules
+below are unaffected and remain mandatory.
 
 Residual: very short / low-content segments (breaths, single fillers) can still
 misfire — e.g. a spurious language switch (Qwen3-ASR auto-detects language per
@@ -402,14 +405,13 @@ few words. Reconstructing the inter-utterance silences via zero-padding
 between segments restored correct output. Qwen3-ASR appears to use
 internal silences as sentence-boundary anchors. The orchestrator MUST
 keep original-timeline gaps between VAD segments (cap individual gaps
-at ~3 s to bound the 30 s buffer); do not "compact" VAD-bounded audio
+at ~3 s to bound the batch); do not "compact" VAD-bounded audio
 before dispatching to mtmd.
 
 **Early-stop on `</asr_text>`.** Qwen3-ASR's output schema wraps the
 transcript as `language English<asr_text>...</asr_text>`. The model
-does not always emit `<|im_end|>` (EOG) when the audio is shorter than
-the 30 s window; it instead generates hallucinated continuation past
-the real transcript end. `asr-runtime` MUST stop generation on
+does not always emit `<|im_end|>` (EOG); it instead generates
+hallucinated continuation past the real transcript end. `asr-runtime` MUST stop generation on
 `</asr_text>` in addition to EOG.
 
 Alternative strategies (pad-to-30s-per-call, post-filter hallucinated

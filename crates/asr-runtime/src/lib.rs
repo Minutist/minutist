@@ -15,20 +15,20 @@
 //! alongside the 0.6B default; the orchestrator's VRAM clamp
 //! (`resolve_gpu_plan`) decides whether the 1.7B fits alongside the
 //! summariser, falling back to the 0.6B CPU default otherwise. Both tiers
-//! share the encoder-window constraint below, so batched-VAD chunking
-//! upstream is mandatory for either.
+//! behave the same way on input length (see below).
 //!
-//! # Encoder-window constraint
+//! # Encoder slicing
 //!
-//! mtmd's audio encoder uses a fixed 30 s window: sub-30 s input is
-//! silence-padded internally and the model continues generating into the
-//! padded region, hallucinating words that were never in the audio. This
-//! crate's `AsrBackend` implementation does not itself work around the
-//! constraint — the orchestrator is responsible for shaping calls into it,
-//! via the batched-VAD strategy (collect VAD segments into a ≥25 s buffer,
-//! keeping the original inter-utterance silences zero-padded and capped at
-//! ~3 s each, before dispatch; see `architecture/cross-cutting.md` — "ASR
-//! chunking constraint").
+//! mtmd's audio encoder slices input into 7.5 s units of 104 tokens each, and
+//! the final partial slice emits tokens proportional to the audio it holds
+//! rather than being padded to a full slice. Input length is therefore not
+//! itself a correctness constraint here: measured on the 890M under Vulkan,
+//! this path transcribes 10 s to 60 s in a single call with no repetition and a
+//! constant word rate.
+//!
+//! Call shaping is still the orchestrator's job, but for latency and for
+//! keeping force-split boundaries out of the batch edges, not for the encoder
+//! (see `architecture/cross-cutting.md` — "ASR chunking constraint").
 //!
 //! # Stop conditions
 //!

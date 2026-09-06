@@ -103,11 +103,11 @@ pub(crate) fn re_transcribe_buffer(
             match vad.process_samples(chunk, start_ms) {
                 Ok(events) => {
                     for ev in events {
-                        if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev {
+                        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
                             // Offline re-transcribe is a distinct path: the
                             // on-stop SherpaDiarizer pass owns labels here, so no
                             // live label is assigned (Phase B).
-                            acc.append(start_ms, end_ms, &samples, None);
+                            acc.append(start_ms, end_ms, &samples, None, continues);
                         }
                     }
                 }
@@ -119,7 +119,7 @@ pub(crate) fn re_transcribe_buffer(
             samples_fed += chunk.len();
 
             // Size-triggered flush, identical threshold to the live path.
-            if acc.duration_secs() >= FLUSH_MIN_SECS {
+            if acc.should_size_flush() {
                 let (samples, vad_segments, speaker_ids) = acc.drain();
                 transcribe_one_flush(
                     samples,
@@ -153,8 +153,8 @@ pub(crate) fn re_transcribe_buffer(
             match vad.flush_end_of_stream() {
                 Ok(events) => {
                     for ev in events {
-                        if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev {
-                            acc.append(start_ms, end_ms, &samples, None);
+                        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
+                            acc.append(start_ms, end_ms, &samples, None, continues);
                         }
                     }
                 }
@@ -173,9 +173,9 @@ pub(crate) fn re_transcribe_buffer(
     match vad.flush_end_of_stream() {
         Ok(events) => {
             for ev in events {
-                if let VadEvent::SegmentEnd { start_ms, end_ms, samples } = ev {
+                if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
                     // Offline path: no live label (the on-stop pass owns it).
-                    acc.append(start_ms, end_ms, &samples, None);
+                    acc.append(start_ms, end_ms, &samples, None, continues);
                 }
             }
         }

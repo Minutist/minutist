@@ -1,16 +1,18 @@
 <#
-Build a summariser EXAMPLE binary (not the app) against the Vulkan backend in
+Build a crate EXAMPLE binary (not the app) against the Vulkan backend in
 the Windows mirror, reusing the app build's MSVC/Ninja/target-dir setup.
 
-Used for model bake-offs: the CPU path in WSL is ~0.1 tok/s on a long meeting,
-so speed and quality numbers have to come from the same GPU backend the app
-ships with.
+Used for model bake-offs and ASR probes: the CPU path in WSL is far slower than
+the shipped backend, and some behaviour (repetition loops, OOM) only appears on
+the GPU, so numbers have to come from the same backend the app ships with.
 
     powershell.exe -File scripts\build-example-vulkan.ps1 -Example sumcheck
+    powershell.exe -File scripts\build-example-vulkan.ps1 -Package asr-runtime -Example length_probe
 #>
 [CmdletBinding()]
 param(
     [string]$Example = 'sumcheck',
+    [string]$Package = 'summariser',
     [string]$BuildDir = 'C:\Users\anl\meeting-app',
     [string]$TargetDir = 'C:\mt'
 )
@@ -25,7 +27,7 @@ $env:CARGO_TARGET_DIR = $TargetDir
 $env:CMAKE_GENERATOR = 'Ninja'
 Set-Location $BuildDir
 
-$cargoArgs = @('build', '--release', '-p', 'summariser', '--example', $Example, '--features', 'vulkan')
+$cargoArgs = @('build', '--release', '-p', $Package, '--example', $Example, '--features', 'vulkan')
 Write-Host ("==> cargo " + ($cargoArgs -join ' '))
 $ErrorActionPreference = 'Continue'
 & cargo @cargoArgs 2>&1

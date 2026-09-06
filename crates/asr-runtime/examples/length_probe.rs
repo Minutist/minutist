@@ -36,6 +36,12 @@ fn main() {
     let model = args.next().expect("model path");
     let mmproj = args.next().expect("mmproj path");
     let lengths: Vec<f32> = args.map(|s| s.parse().expect("secs")).collect();
+    // The limit this probe tests was observed on an integrated GPU, so the
+    // backend has to be selectable: CPU by default, offloaded when asked.
+    let gpu_layers: u32 = std::env::var("PROBE_GPU_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
 
     let mut reader = hound::WavReader::open(&wav).expect("open wav");
     let spec = reader.spec();
@@ -52,12 +58,13 @@ fn main() {
         Path::new(&model),
         Path::new(&mmproj),
         AsrRuntimeConfig {
-            n_gpu_layers: 0,
+            n_gpu_layers: gpu_layers,
             ..Default::default()
         },
     )
     .expect("open runtime");
 
+    println!("gpu_layers={gpu_layers}");
     println!(
         "{:>7}{:>10}{:>8}{:>8}  text",
         "secs", "run_s", "words", "dup8"

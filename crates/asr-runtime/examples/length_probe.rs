@@ -42,6 +42,7 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let full_text = std::env::var("PROBE_FULL_TEXT").is_ok();
 
     let mut reader = hound::WavReader::open(&wav).expect("open wav");
     let spec = reader.spec();
@@ -91,5 +92,10 @@ fn main() {
             dup8(&text),
             text.chars().take(90).collect::<String>()
         );
+        // dup8 catches a repetition loop but not hallucination into the
+        // encoder's silence padding, which needs the whole text to judge.
+        if full_text {
+            println!("--- {secs:.0}s full text ---\n{text}\n");
+        }
     }
 }

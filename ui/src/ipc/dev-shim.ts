@@ -52,11 +52,7 @@ const ASR_MODEL_ID = "qwen3-asr-0.6b-q8_0";
 // A recording started ~7 minutes ago (wall clock), for elapsed-time display.
 const STARTED_AT_MS = Date.now() - 7 * 60 * 1000 - 24 * 1000;
 
-const DEV_STATE: RecordingState = {
-  kind: "recording",
-  meeting_id: DEV_MEETING_ID,
-  started_at_ms: STARTED_AT_MS,
-};
+const DEV_STATE: RecordingState = { kind: "idle" };
 
 const DEV_DEVICES: AudioDevice[] = [
   { id: "builtin-mic", name: "MacBook Pro Microphone", is_default: true },
@@ -264,6 +260,18 @@ const DEV_NOTES_JSON = JSON.stringify({
   ],
 });
 
+/**
+ * Pre-encoded Y.js v1 update (base64) for the notes CRDT, generated from
+ * DEV_NOTES_JSON using the minimal ProseMirror schema (paragraph with
+ * data-anchor-ms, heading, blockquote). Returned by loadNotesYdoc so the
+ * CRDT hydration path populates the editor with the seeded content, including
+ * the anchor-marginalia decoration on the third paragraph.
+ *
+ * Regenerate with: node scripts/gen-dev-ydoc.mjs (from repo root).
+ */
+const DEV_NOTES_YDOC_B64 =
+  "ARbvx8TnCQAHAQtwcm9zZW1pcnJvcgMHaGVhZGluZwcA78fE5wkABgQA78fE5wkBF0xhdW5jaCBzeW5jIOKAlCBUdWVzZGF5KADvx8TnCQAFbGV2ZWwBfQGH78fE5wkAAwlwYXJhZ3JhcGgHAO/HxOcJGAYEAO/HxOcJGXBUaHJlZSBvcGVuIHJpc2tzIGFnYWluc3QgdGhlIGRhdGU7IG9mZmxpbmUgbW9kZWwgZG93bmxvYWQgaXMgdGhlIG9uZSB0byB3YXRjaC4gRmlyc3QtcnVuIHNob3VsZCBmZWVsIGRlbGliZXJhdGUuh+/HxOcJGAMJcGFyYWdyYXBoBwDvx8TnCYoBBgQA78fE5wmLATtPd25lcjogcHJvZ3Jlc3MgYWZmb3JkYW5jZSArIHJldHJ5IHBhdGguIFRhcmdldDogdGhpcyB3ZWVrLigA78fE5wmKAQ5kYXRhLWFuY2hvci1tcwF9pPgCh+/HxOcJigEDB2hlYWRpbmcHAO/HxOcJyAEGBADvx8TnCckBEERlc2lnbiBkaXJlY3Rpb24oAO/HxOcJyAEFbGV2ZWwBfQKH78fE5wnIAQMJcGFyYWdyYXBoBwDvx8TnCdsBBgQA78fE5wncAX1UcmFuc2NyaXB0IGFuZCBub3RlcyBzaG91bGQgcmVhZCBhcyBvbmUgZG9jdW1lbnQg4oCUIHdhcm0gcGFwZXIsIGEgc2luZ2xlIG94Ymxvb2QgaW5rIGFjY2VudCwgdGltZXN0YW1wcyBhcyBxdWlldCBtYXJnaW5hbGlhLofvx8TnCdsBAwpibG9ja3F1b3RlBwDvx8TnCdgCAwlwYXJhZ3JhcGgHAO/HxOcJ2QIGBADvx8TnCdoCREl0IHNob3VsZCBmZWVsIGxpa2Ugd3JpdGluZyBvbiBhIGZpbmUgc2hlZXQgb2YgcGFwZXIgb24gYSB3YXJtIGRlc2suAA==";
+
 const DEV_NOTES_MD =
   "# Launch sync — Tuesday\n\nThree open risks against the date; offline model download is the one to watch. First-run should feel deliberate.\n\nOwner: progress affordance + retry path. Target: this week.\n\n## Design direction\n\nTranscript and notes should read as one document — warm paper, a single oxblood ink accent, timestamps as quiet marginalia.\n\n> It should feel like writing on a fine sheet of paper on a warm desk.\n";
 
@@ -468,7 +476,8 @@ export const devCommands = {
   async loadNotesYdoc(
     _meetingId: MeetingId,
   ): Promise<Result<number[] | null, AppError>> {
-    return ok(null);
+    const bytes = Uint8Array.from(atob(DEV_NOTES_YDOC_B64), c => c.charCodeAt(0));
+    return ok(Array.from(bytes));
   },
   // No backend in a `vite dev` browser; return a plausible content-hash-style
   // filename so the paste path doesn't throw during visual QA (the resulting

@@ -19,6 +19,7 @@ role when work is parallel.
 | `vad-chunker` | audio-engineer | `crates/vad-chunker/**` | Same | `common` |
 | `asr-runtime` | ml-runtime-engineer | `crates/asr-runtime/**` | Same | `common` |
 | `asr-parakeet` | ml-runtime-engineer | `crates/asr-parakeet/**` | Same | `common` |
+| `asr-transcribe-cpp` | ml-runtime-engineer | `crates/asr-transcribe-cpp/**` | Same | `common` |
 | `diarizer` | ml-runtime-engineer | `crates/diarizer/**` | Same | `common` |
 | `summariser` | ml-runtime-engineer | `crates/summariser/**` | Same | `common` |
 | `model-registry` | ml-runtime-engineer | `crates/model-registry/**` | Same | `common` |

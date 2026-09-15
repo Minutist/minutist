@@ -26,13 +26,14 @@ appears in:
 | `vad-chunker` | 2 | `common` |
 | `asr-runtime` | 2 | `common` |
 | `asr-parakeet` | 8 | `common` |
+| `asr-transcribe-cpp` | 2 | `common` |
 | `diarizer` | 6 | `common` |
 | `summariser` | 5 | `common` |
 | `notes-crdt` | WS4-B | `common` |
 | `persistence` | 1 (minimal) → 4 (full) | `common`, `notes-crdt` |
 | `model-registry` | 2 | `common` |
 | `settings` | 1 | `common` |
-| `orchestrator` | 1 (minimal) → 2 (live pipeline) | `common`, `audio-capture`, `vad-chunker`, `asr-runtime`, `asr-parakeet`, `diarizer`, `persistence`, `model-registry`, `settings` |
+| `orchestrator` | 1 (minimal) → 2 (live pipeline) | `common`, `audio-capture`, `vad-chunker`, `asr-runtime`, `asr-parakeet`, `asr-transcribe-cpp`, `diarizer`, `persistence`, `model-registry`, `settings` |
 | `agent-tools` | 9 | `common`, `persistence`, `notes-crdt`, `rag-retrieval` |
 | `chat-agent` | 9 | `common`, `summariser`, `agent-tools` |
 | `mcp-server` | 10 | `common`, `agent-tools` |
@@ -209,6 +210,10 @@ plausibility + logprob margin).
 
 See `crates/asr-runtime/src/lib.rs` for implementation detail.
 
+**Migration note:** being replaced by `asr-transcribe-cpp` below — kept
+live (and this description kept accurate) until phase A5 of
+`ROADMAP_asr-transcribe-cpp-migration.md` deletes this crate.
+
 ### `asr-parakeet`
 **Crate:** `crates/asr-parakeet`
 
@@ -231,6 +236,44 @@ distinct from the Apache-2.0 Qwen models.
 **Dependency shape:** `common`-only leaf.
 
 See `crates/asr-parakeet/src/lib.rs` for implementation detail.
+
+**Migration note:** being replaced by `asr-transcribe-cpp` below — kept
+live (and this description kept accurate) until phase A5 of
+`ROADMAP_asr-transcribe-cpp-migration.md` deletes this crate.
+
+### `asr-transcribe-cpp` (target state — not yet built, see A2)
+**Crate:** `crates/asr-transcribe-cpp`
+
+`transcribe-cpp` binding that will replace both `asr-runtime` and
+`asr-parakeet` above once `ROADMAP_asr-transcribe-cpp-migration.md`'s
+Track A lands: NVIDIA Parakeet TDT 0.6B v3 (GGUF, Q8_0, the
+European-language backend, now with *native* word-level timestamps — no
+BPE-aggregation heuristic needed, verified directly against the runtime)
+and Qwen3-ASR (0.6B and 1.7B GGUF, the general-language backend covering
+the ~27 non-European languages Parakeet doesn't). One crate, two
+`AsrBackend` implementations, replacing the current split — that split
+existed because llama-cpp-2/mtmd and sherpa-onnx were two unrelated
+runtimes; `transcribe-cpp` hosts both models on one runtime, so the
+single-domain rationale no longer applies.
+
+**Will own:** `AsrBackend` for both models, transcribe.cpp's
+`Backend`/`Device` selection (Parakeet requests GPU unconditionally
+whenever a probe finds one, independent of the Qwen GPU-tier budget — its
+footprint is too small to need the tiered gating built for the two larger
+Qwen models), and mapping `transcribe_cpp::result::{Transcript,Segment,
+Word,Token}` onto `common::Segment`/`common::WordTimestamp`. The
+orchestrator will route between the two models by language (25 European
+languages to Parakeet, everything else + auto-detect to Qwen) via
+`common::asr_engine_for_language`, same as today. Parakeet is CC-BY-4.0
+licensed, distinct from the Apache-2.0 Qwen models.
+
+**Dependency shape:** `common`-only leaf.
+
+This crate does not exist yet — this section documents A2's target shape
+ahead of the code, per this repo's doc-first convention. Once A2 lands, drop
+the "(target state...)" qualifier and the "Will own" wording above; once A5
+deletes `asr-runtime`/`asr-parakeet`, delete their sections above and this
+note.
 
 ### `diarizer`
 **Crate:** `crates/diarizer`

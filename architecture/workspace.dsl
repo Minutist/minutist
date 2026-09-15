@@ -95,9 +95,11 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
 
                 vadChunker = component "vad-chunker" "Silero VAD via vad-rs, plus the smoothing wrapper. Converts a frame stream into silence-bounded AudioChunks with start_ms / end_ms." "Rust crate: crates/vad-chunker"
 
-                asrRuntime = component "asr-runtime" "llama-cpp-2 (mtmd module) bound to Qwen3-ASR GGUF (0.6B CPU default + optional 1.7B GPU tier). Implements AsrBackend. Owns the Qwen ASR model lifecycle." "Rust crate: crates/asr-runtime"
+                asrRuntime = component "asr-runtime" "llama-cpp-2 (mtmd module) bound to Qwen3-ASR GGUF (0.6B CPU default + optional 1.7B GPU tier). Implements AsrBackend. Owns the Qwen ASR model lifecycle. Being replaced by asr-transcribe-cpp; deleted in migration phase A5." "Rust crate: crates/asr-runtime"
 
-                asrParakeet = component "asr-parakeet" "sherpa-onnx offline-transducer bound to Parakeet TDT 0.6B v3 (English + 24 EU langs). Implements AsrBackend with per-word timestamps. Primary engine for its languages; orchestrator routes by transcription language." "Rust crate: crates/asr-parakeet"
+                asrParakeet = component "asr-parakeet" "sherpa-onnx offline-transducer bound to Parakeet TDT 0.6B v3 (English + 24 EU langs). Implements AsrBackend with per-word timestamps. Primary engine for its languages; orchestrator routes by transcription language. Being replaced by asr-transcribe-cpp; deleted in migration phase A5." "Rust crate: crates/asr-parakeet"
+
+                asrTranscribeCpp = component "asr-transcribe-cpp" "TARGET STATE (not yet built, see phase A2 of ROADMAP_asr-transcribe-cpp-migration.md): transcribe-cpp binding hosting both Parakeet TDT v3 (GGUF Q8_0, native word timestamps) and Qwen3-ASR (0.6B/1.7B GGUF), replacing asr-runtime and asr-parakeet above. Implements AsrBackend for both models." "Rust crate: crates/asr-transcribe-cpp"
 
                 diarizer = component "diarizer" "sherpa-onnx integration. Offline SherpaDiarizer (implements Diarizer) is the authoritative post-hoc pass on buffered audio after stop. Additive live OnlineDiarizer labels VAD segments during recording via embedding + a pure online clusterer (orchestrator-wired in Phase B, best-effort, overwritten by the on-stop pass)." "Rust crate: crates/diarizer"
 

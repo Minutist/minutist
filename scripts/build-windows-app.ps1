@@ -51,6 +51,8 @@ $ErrorActionPreference = 'Stop'
 
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 $env:VULKAN_SDK    = 'C:\VulkanSDK\1.4.341.1'
+$env:PATH         += ";$env:VULKAN_SDK\Bin"
+$env:LIB          += ";$env:VULKAN_SDK\Lib"
 
 $src   = $WslSrc
 $build = $BuildDir

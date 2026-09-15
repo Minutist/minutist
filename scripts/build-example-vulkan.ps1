@@ -18,6 +18,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+$env:VULKAN_SDK = 'C:\VulkanSDK\1.4.341.1'
+$env:PATH      += ";$env:VULKAN_SDK\Bin"
+$env:LIB       += ";$env:VULKAN_SDK\Lib"
+
 $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
 $vsPath = & $vswhere -latest -products * -property installationPath
 $null = & "$vsPath\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -SkipAutomaticLocation

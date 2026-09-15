@@ -2,6 +2,7 @@
 //! model + preset, reporting prefill / generation timings.
 //!
 //! usage: sumcheck <model.gguf> <transcript.json> <preset> [threads] [nothink] [sampling]
+//!        sumcheck <model.gguf> vision <mmproj.gguf> <page.png> [threads]
 //!
 //! `sampling` is one of `greedy` (default), `qwen` (the Qwen3.5 non-thinking
 //! card: temp 0.7 / top_p 0.8 / top_k 20 / presence 1.5), `lowtemp`
@@ -25,6 +26,33 @@ fn main() {
         .with_max_level(tracing::Level::WARN)
         .init();
     let args: Vec<String> = std::env::args().collect();
+
+    // `vision` mode: bring up the projector against the held model and OCR one
+    // page, exercising the production `ensure_vision` / `image_to_markdown`
+    // pair rather than a bespoke mtmd loop. Used to clear a candidate
+    // summariser's mmproj on the shipped backend before swapping the manifest.
+    if args[2] == "vision" {
+        let mmproj = std::path::PathBuf::from(&args[3]);
+        let png = std::fs::read(&args[4]).unwrap();
+        let threads: i32 = args.get(5).map(|s| s.parse().unwrap()).unwrap_or(8);
+        let config = SummariserConfig { threads, ..SummariserConfig::default() };
+        let t_load = Instant::now();
+        let s = LlamaSummariser::open(args[1].clone().into(), config).unwrap();
+        eprintln!("STAT load_secs={:.1}", t_load.elapsed().as_secs_f64());
+        let t_proj = Instant::now();
+        s.ensure_vision(&mmproj).unwrap();
+        eprintln!("STAT mmproj_secs={:.1}", t_proj.elapsed().as_secs_f64());
+        let t_ocr = Instant::now();
+        let md = s.image_to_markdown(&png).unwrap();
+        eprintln!(
+            "STAT ocr_secs={:.1} out_chars={}",
+            t_ocr.elapsed().as_secs_f64(),
+            md.len()
+        );
+        println!("{md}");
+        return;
+    }
+
     let preset = match args[3].as_str() {
         "default" => SummaryPreset::Default,
         "filter_chit_chat" => SummaryPreset::FilterChitChat,

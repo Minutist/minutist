@@ -10,6 +10,8 @@ publish.workspace = true
 minutist-common = { path = "../common", features = ["llama-backend"] }
 llama-cpp-2 = { workspace = true }
 encoding_rs = "0.8"
+# Serialises the one-message array handed to the Jinja chat-template renderer.
+serde_json = { workspace = true }
 num_cpus = "1.16"
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -21,11 +23,6 @@ serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
-# Test-only: the `external-ollama` ollama.rs unit tests assert the ChatRequest
-# serde shape / deserialise a canned ChatResponse. `serde_json` is not a
-# production dependency (the feature uses `reqwest`'s `.json()` helper, which
-# pulls its own serde_json transitively); declaring it here keeps it test-only.
-serde_json = { workspace = true }
 settings = { path = "../settings" }
 
 [features]

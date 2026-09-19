@@ -33,9 +33,10 @@
 //!
 //! # Inference shape
 //!
-//! 1. **Prompt** is built from the GGUF's baked-in chat template
-//!    (`chat_template(None)` + `apply_chat_template(messages, add_ass=true)`)
-//!    with the system prompt folded into a SINGLE `user` turn — not a
+//! 1. **Prompt** is built from the GGUF's baked-in chat template, rendered
+//!    through llama.cpp's Jinja engine with reasoning disabled
+//!    ([`LlamaSummariser::render_user_turn`]), with the system prompt folded
+//!    into a SINGLE `user` turn — not a
 //!    separate `system` message, since several templates (notably Gemma)
 //!    have no `system` role — followed by the rendered transcript + notes.
 //!    Missing/unusable template → [`Error::Template`] (→
@@ -160,6 +161,7 @@ use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaModel};
 use llama_cpp_2::mtmd::{
     mtmd_default_marker, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText,
 };
+use llama_cpp_2::openai::OpenAIChatTemplateParams;
 use llama_cpp_2::sampling::LlamaSampler;
 
 use minutist_common::{
@@ -732,38 +734,14 @@ const GEMMA_OCR_INSTRUCTION: &str = "Convert this document page to clean, well-s
      pipe-table syntax. Output only the markdown content, no preamble.";
 
 impl LlamaSummariser {
-    /// Build the OCR prompt: the Gemma instruction followed by the media marker,
-    /// wrapped by the GGUF chat template — or the model-probed fallback format
-    /// when the bundled llama.cpp cannot render the (newer) Gemma template.
+    /// Build the OCR prompt: the page instruction followed by the media marker,
+    /// wrapped by the GGUF chat template via [`Self::render_user_turn`].
     ///
-    /// Reuses the SAME fallback chain as [`Self::build_prompt`]: the shipped
-    /// Gemma-4 GGUF postdates the vendored llama.cpp, so `apply_chat_template`
-    /// returns `ffi error -1` and we emit the model-probed scaffold (which
-    /// carries an explicit `<bos>`). Either way the marker survives verbatim
-    /// because tokenisation parses it as a special token; mtmd then splits
-    /// the prompt on it.
+    /// The marker survives rendering verbatim because tokenisation parses it as
+    /// a special token; mtmd then splits the prompt on it.
     fn build_ocr_prompt(&self) -> Result<String, Error> {
         let marker = mtmd_default_marker();
-        let user_content = format!("{GEMMA_OCR_INSTRUCTION}\n{marker}");
-
-        let template = self
-            .model
-            .chat_template(None::<&str>)
-            .map_err(|e| Error::Template(e.to_string()))?;
-
-        let user_msg = LlamaChatMessage::new("user".to_string(), user_content.clone())
-            .map_err(|e| Error::Template(format!("user message: {e}")))?;
-
-        match self.model.apply_chat_template(&template, &[user_msg], true) {
-            Ok(prompt) => Ok(prompt),
-            Err(e) => {
-                tracing::warn!(
-                    target: "summariser",
-                    "apply_chat_template failed ({e}); using model-probed turn-format fallback for OCR"
-                );
-                Ok(model_turn_prompt(&self.model, &user_content))
-            }
-        }
+        self.render_user_turn(&format!("{GEMMA_OCR_INSTRUCTION}\n{marker}"))
     }
 
     /// The OCR decode loop (lifted from `doc-vlm-spike`'s `infer_page`).
@@ -835,7 +813,7 @@ impl LlamaSummariser {
             |_done| {},
         )?;
 
-        Ok(markdown.trim().to_string())
+        Ok(strip_code_fence(&strip_think_block(&markdown)))
     }
 }
 
@@ -862,12 +840,8 @@ impl LlamaSummariser {
     ///
     /// The system prompt is folded INTO the user turn rather than sent as a
     /// separate `system` message because several chat templates — notably Gemma
-    /// — have no `system` role. That alone is not enough, though: the bundled
-    /// llama.cpp cannot RENDER a chat template newer than itself (Gemma 4
-    /// postdates the vendored build), so `apply_chat_template` returns `ffi error
-    /// -1` even for a user-only message set. On that failure we fall back to the
-    /// [`model_turn_prompt`] hand-built format (markers probed from the model
-    /// vocabulary at call time). Other models keep using their baked template.
+    /// — have no `system` role. Rendering goes through
+    /// [`Self::render_user_turn`], which disables reasoning.
     fn build_prompt(
         &self,
         transcript: &[Segment],
@@ -875,62 +849,90 @@ impl LlamaSummariser {
         attachments_markdown: &str,
         system_prompt: &str,
     ) -> Result<String, Error> {
+        let user_content = render_user_content(transcript, notes, attachments_markdown);
+        let combined = format!("{system_prompt}\n\n{user_content}");
+
+        let prefill = self.config.assistant_prefill.as_str();
+        let prompt = self.render_user_turn(&combined)?;
+        Ok(format!("{prompt}{prefill}"))
+    }
+
+    /// Render one `user` turn through the model's own Jinja chat template with
+    /// reasoning disabled.
+    ///
+    /// `apply_chat_template_oaicompat` runs the GGUF's real Jinja template
+    /// (llama.cpp's `common/chat.cpp` engine), so a hybrid reasoning model's
+    /// `enable_thinking=false` branch is honoured and the template emits its
+    /// own pre-closed `<think></think>` block. The legacy
+    /// `llama_chat_apply_template` renderer cannot do this: it matches
+    /// templates by substring, reads Qwen3.5 as plain ChatML and drops the
+    /// reasoning logic, leaving the model free to open a `<think>` block and
+    /// spend the whole generation budget inside it. It also cannot render a
+    /// template newer than the bundled llama.cpp at all (Gemma 4 returns `ffi
+    /// error -1`).
+    ///
+    /// Both older paths remain as fallbacks, in order: the legacy renderer,
+    /// then [`model_turn_prompt`]'s hand-built format with markers probed from
+    /// the model vocabulary.
+    ///
+    /// `add_bos` is false because the template emits its own BOS and
+    /// generation tokenises with `AddBos::Never`.
+    fn render_user_turn(&self, content: &str) -> Result<String, Error> {
         let template = self
             .model
             .chat_template(None::<&str>)
             .map_err(|e| Error::Template(e.to_string()))?;
 
-        let user_content = render_user_content(transcript, notes, attachments_markdown);
-        let combined = format!("{system_prompt}\n\n{user_content}");
+        let messages_json = serde_json::to_string(&[serde_json::json!({
+            "role": "user",
+            "content": content,
+        })])
+        .map_err(|e| Error::Template(format!("messages json: {e}")))?;
 
-        let user_msg = LlamaChatMessage::new("user".to_string(), combined.clone())
+        let params = OpenAIChatTemplateParams {
+            messages_json: &messages_json,
+            tools_json: None,
+            tool_choice: None,
+            json_schema: None,
+            grammar: None,
+            reasoning_format: None,
+            chat_template_kwargs: None,
+            add_generation_prompt: true,
+            use_jinja: true,
+            parallel_tool_calls: false,
+            enable_thinking: false,
+            add_bos: false,
+            add_eos: false,
+            parse_tool_calls: false,
+        };
+
+        match self.model.apply_chat_template_oaicompat(&template, &params) {
+            Ok(rendered) => return Ok(rendered.prompt),
+            Err(e) => tracing::warn!(
+                target: "summariser",
+                "jinja chat-template render failed ({e}); falling back to the legacy renderer"
+            ),
+        }
+
+        let user_msg = LlamaChatMessage::new("user".to_string(), content.to_string())
             .map_err(|e| Error::Template(format!("user message: {e}")))?;
-
-        let prefill = self.config.assistant_prefill.as_str();
         match self.model.apply_chat_template(&template, &[user_msg], true) {
-            Ok(prompt) => Ok(format!("{prompt}{prefill}")),
+            Ok(prompt) => Ok(prompt),
             Err(e) => {
-                // The bundled llama.cpp cannot RENDER some newer chat templates
-                // (Gemma 4 postdates the vendored build) — `apply_chat_template`
-                // returns `ffi error -1` regardless of the message set, not just
-                // for a `system` role. Fall back to the Gemma turn format, which
-                // is what our shipped summariser LLM (gemma-4-E4B) uses. `<bos>`
-                // is emitted explicitly because `generate()` tokenises with
-                // `AddBos::Never`, and `str_to_token` parses special tokens
-                // (`llama_tokenize(..., special=true)`), so `<bos>` /
-                // `<start_of_turn>` / `<end_of_turn>` map to their token ids.
                 tracing::warn!(
                     target: "summariser",
                     "apply_chat_template failed ({e}); using model-probed turn-format fallback"
                 );
-                Ok(format!("{}{prefill}", model_turn_prompt(&self.model, &combined)))
+                Ok(model_turn_prompt(&self.model, content))
             }
         }
     }
 
     /// Build a minimal single-turn translation prompt.
     ///
-    /// Uses the same fallback chain as [`Self::build_prompt`]: baked chat
-    /// template when renderable, Gemma hand-built format otherwise.
+    /// Rendered like every other turn, via [`Self::render_user_turn`].
     fn build_translation_prompt(&self, instruction: &str) -> Result<String, Error> {
-        let template = self
-            .model
-            .chat_template(None::<&str>)
-            .map_err(|e| Error::Template(e.to_string()))?;
-
-        let user_msg = LlamaChatMessage::new("user".to_string(), instruction.to_string())
-            .map_err(|e| Error::Template(format!("user message: {e}")))?;
-
-        match self.model.apply_chat_template(&template, &[user_msg], true) {
-            Ok(prompt) => Ok(prompt),
-            Err(e) => {
-                tracing::warn!(
-                    target: "summariser",
-                    "apply_chat_template failed ({e}); using model-probed turn-format fallback for translation"
-                );
-                Ok(model_turn_prompt(&self.model, instruction))
-            }
-        }
+        self.render_user_turn(instruction)
     }
 
     /// Generate with a custom `max_tokens` ceiling, bypassing the config value.
@@ -1288,6 +1290,28 @@ fn strip_think_block(s: &str) -> String {
         }
     } else {
         s.trim().to_string()
+    }
+}
+
+/// Unwrap an OCR page that the model returned inside a single fenced block.
+///
+/// A VLM asked for markdown often answers with the whole page wrapped in
+/// ```` ```markdown ... ``` ````; those fence lines are the model talking about
+/// its answer, not page content, and would otherwise reach the attachment text
+/// verbatim. Only a fence enclosing the ENTIRE output is removed, so a page
+/// whose body legitimately contains a code block is left alone.
+fn strip_code_fence(s: &str) -> String {
+    let trimmed = s.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed.to_string();
+    };
+    // The opening fence may carry an info string (```markdown); drop that line.
+    let Some((_info, body)) = rest.split_once('\n') else {
+        return trimmed.to_string();
+    };
+    match body.trim_end().strip_suffix("```") {
+        Some(inner) => inner.trim().to_string(),
+        None => trimmed.to_string(),
     }
 }
 
@@ -1737,6 +1761,24 @@ mod tests {
     // -----------------------------------------------------------------------
     // Think-block stripping — pure, always runs, no model
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn strip_code_fence_unwraps_a_whole_output_fence() {
+        let raw = "```markdown\n# Page\n\n| a | b |\n```";
+        assert_eq!(strip_code_fence(raw), "# Page\n\n| a | b |");
+    }
+
+    #[test]
+    fn strip_code_fence_keeps_an_inner_code_block() {
+        let raw = "# Page\n\n```rust\nfn main() {}\n```\n\ntail";
+        assert_eq!(strip_code_fence(raw), raw);
+    }
+
+    #[test]
+    fn strip_code_fence_keeps_an_unclosed_fence() {
+        let raw = "```markdown\n# Page";
+        assert_eq!(strip_code_fence(raw), raw);
+    }
 
     #[test]
     fn strip_think_block_removes_leading_block() {

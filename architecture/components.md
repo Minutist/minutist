@@ -312,8 +312,9 @@ a GGUF text model through `llama-cpp-2`.
 **Owns:** llama-cpp-2 text-LLM lifecycle (process-wide `LlamaBackend`
 singleton, `LlamaSummariser::open` loads the GGUF once, fresh
 `LlamaContext` per call), the model-agnostic chat-template rendering path
-with a hand-built Gemma-turn-format fallback for when the bundled
-llama.cpp can't render a template newer than itself, chunked prefill
+(the GGUF's own Jinja template rendered with reasoning disabled, falling
+back to the legacy substring renderer and then a hand-built turn format),
+chunked prefill
 (`plan_prefill`, mandatory per `n_batch`), notes-weaving into a single
 chronological timeline when notes are anchored to the recording clock,
 the attachments-feed prompt section (leading, non-time-woven,
@@ -324,7 +325,8 @@ vision `MtmdContext` for document OCR, and the optional `external-ollama`
 dispatcher (`OllamaSummariser`, feature-gated, pulls in
 `reqwest`/`serde` only under that feature).
 
-**Dependency shape:** depends only on `common` (plus `llama-cpp-2`); no
+**Dependency shape:** depends only on `common` (plus `llama-cpp-2` and
+`serde_json`, which serialises the message array for the Jinja renderer); no
 new dependency edge from any of the features above — the model-exposure
 accessor for `chat-agent` and the vision surface are both additive
 without new crate edges.

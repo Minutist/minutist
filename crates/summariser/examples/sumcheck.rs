@@ -35,7 +35,10 @@ fn main() {
         let mmproj = std::path::PathBuf::from(&args[3]);
         let png = std::fs::read(&args[4]).unwrap();
         let threads: i32 = args.get(5).map(|s| s.parse().unwrap()).unwrap_or(8);
-        let config = SummariserConfig { threads, ..SummariserConfig::default() };
+        let config = SummariserConfig {
+            threads,
+            ..SummariserConfig::default()
+        };
         let t_load = Instant::now();
         let s = LlamaSummariser::open(args[1].clone().into(), config).unwrap();
         eprintln!("STAT load_secs={:.1}", t_load.elapsed().as_secs_f64());

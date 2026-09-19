@@ -22,7 +22,6 @@ minutist-common = { path = "../common" }
 # `[features]` above), so default-features is off here as it is for
 # llama-cpp-2 / sherpa-rs elsewhere in this workspace.
 transcribe-cpp = { version = "=0.2.3", default-features = false }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

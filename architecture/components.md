@@ -258,13 +258,16 @@ on one runtime, so the single-domain rationale no longer applies; both
 old crates stay live, per their own migration notes, until phase A5
 deletes them).
 
-**Owns:** `AsrBackend` for both models, transcribe.cpp's `Backend`/`Device`
-selection (Parakeet requests GPU unconditionally whenever a probe finds
-one, independent of the Qwen GPU-tier budget: its footprint is too small
-to need the tiered gating built for the two larger Qwen models), the
-degenerate-repetition output guard (ported unchanged from `asr-parakeet`,
-text-only and engine-agnostic), and mapping
-`transcribe_cpp::result::{Transcript,Segment,Word}` onto
+**Owns:** `AsrBackend` for both models, transcribe.cpp's `Backend` selection
+(Parakeet requests GPU unconditionally whenever a probe finds one,
+independent of the Qwen GPU-tier budget: its footprint is too small to need
+the tiered gating built for the two larger Qwen models; `Device` is not yet
+exposed, both configs hardcode `None`, the backend's automatic policy), the
+degenerate-repetition output guard (the check itself ported unchanged from
+`asr-parakeet`, but applied at both the whole-transcript and per-segment
+level here, since transcribe.cpp's own segmentation can split a runaway
+across several individually-short segments a chunk-wide check alone would
+miss), and mapping `transcribe_cpp::result::{Transcript,Segment,Word}` onto
 `common::Segment`/`common::WordTimestamp`. Each backend holds one
 `transcribe_cpp::Session` for its lifetime rather than reconstructing one
 per call. Orchestrator wiring (routing, GPU-plan resolution, language-hint

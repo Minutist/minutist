@@ -362,7 +362,6 @@ dependencies = [
  "hound",
  "minutist-common",
  "tempfile",
- "thiserror 1.0.69",
  "tracing",
  "transcribe-cpp",
 ]

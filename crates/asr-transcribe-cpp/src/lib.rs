@@ -69,9 +69,16 @@
 use std::path::{Path, PathBuf};
 
 use minutist_common::{AppError, AppResult, AsrBackend, AudioChunk, Segment, WordTimestamp};
-use transcribe_cpp::{
-    Backend, Model, ModelOptions, RunOptions, Session, TimestampKind, Transcript,
-};
+pub use transcribe_cpp::Backend;
+use transcribe_cpp::{Model, ModelOptions, RunOptions, Session, TimestampKind, Transcript};
+
+/// The only sample rate every backend here accepts (the workspace standard;
+/// `vad-chunker` never produces anything else). `transcribe_cpp::Session::run`
+/// takes a raw pointer and length, no rate parameter, so a mismatch is
+/// undetectable on the native side: it would silently decode at the wrong
+/// speed and return plausible-looking, wrong output. Checked once, in
+/// [`run_chunk`], for both backends.
+const SAMPLE_RATE: u32 = 16_000;
 
 // ---------------------------------------------------------------------------
 // Shared: model-file preflight (both backends load a single GGUF)
@@ -122,10 +129,25 @@ fn map_load_error(model_id: &str, err: transcribe_cpp::Error) -> AppError {
 }
 
 /// Map a `transcribe_cpp::Error` encountered during `Session::run` to this
-/// crate's `AppError` shape. `InputTooLong` and `Aborted` map to
-/// `InvalidInput`/`Cancelled` (recoverable, caller-actionable); the rest map
-/// to `Inference` (backend-internal failure) except `OutputTruncated`, which
-/// is not an error path here; see [`run_chunk`].
+/// crate's `AppError` shape.
+///
+/// - `InputTooLong`/`InvalidArgument`/`Nul`: caller-actionable, `InvalidInput`.
+/// - `Aborted`: `Cancelled`. Its partial transcript (unlike `OutputTruncated`'s
+///   in [`run_chunk`]) is discarded here; today that's a no-op, because
+///   nothing in this crate installs a `CancelToken`, so `Aborted` cannot
+///   occur. The moment cancellation is wired (a later phase), decide whether
+///   to surface the partial the same way `OutputTruncated` does.
+/// - `VersionMismatch`/`BadStructSize`: a build/header skew, not a per-call
+///   failure; every subsequent call on this backend will fail identically.
+///   `Internal`, not `Inference`, so callers don't treat it as transient.
+/// - `Busy`: an invariant violation, not an operational error: this crate
+///   never shares a `Session` across threads or holds a stream open across
+///   calls, so the C library's "one compute in flight per model" rule should
+///   never be contended. `Internal` if it somehow is.
+/// - Everything else (`Unsupported`, `Backend`, `OutOfMemory`, `ModelLoad`,
+///   `ModelFileNotFound`, `NotImplemented`, `Other`, and any future
+///   `#[non_exhaustive]` addition): `Inference`, this backend's generic
+///   per-call failure.
 fn map_run_error(backend: &str, err: transcribe_cpp::Error) -> AppError {
     use transcribe_cpp::Error as E;
     match err {
@@ -136,6 +158,9 @@ fn map_run_error(backend: &str, err: transcribe_cpp::Error) -> AppError {
         },
         E::Aborted { .. } => AppError::Cancelled,
         E::Unsupported(context) => AppError::Unsupported { context },
+        E::VersionMismatch(context) => AppError::Internal { context },
+        E::BadStructSize(context) => AppError::Internal { context },
+        E::Busy(context) => AppError::Internal { context },
         other => AppError::Inference {
             backend: backend.into(),
             context: other.to_string(),
@@ -146,7 +171,17 @@ fn map_run_error(backend: &str, err: transcribe_cpp::Error) -> AppError {
 /// Group `transcribe_cpp::Segment` rows (plus their `Word` children, matched
 /// by `seg_index`) into `common::Segment`s, converting chunk-relative
 /// millisecond offsets to recording-clock absolute ones. Applies the
-/// degenerate-repetition guard to each segment's text independently.
+/// degenerate-repetition guard at both the whole-transcript level and to each
+/// segment's text independently.
+///
+/// The whole-transcript check matters because `asr-parakeet` (this guard's
+/// origin) always emitted one segment per chunk, so a chunk-wide check WAS a
+/// per-segment check there. transcribe.cpp does its own segmentation:
+/// starved/discontinuous audio can decode as several short segments, each
+/// individually under `REPEAT_MIN_WORDS`/`PHRASE_MIN_WORDS`, that are
+/// collectively a repetition runaway. Checking `transcript.text` first
+/// catches that shape; the per-segment check below still catches a runaway
+/// concentrated in one long segment of a multi-segment transcript.
 ///
 /// `transcribe_cpp` always returns at least one segment spanning the whole
 /// input when any text was decoded (verified directly for both families: a
@@ -154,7 +189,24 @@ fn map_run_error(backend: &str, err: transcribe_cpp::Error) -> AppError {
 /// a `Word`-timestamped Parakeet run returns one segment with its words
 /// attached); no separate empty-segments fallback is needed.
 fn map_transcript(engine: &str, chunk: &AudioChunk, transcript: &Transcript) -> Vec<Segment> {
+    // `ms.max(0)` also maps an absent/untimed row (the crate documents `0` as
+    // "no timing provided" for speaker segments) to `chunk.start_ms`, making
+    // it indistinguishable from a real zero-offset timestamp. Parakeet always
+    // times its words when `TimestampKind::Word` is requested (this crate's
+    // only caller of this path), so that ambiguity does not arise in practice.
     let abs = |ms: i64| chunk.start_ms.saturating_add(ms.max(0) as u64);
+
+    if is_degenerate_repetition(transcript.text.trim()) {
+        tracing::warn!(
+            target: "asr-transcribe-cpp",
+            engine,
+            start_ms = chunk.start_ms,
+            end_ms = chunk.end_ms,
+            text_chars = transcript.text.chars().count(),
+            "dropping degenerate (repetition-runaway) ASR output (whole transcript); likely starved/discontinuous audio"
+        );
+        return Vec::new();
+    }
 
     let mut out = Vec::with_capacity(transcript.segments.len());
     for (idx, ts_seg) in transcript.segments.iter().enumerate() {
@@ -169,7 +221,7 @@ fn map_transcript(engine: &str, chunk: &AudioChunk, transcript: &Transcript) -> 
                 start_ms = chunk.start_ms,
                 end_ms = chunk.end_ms,
                 text_chars = text.chars().count(),
-                "dropping degenerate (repetition-runaway) ASR output; likely starved/discontinuous audio"
+                "dropping degenerate (repetition-runaway) ASR output (segment); likely starved/discontinuous audio"
             );
             continue;
         }
@@ -178,10 +230,13 @@ fn map_transcript(engine: &str, chunk: &AudioChunk, transcript: &Transcript) -> 
             .words
             .iter()
             .filter(|w| w.seg_index as usize == idx)
-            .map(|w| WordTimestamp {
-                start_ms: abs(w.t0_ms),
-                end_ms: abs(w.t1_ms),
-                text: w.text.clone(),
+            .map(|w| {
+                let start_ms = abs(w.t0_ms);
+                WordTimestamp {
+                    start_ms,
+                    end_ms: abs(w.t1_ms).max(start_ms),
+                    text: w.text.clone(),
+                }
             })
             .collect();
 
@@ -198,22 +253,23 @@ fn map_transcript(engine: &str, chunk: &AudioChunk, transcript: &Transcript) -> 
     out
 }
 
-/// Run one decode and map the result, logging length (never text: the
-/// crash-capture ring buffer lifts log lines into a user-facing diagnostic
-/// report, see `architecture/cross-cutting.md` "Crash capture").
+/// Interpret the outcome of `Session::run` into the transcript to map, or
+/// `None` when nothing usable was produced. Pure and unit-testable without a
+/// model: takes the `Result` `run` would have returned rather than a live
+/// `Session`, so the `OutputTruncated`-vs-partial-transcript logic (easy to
+/// get wrong, previously untested) has a seam to test through.
 ///
 /// `OutputTruncated` is not treated as a hard failure: the C API guarantees a
 /// partial transcript on this path (`Error::partial`), and a chunk that hit
 /// the generation budget still carries real transcribed content worth
 /// keeping; dropping it entirely would lose more than emitting it does.
-fn run_chunk(
+fn transcript_from_result(
     engine: &str,
-    session: &mut Session,
     chunk: &AudioChunk,
-    options: &RunOptions,
-) -> AppResult<Vec<Segment>> {
-    let transcript = match session.run(&chunk.samples, options) {
-        Ok(t) => t,
+    result: Result<Transcript, transcribe_cpp::Error>,
+) -> AppResult<Option<Transcript>> {
+    match result {
+        Ok(t) => Ok(Some(t)),
         Err(transcribe_cpp::Error::OutputTruncated { partial, .. }) => {
             tracing::warn!(
                 target: "asr-transcribe-cpp",
@@ -222,13 +278,52 @@ fn run_chunk(
                 end_ms = chunk.end_ms,
                 "decode hit the generation budget before end-of-stream; using the partial transcript"
             );
-            match partial {
-                Some(t) => *t,
-                None => return Ok(vec![]),
-            }
+            Ok(partial.map(|t| *t))
         }
-        Err(e) => return Err(map_run_error(engine, e)),
-    };
+        Err(e) => Err(map_run_error(engine, e)),
+    }
+}
+
+/// Reject a chunk whose sample rate isn't what every backend here expects.
+/// `Session::run` takes only a pointer and a length, no rate parameter, so a
+/// mismatch is undetectable on the native side: it would silently decode at
+/// the wrong speed and return plausible-looking, wrong output instead of an
+/// error. Pure and unit-testable without a session/model.
+fn check_sample_rate(engine: &str, chunk: &AudioChunk) -> AppResult<()> {
+    if chunk.sample_rate != SAMPLE_RATE {
+        return Err(AppError::InvalidInput {
+            context: format!(
+                "{engine} requires {SAMPLE_RATE} Hz mono, got {} Hz",
+                chunk.sample_rate
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Run one decode and map the result, logging length (never text: the
+/// crash-capture ring buffer lifts log lines into a user-facing diagnostic
+/// report, see `architecture/cross-cutting.md` "Crash capture").
+///
+/// No check against `Capabilities::max_audio_ms`/`SessionLimits::
+/// effective_max_audio_ms` here: an over-long chunk surfaces as
+/// `Error::InputTooLong`, mapped to `AppError::InvalidInput` below, rather
+/// than being split or truncated. This relies on `vad-chunker` bounding
+/// chunk length upstream; if a caller ever feeds unbounded audio directly,
+/// it will lose that chunk instead of getting a partial transcript.
+fn run_chunk(
+    engine: &str,
+    session: &mut Session,
+    chunk: &AudioChunk,
+    options: &RunOptions,
+) -> AppResult<Vec<Segment>> {
+    check_sample_rate(engine, chunk)?;
+
+    let transcript =
+        match transcript_from_result(engine, chunk, session.run(&chunk.samples, options))? {
+            Some(t) => t,
+            None => return Ok(vec![]),
+        };
 
     let segments = map_transcript(engine, chunk, &transcript);
     tracing::debug!(
@@ -319,11 +414,22 @@ pub struct ParakeetConfig {
 }
 
 impl ParakeetConfig {
+    /// Derives `n_threads` from the host CPU core count, capped at 6, rather
+    /// than defaulting to `0` (library default, effectively "all cores").
+    /// Ported from the old `asr-parakeet` crate's `ParakeetConfig::new`: a
+    /// fixed 4 left the 0.6B model riding the real-time edge on the target
+    /// APU, and the cap leaves cores for VAD, diarization, the UI, and the
+    /// OS. The rationale is model-and-host-specific, not tied to the old
+    /// sherpa-onnx runtime, so it survives the swap to transcribe.cpp.
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 6) as i32;
         Self {
             model_path: model_path.into(),
             backend: Backend::Auto,
-            n_threads: 0,
+            n_threads,
         }
     }
 }
@@ -620,6 +726,34 @@ mod tests {
     }
 
     #[test]
+    fn degenerate_repetition_split_across_short_segments_is_dropped() {
+        // Each individual segment is under REPEAT_MIN_WORDS (5) so a
+        // per-segment-only check would miss this; the whole-transcript check
+        // added after the review catches it. Regression test for the finding
+        // that a per-segment-only guard silently stops firing once
+        // transcribe.cpp's own segmentation splits a runaway into short
+        // pieces.
+        let repeated = "the the the the the the the the the the";
+        let transcript = Transcript {
+            text: repeated.into(),
+            raw_text: repeated.into(),
+            language: None,
+            timestamp_kind: TimestampKind::None,
+            segments: vec![
+                ts_seg(0, 250, "the the", 0),
+                ts_seg(250, 500, "the the", 0),
+                ts_seg(500, 750, "the the", 0),
+                ts_seg(750, 1_000, "the the the the", 0),
+            ],
+            speaker_segments: vec![],
+            words: vec![],
+            tokens: vec![],
+            timings: Timings::default(),
+        };
+        assert!(map_transcript("test", &chunk(0, 1_000), &transcript).is_empty());
+    }
+
+    #[test]
     fn degenerate_rejects_single_word_runaway() {
         assert!(is_degenerate_repetition(&"the ".repeat(10)));
         assert!(is_degenerate_repetition(
@@ -668,6 +802,103 @@ mod tests {
             }
             other => panic!("expected Inference, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn map_run_error_maps_version_mismatch_and_bad_struct_size_to_internal() {
+        // Permanent build/header faults, not per-call ones: Internal, not
+        // Inference, so a caller doesn't treat them as transient/retryable.
+        match map_run_error(
+            "test",
+            transcribe_cpp::Error::VersionMismatch("skew".into()),
+        ) {
+            AppError::Internal { .. } => {}
+            other => panic!("expected Internal, got {other:?}"),
+        }
+        match map_run_error("test", transcribe_cpp::Error::BadStructSize("abi".into())) {
+            AppError::Internal { .. } => {}
+            other => panic!("expected Internal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_run_error_maps_busy_to_internal() {
+        // An invariant violation given this crate's single-session-per-thread
+        // usage, not an operational error to retry.
+        match map_run_error("test", transcribe_cpp::Error::Busy("contended".into())) {
+            AppError::Internal { .. } => {}
+            other => panic!("expected Internal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transcript_from_result_passes_through_ok() {
+        let transcript = Transcript {
+            text: "hi".into(),
+            ..Default::default()
+        };
+        let out = transcript_from_result("test", &chunk(0, 1_000), Ok(transcript.clone()))
+            .expect("must succeed");
+        assert_eq!(out, Some(transcript));
+    }
+
+    #[test]
+    fn transcript_from_result_uses_the_partial_transcript_on_output_truncated() {
+        let partial = Transcript {
+            text: "partial".into(),
+            ..Default::default()
+        };
+        let err = transcribe_cpp::Error::OutputTruncated {
+            message: "budget exceeded".into(),
+            partial: Some(Box::new(partial.clone())),
+        };
+        let out =
+            transcript_from_result("test", &chunk(0, 1_000), Err(err)).expect("must not error");
+        assert_eq!(out, Some(partial));
+    }
+
+    #[test]
+    fn transcript_from_result_returns_none_when_output_truncated_has_no_partial() {
+        // Defensive: the C API always attaches a partial on this path
+        // (verified against session.rs), but this crate must not panic if a
+        // future version ever omits it.
+        let err = transcribe_cpp::Error::OutputTruncated {
+            message: "budget exceeded".into(),
+            partial: None,
+        };
+        let out =
+            transcript_from_result("test", &chunk(0, 1_000), Err(err)).expect("must not error");
+        assert_eq!(out, None);
+    }
+
+    #[test]
+    fn transcript_from_result_maps_other_errors() {
+        let err = transcribe_cpp::Error::InputTooLong("too long".into());
+        match transcript_from_result("test", &chunk(0, 1_000), Err(err)) {
+            Err(AppError::InvalidInput { .. }) => {}
+            other => panic!("expected Err(InvalidInput), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_sample_rate_rejects_wrong_rate() {
+        let bad_chunk = chunk(0, 100);
+        let bad_chunk = AudioChunk {
+            sample_rate: 48_000,
+            ..bad_chunk
+        };
+        match check_sample_rate("test-engine", &bad_chunk) {
+            Err(AppError::InvalidInput { context }) => {
+                assert!(context.contains("test-engine"));
+                assert!(context.contains("48000"));
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_sample_rate_accepts_16khz() {
+        assert!(check_sample_rate("test-engine", &chunk(0, 100)).is_ok());
     }
 
     #[test]
@@ -818,35 +1049,42 @@ mod tests {
             .transcribe_chunk(&chunk)
             .expect("transcription must succeed");
 
-        assert_eq!(segments.len(), 1, "must return exactly one segment");
-        let seg = &segments[0];
+        assert!(!segments.is_empty(), "must return at least one segment");
+        // Not asserting segments.len() == 1: transcribe.cpp does its own
+        // segmentation (see the module docs), so a future segmenter change
+        // splitting this clip should not fail a test that isn't about
+        // segmentation. Concatenate across segments for the content checks.
+        //
         // Unlike the old sherpa-onnx path (which always claimed the whole
         // chunk as one untrimmed segment), transcribe.cpp's own segmentation
         // trims leading silence within the buffer (verified directly: this
-        // fixture's segment starts ~240ms in, not at 0); bound rather than
-        // pin exactly.
+        // fixture's first segment starts ~240ms in, not at 0); bound the
+        // upper end only. A lower bound of `chunk.start_ms` is tautological
+        // given how `map_transcript` computes absolute offsets.
         assert!(
-            seg.start_ms >= chunk.start_ms && seg.start_ms < chunk.start_ms + 1_000,
-            "segment start_ms {} should be within 1s of the chunk start {}",
-            seg.start_ms,
+            segments[0].start_ms < chunk.start_ms + 1_000,
+            "first segment start_ms {} should be within 1s of the chunk start {}",
+            segments[0].start_ms,
             chunk.start_ms
         );
-        assert!(seg.speaker_id.is_none());
+        assert!(segments.iter().all(|s| s.speaker_id.is_none()));
 
-        let wer = word_error_rate(LIBRISPEECH_0_REFERENCE, &seg.text);
+        let text = segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wer = word_error_rate(LIBRISPEECH_0_REFERENCE, &text);
         assert!(
             wer <= 0.05,
-            "WER {:.2}% exceeds 5% threshold; transcript: {:?}",
-            wer * 100.0,
-            seg.text
+            "WER {:.2}% exceeds 5% threshold; transcript: {text:?}",
+            wer * 100.0
         );
 
-        assert!(
-            !seg.words.is_empty(),
-            "Parakeet must produce word timestamps"
-        );
+        let words: Vec<&WordTimestamp> = segments.iter().flat_map(|s| &s.words).collect();
+        assert!(!words.is_empty(), "Parakeet must produce word timestamps");
         let mut prev_start = 0u64;
-        for (i, w) in seg.words.iter().enumerate() {
+        for (i, w) in words.iter().enumerate() {
             assert!(
                 w.start_ms >= prev_start,
                 "word[{i}] start_ms {} is not monotonic (prev {prev_start})",
@@ -856,7 +1094,7 @@ mod tests {
             prev_start = w.start_ms;
         }
 
-        let dup8_score = dup8(&seg.text);
+        let dup8_score = dup8(&text);
         assert!(
             dup8_score < 0.05,
             "dup8 {dup8_score:.3} on a clean single-sentence clip indicates a decode regression"
@@ -877,22 +1115,25 @@ mod tests {
             .transcribe_chunk(&chunk)
             .expect("transcription must succeed");
 
-        assert_eq!(segments.len(), 1, "must return exactly one segment");
-        let seg = &segments[0];
+        assert!(!segments.is_empty(), "must return at least one segment");
         assert!(
-            seg.words.is_empty(),
+            segments.iter().all(|s| s.words.is_empty()),
             "Qwen has no timestamps at any granularity"
         );
 
-        let wer = word_error_rate(LIBRISPEECH_0_REFERENCE, &seg.text);
+        let text = segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wer = word_error_rate(LIBRISPEECH_0_REFERENCE, &text);
         assert!(
             wer <= 0.15,
-            "WER {:.2}% exceeds 15% threshold; transcript: {:?}",
-            wer * 100.0,
-            seg.text
+            "WER {:.2}% exceeds 15% threshold; transcript: {text:?}",
+            wer * 100.0
         );
 
-        let dup8_score = dup8(&seg.text);
+        let dup8_score = dup8(&text);
         assert!(
             dup8_score < 0.05,
             "dup8 {dup8_score:.3} on a clean single-sentence clip indicates a decode regression"

@@ -241,39 +241,44 @@ See `crates/asr-parakeet/src/lib.rs` for implementation detail.
 live (and this description kept accurate) until phase A5 of
 `ROADMAP_asr-transcribe-cpp-migration.md` deletes this crate.
 
-### `asr-transcribe-cpp` (target state, not yet built, see A2)
+### `asr-transcribe-cpp`
 **Crate:** `crates/asr-transcribe-cpp`
 
-`transcribe-cpp` binding that will replace both `asr-runtime` and
-`asr-parakeet` above once `ROADMAP_asr-transcribe-cpp-migration.md`'s
-Track A lands: NVIDIA Parakeet TDT 0.6B v3 (GGUF, Q8_0, the
-European-language backend, now with *native* word-level timestamps: no
+`transcribe-cpp` binding hosting NVIDIA Parakeet TDT 0.6B v3 (GGUF, Q8_0,
+the European-language backend, with *native* word-level timestamps: no
 BPE-aggregation heuristic needed, verified directly against the runtime)
 and Qwen3-ASR (0.6B and 1.7B GGUF, the general-language backend covering
-the ~27 non-European languages Parakeet doesn't). One crate, two
-`AsrBackend` implementations, replacing the current split (that split
-existed because llama-cpp-2/mtmd and sherpa-onnx were two unrelated
-runtimes), `transcribe-cpp` hosts both models on one runtime, so the
-single-domain rationale no longer applies.
+the ~27 non-European languages Parakeet doesn't; a single GGUF is
+sufficient here, unlike the old mtmd path's separate mmproj file (verified
+directly)). One crate, two `AsrBackend` implementations
+(`ParakeetBackend`/`QwenBackend`), replacing `asr-runtime` and
+`asr-parakeet` below (that split existed because llama-cpp-2/mtmd and
+sherpa-onnx were two unrelated runtimes; `transcribe-cpp` hosts both models
+on one runtime, so the single-domain rationale no longer applies; both
+old crates stay live, per their own migration notes, until phase A5
+deletes them).
 
-**Will own:** `AsrBackend` for both models, transcribe.cpp's
-`Backend`/`Device` selection (Parakeet requests GPU unconditionally
-whenever a probe finds one, independent of the Qwen GPU-tier budget: its
-footprint is too small to need the tiered gating built for the two larger
-Qwen models), and mapping `transcribe_cpp::result::{Transcript,Segment,
-Word,Token}` onto `common::Segment`/`common::WordTimestamp`. The
-orchestrator will route between the two models by language (25 European
-languages to Parakeet, everything else + auto-detect to Qwen) via
-`common::asr_engine_for_language`, same as today. Parakeet is CC-BY-4.0
-licensed, distinct from the Apache-2.0 Qwen models.
+**Owns:** `AsrBackend` for both models, transcribe.cpp's `Backend`/`Device`
+selection (Parakeet requests GPU unconditionally whenever a probe finds
+one, independent of the Qwen GPU-tier budget: its footprint is too small
+to need the tiered gating built for the two larger Qwen models), the
+degenerate-repetition output guard (ported unchanged from `asr-parakeet`,
+text-only and engine-agnostic), and mapping
+`transcribe_cpp::result::{Transcript,Segment,Word}` onto
+`common::Segment`/`common::WordTimestamp`. Each backend holds one
+`transcribe_cpp::Session` for its lifetime rather than reconstructing one
+per call. Orchestrator wiring (routing, GPU-plan resolution, language-hint
+mapping) is phase A4, not yet done; this crate is usable and tested in
+isolation. Parakeet is CC-BY-4.0 licensed, distinct from the Apache-2.0
+Qwen models.
 
 **Dependency shape:** `common`-only leaf.
 
-This crate does not exist yet; this section documents A2's target shape
-ahead of the code, per this repo's doc-first convention. Once A2 lands, drop
-the "(target state...)" qualifier and the "Will own" wording above; once A5
-deletes `asr-runtime`/`asr-parakeet`, delete their sections above and this
-note.
+See `crates/asr-transcribe-cpp/src/lib.rs` for implementation detail,
+including what did and did not carry over from the two crates it replaces
+(the `</asr_text>` wrapper strip and the CJK retry guard did not: the
+crate's own family post-processing already strips the wrapper, and the CJK
+guard's mean-logprob comparison has no equivalent signal in this API).
 
 ### `diarizer`
 **Crate:** `crates/diarizer`

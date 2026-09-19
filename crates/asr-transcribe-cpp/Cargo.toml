@@ -1,0 +1,30 @@
+[package]
+name = "asr-transcribe-cpp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+# GPU acceleration backends. All OFF by default -> the default build is
+# CPU-only and needs no GPU SDK, mirroring asr-runtime's pattern. Each
+# forwards to the matching transcribe-cpp backend feature.
+vulkan = ["transcribe-cpp/vulkan"]
+metal = ["transcribe-cpp/metal"]
+cuda = ["transcribe-cpp/cuda"]
+rocm = ["transcribe-cpp/rocm"]
+
+[dependencies]
+minutist-common = { path = "../common" }
+# Upstream's own default is `metal` (Apple-first); this workspace selects a
+# GPU backend per-platform at build time instead (vulkan on Windows/Linux, see
+# `[features]` above), so default-features is off here as it is for
+# llama-cpp-2 / sherpa-rs elsewhere in this workspace.
+transcribe-cpp = { version = "=0.2.3", default-features = false }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+hound = { workspace = true }
+tempfile = "3"

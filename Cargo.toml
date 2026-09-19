@@ -10,6 +10,7 @@ members = [
     "crates/model-registry",
     "crates/asr-runtime",
     "crates/asr-parakeet",
+    "crates/asr-transcribe-cpp",
     "crates/summariser",
     "crates/diarizer",
     "crates/orchestrator",

@@ -52,7 +52,7 @@ $ErrorActionPreference = 'Stop'
 # Toolchain + model paths
 # ---------------------------------------------------------------------------
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-$env:VULKAN_SDK    = 'C:\VulkanSDK\1.4.341.1'
+. "$PSScriptRoot\lib\vulkan-env.ps1"
 
 # Staged Qwen3-ASR Q8_0 model files.
 $env:MINUTIST_ASR_MODEL_PATH  = $AsrModelPath

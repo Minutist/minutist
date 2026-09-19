@@ -43,7 +43,7 @@ $ErrorActionPreference = 'Stop'
 # Toolchain paths
 # ----------------------------------------------------------------------
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-$env:VULKAN_SDK    = 'C:\VulkanSDK\1.4.341.1'
+. "$PSScriptRoot\lib\vulkan-env.ps1"
 
 # ----------------------------------------------------------------------
 # Sync WSL source to Windows

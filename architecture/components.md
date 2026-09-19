@@ -210,7 +210,7 @@ plausibility + logprob margin).
 
 See `crates/asr-runtime/src/lib.rs` for implementation detail.
 
-**Migration note:** being replaced by `asr-transcribe-cpp` below — kept
+**Migration note:** being replaced by `asr-transcribe-cpp` below; kept
 live (and this description kept accurate) until phase A5 of
 `ROADMAP_asr-transcribe-cpp-migration.md` deletes this crate.
 
@@ -237,28 +237,28 @@ distinct from the Apache-2.0 Qwen models.
 
 See `crates/asr-parakeet/src/lib.rs` for implementation detail.
 
-**Migration note:** being replaced by `asr-transcribe-cpp` below — kept
+**Migration note:** being replaced by `asr-transcribe-cpp` below; kept
 live (and this description kept accurate) until phase A5 of
 `ROADMAP_asr-transcribe-cpp-migration.md` deletes this crate.
 
-### `asr-transcribe-cpp` (target state — not yet built, see A2)
+### `asr-transcribe-cpp` (target state, not yet built, see A2)
 **Crate:** `crates/asr-transcribe-cpp`
 
 `transcribe-cpp` binding that will replace both `asr-runtime` and
 `asr-parakeet` above once `ROADMAP_asr-transcribe-cpp-migration.md`'s
 Track A lands: NVIDIA Parakeet TDT 0.6B v3 (GGUF, Q8_0, the
-European-language backend, now with *native* word-level timestamps — no
+European-language backend, now with *native* word-level timestamps: no
 BPE-aggregation heuristic needed, verified directly against the runtime)
 and Qwen3-ASR (0.6B and 1.7B GGUF, the general-language backend covering
 the ~27 non-European languages Parakeet doesn't). One crate, two
-`AsrBackend` implementations, replacing the current split — that split
+`AsrBackend` implementations, replacing the current split (that split
 existed because llama-cpp-2/mtmd and sherpa-onnx were two unrelated
-runtimes; `transcribe-cpp` hosts both models on one runtime, so the
+runtimes), `transcribe-cpp` hosts both models on one runtime, so the
 single-domain rationale no longer applies.
 
 **Will own:** `AsrBackend` for both models, transcribe.cpp's
 `Backend`/`Device` selection (Parakeet requests GPU unconditionally
-whenever a probe finds one, independent of the Qwen GPU-tier budget — its
+whenever a probe finds one, independent of the Qwen GPU-tier budget: its
 footprint is too small to need the tiered gating built for the two larger
 Qwen models), and mapping `transcribe_cpp::result::{Transcript,Segment,
 Word,Token}` onto `common::Segment`/`common::WordTimestamp`. The
@@ -269,7 +269,7 @@ licensed, distinct from the Apache-2.0 Qwen models.
 
 **Dependency shape:** `common`-only leaf.
 
-This crate does not exist yet — this section documents A2's target shape
+This crate does not exist yet; this section documents A2's target shape
 ahead of the code, per this repo's doc-first convention. Once A2 lands, drop
 the "(target state...)" qualifier and the "Will own" wording above; once A5
 deletes `asr-runtime`/`asr-parakeet`, delete their sections above and this

@@ -56,6 +56,21 @@
       ]
     },
     {
+      "id": "parakeet-tdt-0.6b-v3-q8_0",
+      "kind": "asr",
+      "display_name": "Parakeet TDT 0.6B v3 (Q8_0)",
+      "license": "cc-by-4.0",
+      "total_size_bytes": 739508576,
+      "files": [
+        {
+          "filename": "parakeet-tdt-0.6b-v3-Q8_0.gguf",
+          "url": "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/e8d63de0b525375ed2e8d99e2f6f0d1ac721c1dc/parakeet-tdt-0.6b-v3-Q8_0.gguf",
+          "size": 739508576,
+          "sha256": "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
+        }
+      ]
+    },
+    {
       "id": "qwen3-asr-1.7b-q8_0",
       "kind": "asr",
       "display_name": "Qwen3-ASR 1.7B (Q8_0)",

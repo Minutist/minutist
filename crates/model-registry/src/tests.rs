@@ -570,3 +570,144 @@ async fn verify_file_hash_missing_file_is_false_not_error() {
         .await
         .expect("missing file should be Ok(false), not an error"));
 }
+
+// -----------------------------------------------------------------------
+// Test 9: A3's Parakeet GGUF entry is pinned with its verified metadata.
+// -----------------------------------------------------------------------
+
+#[test]
+fn bundled_manifest_includes_transcribe_cpp_parakeet() {
+    const MANIFEST: &str = include_str!("../../../resources/models.json");
+    let entries = parse_manifest(MANIFEST.as_bytes()).expect("bundled manifest parses");
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id.0 == "parakeet-tdt-0.6b-v3-q8_0")
+        .expect("Parakeet transcribe.cpp entry exists");
+
+    assert_eq!(entry.kind, ModelKind::Asr);
+    assert_eq!(entry.license, "cc-by-4.0");
+    assert_eq!(entry.total_size_bytes, 739_508_576);
+    assert_eq!(entry.files.len(), 1);
+    assert_eq!(entry.files[0].filename, "parakeet-tdt-0.6b-v3-Q8_0.gguf");
+    assert_eq!(entry.files[0].size, 739_508_576);
+    assert_eq!(
+        entry.files[0].sha256,
+        "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
+    );
+    assert!(
+        entry.files[0]
+            .url
+            .contains("/resolve/e8d63de0b525375ed2e8d99e2f6f0d1ac721c1dc/"),
+        "the Parakeet download URL must pin the verified source commit"
+    );
+
+    let cache = tempfile::tempdir().expect("tempdir");
+    let (tx, _rx) = broadcast::channel(64);
+    let registry =
+        ModelRegistry::new(cache.path().to_path_buf(), entries, tx).expect("registry");
+    assert!(
+        registry
+            .list_models()
+            .iter()
+            .any(|status| status.id.0 == "parakeet-tdt-0.6b-v3-q8_0"),
+        "the registry must expose Parakeet through the model list"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires MINUTIST_TC_PARAKEET_PATH pointing to the 739 MB model file"]
+async fn bundled_parakeet_gguf_hash_matches_pinned_manifest() {
+    use crate::registry::verify_file_hash;
+
+    const MANIFEST: &str = include_str!("../../../resources/models.json");
+    let entries = parse_manifest(MANIFEST.as_bytes()).expect("bundled manifest parses");
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id.0 == "parakeet-tdt-0.6b-v3-q8_0")
+        .expect("Parakeet transcribe.cpp entry exists");
+    let path = std::env::var("MINUTIST_TC_PARAKEET_PATH")
+        .expect("MINUTIST_TC_PARAKEET_PATH must point to the pinned GGUF");
+
+    assert!(
+        verify_file_hash(std::path::Path::new(&path), &entry.files[0].sha256)
+            .await
+            .expect("hashing the pinned GGUF should succeed"),
+        "the local GGUF must match the manifest's pinned SHA-256"
+    );
+}
+
+// -----------------------------------------------------------------------
+// Test 10: the one-time legacy Parakeet cleanup is explicit and scoped.
+// -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn legacy_parakeet_cleanup_is_inert_while_manifest_entry_is_active() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_dir = dir.path().join("asr").join("parakeet-tdt-0.6b-v3-int8");
+    tokio::fs::create_dir_all(&legacy_dir)
+        .await
+        .expect("create legacy cache");
+    let sentinel = legacy_dir.join("encoder.int8.onnx");
+    tokio::fs::write(&sentinel, b"legacy model")
+        .await
+        .expect("seed legacy cache");
+
+    let registry = registry_with_entry(
+        dir.path().to_path_buf(),
+        make_entry(
+            "parakeet-tdt-0.6b-v3-int8",
+            "encoder.int8.onnx",
+            "http://example.com/encoder.int8.onnx",
+            b"legacy model",
+        ),
+    );
+
+    assert!(!registry
+        .remove_superseded_parakeet_int8_cache()
+        .await
+        .expect("active legacy entry keeps its cache"));
+    assert!(
+        sentinel.exists(),
+        "active model cache must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn legacy_parakeet_cleanup_removes_only_the_superseded_cache() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let legacy_dir = dir.path().join("asr").join("parakeet-tdt-0.6b-v3-int8");
+    let retained_dir = dir.path().join("asr").join("other-asr-model");
+    tokio::fs::create_dir_all(&legacy_dir)
+        .await
+        .expect("create legacy cache");
+    tokio::fs::create_dir_all(&retained_dir)
+        .await
+        .expect("create retained cache");
+    tokio::fs::write(legacy_dir.join("encoder.int8.onnx"), b"legacy model")
+        .await
+        .expect("seed legacy cache");
+    let retained_file = retained_dir.join("model.gguf");
+    tokio::fs::write(&retained_file, b"current model")
+        .await
+        .expect("seed retained cache");
+
+    let registry = registry_with_entry(
+        dir.path().to_path_buf(),
+        make_entry(
+            "other-asr-model",
+            "model.gguf",
+            "http://example.com/model.gguf",
+            b"current model",
+        ),
+    );
+
+    assert!(registry
+        .remove_superseded_parakeet_int8_cache()
+        .await
+        .expect("inactive legacy cache removal succeeds"));
+    assert!(!legacy_dir.exists(), "only the legacy cache is removed");
+    assert!(
+        retained_file.exists(),
+        "an unrelated model cache must remain untouched"
+    );
+}

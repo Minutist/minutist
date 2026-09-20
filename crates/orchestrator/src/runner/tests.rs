@@ -1,6 +1,6 @@
-use super::*;
 use super::asr_worker::*;
 use super::drain_loop::*;
+use super::*;
 
 // Convenience: ms-to-sample count at 16 kHz.
 fn ms_to_samples(ms: u64) -> usize {
@@ -8,66 +8,115 @@ fn ms_to_samples(ms: u64) -> usize {
 }
 
 // -----------------------------------------------------------------------
-// resolve_gpu_layers — the runtime GPU toggle wiring (pure, no model)
+// Resolved ASR configuration: model selection and CPU/GPU placement
 // -----------------------------------------------------------------------
 
-/// GPU off (`gpu_acceleration = false`) MUST force CPU (`0`), regardless of
-/// the compiled backend. GPU on MUST resolve to the compile-time ceiling —
-/// which is itself `0` in the default CPU-only build, so a CPU build is
-/// unaffected by the flag.
-#[test]
-fn resolve_gpu_layers_off_forces_cpu() {
-    assert_eq!(resolve_gpu_layers(false), 0, "GPU off must force CPU");
-
-    let on = resolve_gpu_layers(true);
-    assert_eq!(
-        on,
-        asr_runtime::default_n_gpu_layers(),
-        "GPU on must use the compile-time ceiling"
-    );
-    if cfg!(any(
-        feature = "vulkan",
-        feature = "metal",
-        feature = "cuda",
-        feature = "rocm"
-    )) {
-        assert_eq!(on, u32::MAX, "a GPU-feature build offloads all layers when on");
-    } else {
-        assert_eq!(on, 0, "a default CPU-only build stays on CPU even when on");
+fn cpu_plan() -> GpuPlan {
+    GpuPlan {
+        summariser_gpu: false,
+        asr_gpu: false,
+        effective_prefer_large: false,
     }
 }
 
-// -----------------------------------------------------------------------
-// resolve_transcription_language — the ASR language-hint wiring (pure)
-// -----------------------------------------------------------------------
-
-/// A real language name resolves to `Some(name)` (prefix-force), trimmed.
-/// The `"auto"` sentinel (case-insensitive), the empty string, and
-/// whitespace-only resolve to `None` (auto-detect, no prefix).
 #[test]
-fn resolve_transcription_language_maps_names_and_sentinel() {
-    assert_eq!(
-        resolve_transcription_language("English"),
-        Some("English".to_string())
+fn asr_config_auto_keeps_parakeet_when_gpu_is_available() {
+    let config = resolve_asr_config(
+        "English",
+        AsrModelSelection::Auto,
+        GpuAcceleration::Auto,
+        true,
+        GpuPlan {
+            asr_gpu: true,
+            effective_prefer_large: true,
+            ..cpu_plan()
+        },
     );
-    assert_eq!(
-        resolve_transcription_language("Spanish"),
-        Some("Spanish".to_string())
-    );
+    assert_eq!(config.engine, AsrEngine::ParakeetEuV3);
+    assert!(matches!(
+        config.backend_for(config.engine),
+        asr_transcribe_cpp::Backend::Auto
+    ));
+}
 
-    // The reserved sentinel maps to None, case-insensitively.
+#[test]
+fn asr_config_routes_qwen_and_respects_gpu_off() {
+    let large_qwen = resolve_asr_config(
+        "Arabic",
+        AsrModelSelection::Auto,
+        GpuAcceleration::Auto,
+        true,
+        GpuPlan {
+            asr_gpu: true,
+            effective_prefer_large: true,
+            ..cpu_plan()
+        },
+    );
+    assert_eq!(large_qwen.engine, AsrEngine::Qwen17B);
+    assert!(matches!(
+        large_qwen.backend_for(large_qwen.engine),
+        asr_transcribe_cpp::Backend::Auto
+    ));
+
+    let forced_parakeet_cpu = resolve_asr_config(
+        "English",
+        AsrModelSelection::ParakeetTdtV3,
+        GpuAcceleration::Off,
+        true,
+        cpu_plan(),
+    );
+    assert_eq!(forced_parakeet_cpu.engine, AsrEngine::ParakeetEuV3);
+    assert!(matches!(
+        forced_parakeet_cpu.backend_for(forced_parakeet_cpu.engine),
+        asr_transcribe_cpp::Backend::Cpu
+    ));
+}
+
+#[test]
+fn asr_config_explicit_selection_disables_cross_model_fallback() {
+    let config = resolve_asr_config(
+        "Arabic",
+        AsrModelSelection::Qwen17B,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(config.engine, AsrEngine::Qwen17B);
+    assert!(!config.allow_fallback);
+    assert!(matches!(
+        config.backend_for(config.engine),
+        asr_transcribe_cpp::Backend::Cpu
+    ));
+}
+
+#[test]
+fn asr_model_availability_falls_back_only_in_auto_mode() {
+    assert_eq!(
+        select_available_asr_engine(AsrEngine::ParakeetEuV3, true, |engine| {
+            engine == AsrEngine::Qwen06B
+        }),
+        Some(AsrEngine::Qwen06B)
+    );
+    assert_eq!(
+        select_available_asr_engine(AsrEngine::ParakeetEuV3, false, |engine| {
+            engine == AsrEngine::Qwen06B
+        }),
+        None
+    );
+}
+
+#[test]
+fn resolve_transcription_language_maps_full_names_to_iso_codes() {
+    assert_eq!(resolve_transcription_language("English"), Some("en".into()));
+    assert_eq!(resolve_transcription_language("Arabic"), Some("ar".into()));
+    assert_eq!(
+        resolve_transcription_language("  Spanish "),
+        Some("es".into())
+    );
+    assert_eq!(resolve_transcription_language("EN"), Some("en".into()));
     assert_eq!(resolve_transcription_language("auto"), None);
-    assert_eq!(resolve_transcription_language("Auto"), None);
-
-    // Empty / whitespace-only also map to None.
     assert_eq!(resolve_transcription_language(""), None);
-    assert_eq!(resolve_transcription_language("   "), None);
-
-    // A name is trimmed before forwarding.
-    assert_eq!(
-        resolve_transcription_language("  English "),
-        Some("English".to_string())
-    );
+    assert_eq!(resolve_transcription_language("unknown"), None);
 }
 
 // -----------------------------------------------------------------------
@@ -208,8 +257,7 @@ fn accumulator_flush_triggers_on_latency() {
     acc.append(0, 1000, &seg, None, false);
 
     // Simulate elapsed time comfortably beyond the latency window.
-    acc.last_vad_end_at =
-        Some(Instant::now() - Duration::from_secs_f32(LATENCY_WINDOW_SECS + 2.0));
+    acc.last_vad_end_at = Some(Instant::now() - Duration::from_secs_f32(LATENCY_WINDOW_SECS + 2.0));
 
     let latency_window = Duration::from_secs_f32(LATENCY_WINDOW_SECS);
     let should_flush = !acc.is_empty()
@@ -285,8 +333,7 @@ fn proportional_allocation_carries_live_labels_positionally() {
         Some("B".to_string()),
         Some("A".to_string()),
     ];
-    let segments =
-        emit_segments_proportional("alpha beta gamma delta", &vad_segments, &labels);
+    let segments = emit_segments_proportional("alpha beta gamma delta", &vad_segments, &labels);
     assert_eq!(segments.len(), 3);
     assert_eq!(segments[0].speaker_id.as_deref(), Some("A"));
     assert_eq!(segments[1].speaker_id.as_deref(), Some("B"));
@@ -298,8 +345,7 @@ fn proportional_allocation_carries_live_labels_positionally() {
 #[test]
 fn proportional_allocation_all_none_labels_yields_all_none() {
     let vad_segments = vec![(0u64, 1000u64), (1000, 2000)];
-    let segments =
-        emit_segments_proportional("alpha beta", &vad_segments, &[None, None]);
+    let segments = emit_segments_proportional("alpha beta", &vad_segments, &[None, None]);
     assert_eq!(segments.len(), 2);
     assert!(segments.iter().all(|s| s.speaker_id.is_none()));
 }
@@ -407,7 +453,9 @@ fn dispatch_flush_drops_oldest_when_queue_full() {
 
     // No drop yet → the live transcript is still complete.
     assert!(
-        !flush_queue.incomplete.load(std::sync::atomic::Ordering::Acquire),
+        !flush_queue
+            .incomplete
+            .load(std::sync::atomic::Ordering::Acquire),
         "incomplete must be false before any drop"
     );
 
@@ -426,10 +474,7 @@ fn dispatch_flush_drops_oldest_when_queue_full() {
 
     // Drain the queue and collect start_ms values.
     let deque = flush_queue.deque.lock().unwrap();
-    let starts: Vec<u64> = deque
-        .iter()
-        .map(|p| p.vad_segments[0].0)
-        .collect();
+    let starts: Vec<u64> = deque.iter().map(|p| p.vad_segments[0].0).collect();
 
     // The oldest (start_ms = 0) must have been dropped.
     assert!(
@@ -452,7 +497,9 @@ fn dispatch_flush_drops_oldest_when_queue_full() {
     // The drop must flag the transcript incomplete so ipc-bridge runs a
     // background re-transcribe of the complete audio after stop.
     assert!(
-        flush_queue.incomplete.load(std::sync::atomic::Ordering::Acquire),
+        flush_queue
+            .incomplete
+            .load(std::sync::atomic::Ordering::Acquire),
         "dropping a pending flush must set incomplete"
     );
 }
@@ -484,8 +531,14 @@ fn writer_send_failure_sets_incomplete() {
     };
     let mut backend = crate::test_support::StubAsrBackend::new("hello");
 
-    process_flush_with_backend(payload, &mut backend, &event_tx, &writer_cmd_tx, &incomplete)
-        .expect("a dropped writer send must not fail the flush itself");
+    process_flush_with_backend(
+        payload,
+        &mut backend,
+        &event_tx,
+        &writer_cmd_tx,
+        &incomplete,
+    )
+    .expect("a dropped writer send must not fail the flush itself");
 
     assert!(
         incomplete.load(Ordering::Acquire),
@@ -537,15 +590,20 @@ fn asr_worker_drains_full_burst_from_a_single_notify_wakeup() {
             .expect("test ModelRegistry construction should not fail"),
     );
 
+    let asr_config = resolve_asr_config(
+        "English",
+        AsrModelSelection::Auto,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
     let worker_queue = flush_queue.consumer_clone();
     let worker = std::thread::spawn(move || {
         run_asr_worker(
             worker_queue,
             Some(Box::new(crate::test_support::StubAsrBackend::new("hi"))),
             model_registry,
-            0,
-            None,
-            AsrEngine::ParakeetEuV3,
+            asr_config,
             event_tx,
             writer_cmd_tx,
         );
@@ -582,7 +640,11 @@ fn pause_excluding_no_pause_is_single_region() {
     pcm.extend(std::iter::repeat_n(0.5f32, ms_to_samples(1000)));
 
     let regions = pause_excluding_segments(&pcm);
-    assert_eq!(regions.len(), 1, "short quiet gap must not split the buffer");
+    assert_eq!(
+        regions.len(),
+        1,
+        "short quiet gap must not split the buffer"
+    );
     assert_eq!(regions[0].src_start, 0);
     assert_eq!(regions[0].src_end, pcm.len());
     assert_eq!(regions[0].excl_start_ms, 0);
@@ -653,8 +715,8 @@ fn build_online_diarizer_returns_none_when_model_absent() {
         license: "apache-2.0".into(),
     };
 
-    let registry = ModelRegistry::new(dir.path().to_path_buf(), vec![entry], event_tx)
-        .expect("registry");
+    let registry =
+        ModelRegistry::new(dir.path().to_path_buf(), vec![entry], event_tx).expect("registry");
 
     // Must be None, and must not have downloaded anything or panicked.
     let result = build_online_diarizer(&registry);
@@ -673,7 +735,7 @@ fn build_online_diarizer_returns_none_when_model_absent() {
 #[test]
 fn pcm_window_maps_within_single_region() {
     let pcm = vec![0.5f32; ms_to_samples(5000)]; // 5 s, no pause
-    // Excluding window [1000, 2000) ms.
+                                                 // Excluding window [1000, 2000) ms.
     let range = pcm_window_for_excluding_range(&pcm, 1000, 2000).expect("range");
     assert_eq!(range.start, ms_to_samples(1000));
     assert_eq!(range.end, ms_to_samples(2000));
@@ -751,11 +813,11 @@ fn cached_region_path_matches_per_call_path_across_many_requests() {
     let regions = pause_excluding_segments(&pcm);
 
     let requests: &[(u64, u64)] = &[
-        (0, 1000),        // wholly inside region 0
-        (1500, 2500),     // straddles the region 0 → region 1 pause
-        (2000, 4000),     // wholly inside region 1 (post first pause)
-        (2000, 10_000),   // straddles the region 1 → region 2 pause
-        (3000, 3100),     // inside region 2 (post second pause)
+        (0, 1000),          // wholly inside region 0
+        (1500, 2500),       // straddles the region 0 → region 1 pause
+        (2000, 4000),       // wholly inside region 1 (post first pause)
+        (2000, 10_000),     // straddles the region 1 → region 2 pause
+        (3000, 3100),       // inside region 2 (post second pause)
         (100_000, 101_000), // out of range
     ];
 
@@ -784,7 +846,11 @@ fn pcm16_wav_header_and_samples_are_canonical() {
     let samples = [0.0f32, 1.0, -1.0, 2.0];
     let wav = pcm16_wav(&samples);
 
-    assert_eq!(wav.len(), 44 + samples.len() * 2, "44-byte header + 2 B/sample");
+    assert_eq!(
+        wav.len(),
+        44 + samples.len() * 2,
+        "44-byte header + 2 B/sample"
+    );
     assert_eq!(&wav[0..4], b"RIFF");
     assert_eq!(&wav[8..12], b"WAVE");
     assert_eq!(&wav[12..16], b"fmt ");
@@ -958,13 +1024,19 @@ fn embedding_model_resolution_predicate_is_identical_for_offline_and_online() {
 
     // Positive: the embedding model file the registry places in the dir.
     assert!(predicate("model.onnx"), "primary .onnx name must match");
-    assert!(predicate("speaker_embedding.onnx"), "variant .onnx name must match");
+    assert!(
+        predicate("speaker_embedding.onnx"),
+        "variant .onnx name must match"
+    );
 
     // Negative: other file types in a model dir must NOT match.
     assert!(!predicate("model.bin"), ".bin must not match");
     assert!(!predicate("manifest.json"), ".json must not match");
     assert!(!predicate("README.md"), ".md must not match");
-    assert!(!predicate("model.onnxruntime"), "partial extension must not match");
+    assert!(
+        !predicate("model.onnxruntime"),
+        "partial extension must not match"
+    );
 
     // The model id used by both resolution paths is the same constant.
     // VoiceprintExtractor (WU1) relies on this: it is opened by the

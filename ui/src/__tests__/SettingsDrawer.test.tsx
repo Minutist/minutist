@@ -100,6 +100,7 @@ describe("SettingsDrawer", () => {
     // (the wire name `diarization_enabled` is unchanged).
     expect(screen.getByText("Identify speakers")).toBeInTheDocument();
     expect(screen.getByText("GPU acceleration")).toBeInTheDocument();
+    expect(screen.getByLabelText("Transcription model")).toBeInTheDocument();
     expect(screen.getByText("Capture call / system audio")).toBeInTheDocument();
     expect(
       screen.getByText("Start recording immediately on a new meeting"),
@@ -119,6 +120,27 @@ describe("SettingsDrawer", () => {
       .closest("label")!
       .querySelector("input") as HTMLInputElement;
     expect(ruled.checked).toBe(true);
+  });
+
+  it("warns when forced Parakeet does not support the selected language", () => {
+    act(() => {
+      useRecordingStore.setState({
+        settings: {
+          ...BASE_SETTINGS,
+          asr_model_selection: "parakeet_tdt_v3",
+          transcription_language: "Arabic",
+        },
+      });
+    });
+
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+
+    expect(screen.getByLabelText("Transcription model")).toHaveValue(
+      "parakeet_tdt_v3",
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "It remains selected for this language",
+    );
   });
 
   it("calls onClose on the Done button and on Escape", () => {

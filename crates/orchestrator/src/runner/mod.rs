@@ -14,9 +14,9 @@
 //! - Broadcasts meter frames via the shared `AppEvent` sender.
 //!
 //! The **ASR worker** runs as a separate `tokio::task::spawn_blocking` thread.
-//! It receives `FlushPayload`s from the runner, calls
-//! `asr_runtime.transcribe_chunk()`, and re-splits the result proportionally
-//! across VAD sub-segments (Phase 2).
+//! It receives `FlushPayload`s, transcribes through the resolved
+//! `asr-transcribe-cpp` backend, and re-splits the result proportionally across
+//! VAD sub-segments.
 //!
 //! ## Flush-sizing constants
 //!
@@ -52,12 +52,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use asr_runtime::{AsrRuntime, AsrRuntimeConfig};
 use audio_capture::{AudioFrameBatch, AudioStreams};
 use diarizer::{OnlineDiarizer, OnlineDiarizerConfig};
 use minutist_common::{
-    AppError, AppEvent, AppResult, AsrBackend, AsrEngine, AudioChunk, AudioMeterFrame, MeetingId,
-    MeetingMeta, ModelId, ModelStatusState, Segment,
+    AppError, AppEvent, AppResult, AsrBackend, AsrEngine, AsrModelSelection, AudioChunk,
+    AudioMeterFrame, GpuAcceleration, GpuPlan, MeetingId, MeetingMeta, ModelId, ModelStatusState,
+    Segment,
 };
 use model_registry::ModelRegistry;
 use persistence::MeetingWriter;
@@ -210,7 +210,9 @@ pub(crate) struct FlushQueue {
 impl FlushQueue {
     pub(crate) fn new() -> Self {
         Self {
-            deque: Arc::new(StdMutex::new(VecDeque::with_capacity(FLUSH_CHANNEL_CAP + 1))),
+            deque: Arc::new(StdMutex::new(VecDeque::with_capacity(
+                FLUSH_CHANNEL_CAP + 1,
+            ))),
             notify: Arc::new(Notify::new()),
             closed: Arc::new(AtomicBool::new(false)),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -422,11 +424,8 @@ pub(crate) struct RunnerHandle {
 /// `event_tx`       — the orchestrator's broadcast sender for `AppEvent`.
 /// `model_registry` — used to locate the ASR model on first flush.
 /// `meeting_id`     — used when emitting `TranscriptSegment` events.
-/// `n_gpu_layers`   — runtime-resolved GPU-offload count (from the
-///                    `gpu_acceleration` setting via [`resolve_gpu_layers`]).
-/// `language`       — runtime-resolved ASR language hint (from the
-///                    `transcription_language` setting via
-///                    [`resolve_transcription_language`]); `None` = auto-detect.
+/// `asr_config`     — start-resolved engine, backend placement, Qwen ISO hint,
+///                    and Auto-only availability fallback policy.
 /// `online_diarizer` — optional live diarizer (Phase B). When `Some`, the drain
 ///                    loop labels each VAD segment at SegmentEnd; when `None`
 ///                    (setting off / model absent / build failed) every segment
@@ -436,12 +435,7 @@ pub(crate) struct RunnerHandle {
 ///                    [`Orchestrator::prewarm_asr`] (live-test UX T2). When
 ///                    `Some`, it is handed to the ASR worker directly so the
 ///                    first record skips the cold model load; when `None`, the
-///                    worker lazy-inits the backend on the first flush (the
-///                    pre-existing path, never regressed).
-// Wiring boundary: it hands the runner its channels, handles, and the
-// start-resolved scalar config (n_gpu_layers, language, live diarizer). The
-// arguments are heterogeneous (not a cohesive value object), so a params struct
-// would add indirection without clarity; the >7 count is inherent to wiring.
+///                    worker lazy-inits the backend on the first flush.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_runner(
     streams: AudioStreams,
@@ -449,9 +443,7 @@ pub(crate) fn spawn_runner(
     event_tx: broadcast::Sender<AppEvent>,
     model_registry: Arc<ModelRegistry>,
     meeting_id: MeetingId,
-    n_gpu_layers: u32,
-    language: Option<String>,
-    engine: AsrEngine,
+    asr_config: ResolvedAsrConfig,
     online_diarizer: Option<Arc<OnlineDiarizer>>,
     prewarmed_backend: Option<Box<dyn AsrBackend + Send>>,
 ) -> RunnerHandle {
@@ -461,9 +453,7 @@ pub(crate) fn spawn_runner(
         event_tx,
         model_registry,
         meeting_id,
-        n_gpu_layers,
-        language,
-        engine,
+        asr_config,
         prewarmed_backend,
         online_diarizer,
     )
@@ -477,9 +467,7 @@ fn spawn_runner_inner(
     event_tx: broadcast::Sender<AppEvent>,
     model_registry: Arc<ModelRegistry>,
     meeting_id: MeetingId,
-    n_gpu_layers: u32,
-    language: Option<String>,
-    engine: AsrEngine,
+    asr_config: ResolvedAsrConfig,
     prebuilt_backend: Option<Box<dyn AsrBackend + Send>>,
     online_diarizer: Option<Arc<OnlineDiarizer>>,
 ) -> RunnerHandle {
@@ -504,9 +492,7 @@ fn spawn_runner_inner(
             worker_flush_queue,
             prebuilt_backend,
             asr_registry,
-            n_gpu_layers,
-            language,
-            engine,
+            asr_config,
             asr_event_tx,
             writer_cmd_tx,
         );
@@ -534,16 +520,8 @@ fn spawn_runner_inner(
 
 /// Spawn the drain runner with a pre-built ASR backend (test-only path).
 ///
-/// Accepts a `Box<dyn AsrBackend + Send>` that is used directly instead of
-/// lazily initialising `AsrRuntime` from the model registry. This allows
-/// integration tests to inject a stub backend without a real model file.
-///
-/// `online_diarizer` lets a test drive the Phase-B live-labelling path with a
-/// real `OnlineDiarizer` (env-gated positive case) or `None` (the always-on
-/// regression guard that proves transcription is unchanged when live
-/// diarization is off).
-///
-/// Available only under the `test-source` feature.
+/// The resolved production configuration is unreachable when a prebuilt backend
+/// is supplied, so the helper passes the harmless Auto/Qwen default.
 #[cfg(any(test, feature = "test-source"))]
 pub(crate) fn spawn_runner_with_backend(
     streams: AudioStreams,
@@ -554,19 +532,24 @@ pub(crate) fn spawn_runner_with_backend(
     backend: Box<dyn AsrBackend + Send>,
     online_diarizer: Option<Arc<OnlineDiarizer>>,
 ) -> RunnerHandle {
-    // The prebuilt backend is used directly, so the lazy production-path
-    // `n_gpu_layers`, `language`, and `engine` are all moot here — the init path
-    // is never reached. Pass the compile-time GPU ceiling for parity, `None`
-    // language (no prefix), and the CPU-default engine as the moot value.
+    let asr_config = resolve_asr_config(
+        "auto",
+        AsrModelSelection::Auto,
+        GpuAcceleration::Off,
+        false,
+        GpuPlan {
+            summariser_gpu: false,
+            asr_gpu: false,
+            effective_prefer_large: false,
+        },
+    );
     spawn_runner_inner(
         streams,
         writer,
         event_tx,
         model_registry,
         meeting_id,
-        asr_runtime::default_n_gpu_layers(),
-        None,
-        AsrEngine::Qwen06B,
+        asr_config,
         Some(backend),
         online_diarizer,
     )

@@ -8,6 +8,7 @@
 import { create } from "zustand";
 import { commands, unwrap, ipcErrorMessage } from "../ipc/client";
 import type {
+  AsrModelSelection,
   RecordingState,
   AudioDevice,
   GpuAcceleration,
@@ -20,6 +21,7 @@ import type { AppEvent } from "../ipc/app-event";
 import { useModelsStore } from "./models";
 import { withDiarizationEnabled } from "./diarization-settings";
 import { withGpuAcceleration } from "./gpu-acceleration-settings";
+import { withAsrModelSelection } from "./asr-model-selection-settings";
 import { withLiveAgentMode } from "./live-agent-settings";
 import { withPreloadSummariser } from "./preload-summariser-settings";
 import { withCaptureSystemAudio } from "./system-audio-settings";
@@ -187,6 +189,11 @@ export type RecordingStore = {
    * GPU/CPU. GPU offload only ever happens in a GPU-feature build.
    */
   setGpuAcceleration: (mode: GpuAcceleration) => Promise<void>;
+  /**
+   * Select the transcription engine, independently of GPU placement. `Auto`
+   * preserves language-first routing; explicit selections are honoured.
+   */
+  setAsrModelSelection: (selection: AsrModelSelection) => Promise<void>;
   /**
    * Set the live co-pilot mode ("off" by default), persisting via
    * `commands.updateSettings` — the same round-trip-through-settings pattern as
@@ -489,6 +496,12 @@ export const useRecordingStore = create<RecordingStore>((set, get) => ({
 
   setLiveAgentMode: async (mode) => {
     await updateSetting(get, set, (current) => withLiveAgentMode(current, mode));
+  },
+
+  setAsrModelSelection: async (selection) => {
+    await updateSetting(get, set, (current) =>
+      withAsrModelSelection(current, selection),
+    );
   },
 
   setPreloadSummariser: async (enabled) => {

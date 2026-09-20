@@ -20,13 +20,23 @@ import type { ReactNode } from "react";
 import { useRecordingStore } from "../state/recording";
 import { readDiarizationEnabled } from "../state/diarization-settings";
 import { readGpuAcceleration } from "../state/gpu-acceleration-settings";
+import {
+  forcedParakeetNeedsWarning,
+  readAsrModelSelection,
+} from "../state/asr-model-selection-settings";
 import { readLiveAgentMode } from "../state/live-agent-settings";
 import { readPreloadSummariser } from "../state/preload-summariser-settings";
 import { readCaptureSystemAudio } from "../state/system-audio-settings";
 import { readAutoStartRecordingOnNewMeeting } from "../state/auto-start-recording-settings";
 import { readNotesPaperRules } from "../state/notes-paper-settings";
 import { readTheme } from "../state/onboarding-settings";
-import type { GpuAcceleration, LiveAgentMode, Theme } from "../ipc/bindings";
+import { readTranscriptionLanguage } from "../state/transcription-language-settings";
+import type {
+  AsrModelSelection,
+  GpuAcceleration,
+  LiveAgentMode,
+  Theme,
+} from "../ipc/bindings";
 import { DevicePicker } from "./DevicePicker";
 import { LanguagePicker } from "./LanguagePicker";
 import { OutputLanguagePicker } from "./OutputLanguagePicker";
@@ -103,6 +113,9 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
     (s) => s.setDiarizationEnabled,
   );
   const setGpuAcceleration = useRecordingStore((s) => s.setGpuAcceleration);
+  const setAsrModelSelection = useRecordingStore(
+    (s) => s.setAsrModelSelection,
+  );
   const setLiveAgentMode = useRecordingStore((s) => s.setLiveAgentMode);
   const setPreloadSummariser = useRecordingStore(
     (s) => s.setPreloadSummariser,
@@ -118,6 +131,7 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
 
   const diarizationEnabled = readDiarizationEnabled(settings);
   const gpuAcceleration = readGpuAcceleration(settings);
+  const asrModelSelection = readAsrModelSelection(settings);
   const liveAgentMode = readLiveAgentMode(settings);
   const preloadSummariser = readPreloadSummariser(settings);
   const captureSystemAudio = readCaptureSystemAudio(settings);
@@ -125,6 +139,7 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
     readAutoStartRecordingOnNewMeeting(settings);
   const theme = readTheme(settings);
   const notesPaperRules = readNotesPaperRules(settings);
+  const transcriptionLanguage = readTranscriptionLanguage(settings);
 
   // Focus the close control on open, and close on Escape — the minimum dialog
   // affordances; mirrors the About dialog.
@@ -265,6 +280,36 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
               Auto detects your GPU memory and runs models on GPU when they fit,
               otherwise CPU.
             </p>
+          </div>
+          <div className="settings-drawer__field">
+            <label htmlFor="settings-asr-model">Transcription model</label>
+            <select
+              id="settings-asr-model"
+              value={asrModelSelection}
+              disabled={settings === null}
+              onChange={(e) =>
+                void setAsrModelSelection(e.target.value as AsrModelSelection)
+              }
+            >
+              <option value="auto">Auto</option>
+              <option value="parakeet_tdt_v3">Parakeet TDT v3</option>
+              <option value="qwen_06b">Qwen3-ASR 0.6B</option>
+              <option value="qwen_17b">Qwen3-ASR 1.7B</option>
+            </select>
+            <p className="settings-drawer__hint">
+              Auto uses Parakeet for supported selected languages, otherwise
+              Qwen. GPU acceleration controls placement, not the Auto model
+              choice.
+            </p>
+            {forcedParakeetNeedsWarning(
+              asrModelSelection,
+              transcriptionLanguage,
+            ) && (
+              <p className="settings-drawer__hint" role="alert">
+                Parakeet supports English and European languages. It remains
+                selected for this language, but transcription may be unreliable.
+              </p>
+            )}
           </div>
           <div className="settings-drawer__field">
             <label htmlFor="settings-live-agent">Live assistant</label>

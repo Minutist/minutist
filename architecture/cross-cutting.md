@@ -398,69 +398,51 @@ misfire — e.g. a spurious language switch (Qwen3-ASR auto-detects language per
 call and has no hint). A prompt-level language hint is the planned mitigation
 (tracked separately), not a chunk-sizing concern.
 
-**Preserve original-timeline silences.** Concatenating VAD-trimmed
-utterances back-to-back into the batched
-buffer causes Qwen3-ASR to enter a greedy-decode loop after the first
-few words. Reconstructing the inter-utterance silences via zero-padding
-between segments restored correct output. Qwen3-ASR appears to use
-internal silences as sentence-boundary anchors. The orchestrator MUST
-keep original-timeline gaps between VAD segments (cap individual gaps
-at ~3 s to bound the batch); do not "compact" VAD-bounded audio
-before dispatching to mtmd.
+**Preserve original-timeline silences.** Concatenating VAD-trimmed utterances
+back-to-back can cause greedy-decode loops after the first few words.
+Reconstructing inter-utterance silences via zero-padding restored correct output.
+The orchestrator MUST keep original-timeline gaps between VAD segments (cap
+individual gaps at ~3 s to bound the batch); do not compact VAD-bounded audio
+before dispatching to transcribe.cpp.
 
-**Early-stop on `</asr_text>`.** Qwen3-ASR's output schema wraps the
-transcript as `language English<asr_text>...</asr_text>`. The model
-does not always emit `<|im_end|>` (EOG); it instead generates
-hallucinated continuation past the real transcript end. `asr-runtime` MUST stop generation on
-`</asr_text>` in addition to EOG.
-
-Alternative strategies (pad-to-30s-per-call, post-filter hallucinated
-tail) are documented in `spikes/asr/README.md` as fallbacks if batched-VAD's
-latency profile is unacceptable.
+Alternative strategies (pad-to-30s-per-call, post-filter hallucinated tail) are
+documented in `spikes/asr/README.md` as fallbacks if batched-VAD's latency
+profile is unacceptable.
 
 ## ASR engine routing
 
-There are two ASR backends behind `common::AsrBackend`: `asr-parakeet`
-(sherpa-onnx Parakeet TDT v3 — English + 24 EU languages, per-word timestamps,
-CPU) and `asr-runtime` (llama-cpp-2 Qwen3-ASR — 52 languages/dialects, no
-timestamps; 0.6B CPU default + optional 1.7B GPU tier).
+There are two ASR engines behind `common::AsrBackend`, both implemented by
+`asr-transcribe-cpp`: NVIDIA Parakeet TDT v3 (English + 24 European languages,
+native word timestamps) and Qwen3-ASR (0.6B and 1.7B, broad-language, no word
+timestamps). `asr-runtime` and `asr-parakeet` remain only as legacy workspace
+crates pending A5 deletion; the orchestrator has no production dependency on
+either.
 
-The engine is chosen **deterministically from the user's `transcription_language`
-setting AND the resolved GPU plan**, never by inspecting the audio (the language
-isn't known before transcription). The mapping is a pure function in `common`
-(`asr_engine_for_language`) so the orchestrator and the UI agree:
+`settings.asr_model_selection: AsrModelSelection` is the persistent model
+contract. It is resolved once at recording start and for every offline ASR
+entry point by `runner::resolve_asr_config`; its pure language route is
+`common::asr_engine_for_selection`:
 
-- the GPU large-Qwen tier fits (`GpuPlan::effective_prefer_large`) → **Qwen-1.7B**,
-  for every language, INCLUDING Parakeet's set. Qwen-1.7B out-transcribes
-  Parakeet on real-world (non-clean-benchmark) audio, so once the large tier
-  fits it takes priority over the language route rather than only applying
-  within the Qwen branch;
-- else, language ∈ Parakeet's set (English + the 24 EU locales) → **Parakeet**
-  (better English/EU accuracy + timestamps than the CPU-tier Qwen);
-- else, language ∈ Qwen-only (Chinese, Japanese, Korean, Arabic, …), or
-  `Auto-detect` (the `""`/`"auto"` sentinel) → **Qwen-0.6B**.
+- **Auto** (default): an explicitly selected Parakeet-supported language routes
+  to Parakeet. `Auto-detect`, Arabic, and every other language route to Qwen
+  1.7B only when `GpuPlan::effective_prefer_large` is true, otherwise Qwen
+  0.6B.
+- **Parakeet TDT v3**, **Qwen 0.6B**, and **Qwen 1.7B** force that engine.
+  Forced Parakeet outside its language set remains selected and the UI warns;
+  it is not silently replaced.
 
-The large tier is requested automatically — the call sites pass `true` as the
-`prefer_large_asr` argument to `resolve_gpu_plan`, and the VRAM clamp inside that
-function decides whether the 1.7B fits alongside whatever else is placed on GPU;
-if not, `effective_prefer_large` comes back `false` and the language route above
-applies instead. `GpuAcceleration::On` applies the same clamp. There is no
-user-facing "prefer large model" toggle: the large tier is always requested and
-the VRAM clamp is the sole decider, so no setting can force a 1.7B that would not
-fit on the available GPU. The orchestrator resolves the engine once at recording
-start (and at re-transcribe) in `runner::build_asr_backend`, mirroring how it
-already resolves the language hint and GPU layers.
+Selection and placement are separate. `GpuAcceleration::Off` sends every
+engine to transcribe.cpp's CPU backend. `On` requests its automatic GPU backend.
+In `Auto`, Qwen requests GPU only when `GpuPlan::asr_gpu` permits it, while
+Parakeet requests it whenever the shared probe found a GPU. GPU availability
+never changes a supported-language Auto route from Parakeet to Qwen.
 
-`model-registry` only fetches the model(s) for the selected engine; pulling all
-three is opt-in (disk) EXCEPT the large Qwen tier: because nothing else
-proactively fetches it (unlike the mandatory Qwen-0.6B onboarding download),
-`Orchestrator::prewarm_asr` spawns a background `ModelRegistry::ensure` for it
-whenever the routed engine resolves to `Qwen17B`, so a GPU-qualifying routing
-decision is actually honoured rather than silently falling back to whatever
-model happens to already be on disk (`spawn_asr_model_prefetch`, fire-and-forget,
-never blocks prewarm/startup). Parakeet itself is still download-on-demand only —
-a fresh English install without a qualifying GPU runs on Qwen-0.6B until the user
-downloads Parakeet from the Models surface.
+Model availability is separate again. An explicit selection with no downloaded
+model returns no backend and relies on the existing Models download surface;
+it never crosses to another model. Only Auto keeps the historical available
+model fallback order: Qwen 0.6B, Parakeet, then Qwen 1.7B, skipping its routed
+engine. The automatic Qwen-1.7B prewarm is retained only when Auto resolves to
+that tier; explicit selections are downloaded through Models.
 
 ## FFI null-safety at C-API boundaries
 
@@ -1290,11 +1272,11 @@ categories. Cross-cutting rules:
   integrated GPU) keeps the per-refresh prefill small. Subsequent `seed_prefix`
   calls on the same `LiveSession` are no-ops.
 
-- **ASR(CPU) vs LLM(GPU): no contention.** ASR (`asr-runtime` /
-  `asr-parakeet`) runs on CPU via `sherpa-onnx` or llama.cpp CPU layers. The live
-  agent (and the summariser) run on the GPU via Vulkan. These are distinct compute
-  resources; there is no hardware contention between a live decode refresh and a
-  concurrent ASR pass.
+- **ASR and LLM GPU contention.** `asr-transcribe-cpp` may use the same GPU as
+  the live agent and summariser when ASR placement is `Auto` or `On`. The VRAM
+  plan reserves model headroom but does not serialize concurrent inference, so
+  decode throughput can contend during a live refresh. `GpuAcceleration::Off`
+  forces ASR to CPU when isolation is more important than acceleration.
 
 - **LLM-vs-LLM contention (v1 known hazard).** The live agent holds a dedicated
   `LlamaContext` (n_ctx = 32 768) but borrows the same `Arc<LlamaSummariser>` model
@@ -2563,30 +2545,27 @@ GPU acceleration is selected at **build time** via Cargo features, all **OFF by
 default** so the default `cargo build --workspace` is CPU-only and needs no GPU
 SDK installed. Feature names match the backend they enable:
 
-- `vulkan` / `metal` / `cuda` / `rocm` forward to `llama-cpp-2/<backend>` (the
-  ASR + summariser path).
-- `cuda` forwards to `sherpa-rs/cuda` (the diarizer + Parakeet ASR path);
-  there is no Vulkan/Metal diarization backend, so on those platforms both
-  stay on the ONNX Runtime CPU EP. No `directml` feature: `diarizer` and
-  `asr-parakeet` both hardcode the ONNX Runtime provider string to CPU
-  regardless of build features, so a DirectML feature would link without ever
-  requesting that provider — not exposed until the provider selection is
-  actually wired to the build feature.
+- `vulkan` / `metal` / `cuda` / `rocm` forward to both
+  `llama-cpp-2/<backend>` (summariser and chat) and
+  `asr-transcribe-cpp/<backend>` (both ASR engines).
+- `cuda` also forwards to `diarizer/cuda`. There is no Vulkan/Metal
+  diarization backend, so diarization stays on the ONNX Runtime CPU EP on those
+  platforms. No `directml` feature is exposed until diarizer provider selection
+  is actually wired to it.
 
-Enabling a feature also offloads work to the device, but the per-model placement
-is a **VRAM-aware runtime** decision driven by the tri-state
-`settings.gpu_acceleration: GpuAcceleration` (default `Auto`):
+Enabling a feature makes a GPU backend available, but runtime placement is
+selected by the tri-state `settings.gpu_acceleration: GpuAcceleration` (default
+`Auto`):
 
-- **`Auto`** (default) probes the GPU's reported VRAM at each model-load moment
-  and offloads a model to the GPU only when it fits, else CPU.
-- **`On`** forces full GPU offload; the VRAM clamp for the large ASR tier still
-  applies (a no-probe `On` cannot confirm the 1.7B fits, so it falls back to the
-  small tier in that case).
-- **`Off`** forces CPU without consulting the probe — the
-  runtime escape hatch for weak GPUs / driver trouble.
+- **`Auto`** (default) uses `GpuPlan::asr_gpu` for Qwen and a successful shared
+  GPU probe for Parakeet; otherwise each runs on CPU.
+- **`On`** requests transcribe.cpp's automatic GPU backend for either engine.
+  The VRAM plan still decides whether Auto chooses Qwen 1.7B or Qwen 0.6B.
+- **`Off`** explicitly configures transcribe.cpp's CPU backend for either
+  engine, without probing.
 
-In a default CPU-only build the setting has no effect (the compile-time ceiling
-is already `0`, and `probe_primary_gpu()` returns `None`).
+In a CPU-only build, transcribe.cpp resolves these requests to CPU, so the
+setting remains a safe no-op.
 
 **The probe + the plan.** `common` owns both halves (so the plan + its tests
 build CPU-only):
@@ -2603,21 +2582,16 @@ build CPU-only):
   composes both (always passing `prefer_large_asr = true`) — the one call every
   model-load decision site uses, so a decision never probes twice.
 
-**Policy.** Placement is **binary per model** (whole model on GPU or on CPU):
-partial layer offload is slower than CPU for models this small, and the existing
-`n_gpu_layers` resolution is already binary. The large ASR tier is **requested
-automatically** (call sites pass `prefer_large_asr = true`); the VRAM clamp in
-`resolve_gpu_plan` decides whether it fits. Under `Auto` the plan **budgets the
-summariser FIRST** (it stays resident while an ASR model loads when
-`preload_summariser` is on), then budgets ASR against the **remaining** headroom
-and downgrades to the small tier (`effective_prefer_large = false`) when the 1.7B
-would not fit — running the 1.7B model purely on CPU is strictly worse than the
-0.6B CPU default. `On` applies the same VRAM clamp to the large ASR tier. The decision base is
-`total_bytes × headroom` (0.90 discrete, 0.50 integrated), **not `free_bytes`**:
-a Vulkan device without `VK_EXT_memory_budget` reports `free == total`, so `free`
-is trusted only to *tighten* the budget when it is a credible smaller number.
-**A `None` probe (no GPU / probe failed) fails safe to CPU** — a false "fits"
-risks an out-of-memory load or a silent host-memory spill.
+**Policy.** `GpuPlan` budgets the summariser first, then Qwen against remaining
+headroom. In Auto, `effective_prefer_large` selects Qwen 1.7B only when that
+tier fits; otherwise Auto selects Qwen 0.6B. Explicit Qwen 1.7B selection does
+not change to Qwen 0.6B when CPU placement is selected, because model choice
+and placement are separate contracts. The decision base is `total_bytes ×
+headroom` (0.90 discrete, 0.50 integrated), **not `free_bytes`**: a Vulkan
+device without `VK_EXT_memory_budget` reports `free == total`, so `free` is
+trusted only to *tighten* the budget when it is a credible smaller number. A
+`None` probe fails safe to CPU in Auto: a false fit risks an out-of-memory load
+or a silent host-memory spill.
 
 **The VRAM thresholds are PROVISIONAL ESTIMATES pending live-hardware
 validation.** The decision constants live as named `const`s in `common`
@@ -2635,32 +2609,22 @@ is pure, so the policy re-tests without a GPU after any change. KNOWN GAPS to
 confirm on real hardware: the Gemma KV estimate, whether Vulkan reports
 `free == total` here, and the integrated-GPU `0.50` cap.
 
-Wiring: `asr-runtime`'s `AsrRuntimeConfig` and `summariser`'s `SummariserConfig`
-each carry a `n_gpu_layers: u32` field whose `Default` is the cfg-gated
-compile-time ceiling (`default_n_gpu_layers()` / `gpu_layers()` → `u32::MAX`,
-clamped to `i32::MAX` = "all layers", when a GPU feature is compiled in, else
-`0`). The model-open site uses `config.n_gpu_layers` for `with_n_gpu_layers(...)`,
-and the mtmd `use_gpu` is derived from `config.n_gpu_layers > 0`. Each consumer
-computes **one** `GpuPlan` per model-load decision and maps the relevant boolean
-to the layer count: the orchestrator's private `gpu_plan()` helper feeds
-`runner::resolve_gpu_layers(plan.asr_gpu)` for the live + offline-re-transcribe +
-re-listen + prewarm ASR sites (and `plan.effective_prefer_large` selects the ASR
-tier via `asr_engine_for_language`), while `ipc-bridge`'s held-summariser load
-feeds `commands::resolve_summariser_gpu_layers(plan.summariser_gpu)`. Each
-`resolve_*_gpu_layers(enabled: bool)` helper takes the plan boolean.
-llama.cpp falls back to CPU
-at runtime when no device is present, so a GPU-feature build is still safe on a
-CPU-only machine.
+Wiring: `summariser::SummariserConfig` retains its `n_gpu_layers: u32` field.
+ASR uses transcribe.cpp's `Backend` enum instead: `runner::resolve_asr_config`
+maps `GpuAcceleration`, the one resolved `GpuPlan`, and probe presence to CPU
+or automatic backend placement. It applies that configuration at every live,
+offline re-transcribe, re-listen, split, and prewarm ASR entry point.
+`ipc-bridge` maps `plan.summariser_gpu` to
+`commands::resolve_summariser_gpu_layers`. A GPU-feature build remains safe on
+a CPU-only machine because the backend resolves to CPU when no device exists.
 
 The features fan out through a single chain so the app binary is the only place
 a backend is chosen: `minutist` (src-tauri) → `ipc-bridge` → {`summariser`,
-`chat-agent`, `orchestrator` → {`asr-runtime`, `diarizer`}}. `ipc-bridge` is the
-fan-out point because it sits above `summariser` (direct dep), `chat-agent` (the
-held-model chat engine, which forwards `vulkan`/`metal`/`cuda`/`rocm` to its own
-`llama-cpp-2` so a GPU build links the chat engine against the same process-wide
-`LlamaBackend` as summariser/asr-runtime), and `orchestrator` (which owns
-`asr-runtime` + `diarizer`); the orchestrator does NOT depend on summariser
-(rule A5), so summariser is reached via ipc-bridge, not orchestrator.
+`chat-agent`, `orchestrator` → {`asr-transcribe-cpp`, `diarizer`}}.
+`ipc-bridge` is the fan-out point because it sits above `summariser` (direct
+dependency), `chat-agent` (which forwards `vulkan`/`metal`/`cuda`/`rocm` to its
+own `llama-cpp-2`), and `orchestrator`. The orchestrator does not depend on
+summariser (rule A5), so summariser is reached via ipc-bridge, not orchestrator.
 
 **Q7 — one artefact per platform.** v1 ships a single build per OS with a
 portable backend — **Vulkan** on Windows/Linux, **Metal** on macOS — and

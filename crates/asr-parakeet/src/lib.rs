@@ -1,22 +1,9 @@
-//! `asr-parakeet` — NVIDIA Parakeet TDT 0.6B v3 via sherpa-onnx, implementing
-//! [`minutist_common::AsrBackend`] with per-word timestamps.
+//! Legacy NVIDIA Parakeet TDT 0.6B v3 sherpa-onnx implementation of
+//! [`minutist_common::AsrBackend`] with reconstructed word timestamps.
 //!
-//! # Why a separate crate from `asr-runtime`
-//!
-//! Keeps the single-domain rule: `asr-runtime` is the llama-cpp-2/Qwen
-//! domain, this is the sherpa-onnx/Parakeet domain (sherpa-onnx already
-//! enters the workspace via `diarizer`; this is its second consumer, FFI via
-//! `sherpa-rs`, the same `=0.6.8` pin). The two backends are interchangeable
-//! behind `Box<dyn AsrBackend + Send>`; the orchestrator selects one per the
-//! resolved transcription language (`runner::build_asr_backend`).
-//!
-//! # Language routing
-//!
-//! Parakeet TDT v3 covers 25 European languages (English + EU). Languages
-//! outside that set, and `Auto-detect`, route to the Qwen `asr-runtime`
-//! tiers instead (broadest coverage). The mapping is a pure function in
-//! `common` (`asr_engine_for_language`) so the UI and the orchestrator agree
-//! on it.
+//! This crate is retained temporarily for A5 migration cleanup. Production
+//! orchestrator routes use `asr-transcribe-cpp`; no live code selects this
+//! backend.
 //!
 //! # Binding note
 //!

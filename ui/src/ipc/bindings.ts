@@ -1455,6 +1455,15 @@ export type AppEvent =
  */
 export type AppEventPayload = AppEvent
 /**
+ * Persistent ASR model choice.
+ * 
+ * `Auto` is language-first: Parakeet for a supported explicitly selected
+ * language, otherwise the Qwen tier selected by the GPU plan. The other
+ * variants are intentional overrides and are never silently substituted by
+ * routing.
+ */
+export type AsrModelSelection = "auto" | "parakeet_tdt_v3" | "qwen_06b" | "qwen_17b"
+/**
  * One persisted attachment row for a meeting.
  * 
  * `persistence::attachments` stores a `Vec<AttachmentEntry>` as
@@ -2358,6 +2367,15 @@ onboarding_completed?: boolean;
  * portability".
  */
 gpu_acceleration?: GpuAcceleration; 
+/**
+ * ASR engine selection, independent of GPU placement.
+ * 
+ * `Auto` chooses Parakeet for an explicitly selected supported language,
+ * otherwise the Qwen tier selected by the resolved GPU plan. The explicit
+ * variants always choose that model; `GpuAcceleration` still determines
+ * whether it runs on GPU or CPU. An older store defaults to `Auto`.
+ */
+asr_model_selection?: AsrModelSelection; 
 /**
  * Whether to capture and mix the system/call (loopback) audio alongside
  * the microphone, so a Teams-style call transcribes all participants.

@@ -4,17 +4,16 @@
 //! speaker-turn boundary so the output segment list grows into per-speaker rows.
 //!
 //! All dev recordings on disk are Qwen-transcribed (no persisted `words`), so the
-//! split path has no live data; this re-runs Parakeet over the raw audio to
-//! produce the word timestamps the split needs — the only way to exercise the
-//! Parakeet path end-to-end on a real meeting.
+//! split path has no live data; this re-runs Parakeet over raw audio to produce
+//! native word timestamps.
 //!
-//! Gated on `MINUTIST_RECORDINGS_DIR` + `MINUTIST_PARAKEET_DIR` +
+//! Gated on `MINUTIST_RECORDINGS_DIR` + `MINUTIST_TC_PARAKEET_PATH` +
 //! `MINUTIST_DIARIZE_SEG_PATH` + `MINUTIST_DIARIZE_EMB_PATH`; skips cleanly
-//! otherwise. Run via `scripts/run-parakeet-acceptance-windows.ps1`.
+//! otherwise.
 
 use std::path::{Path, PathBuf};
 
-use asr_parakeet::{ParakeetBackend, ParakeetConfig};
+use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig};
 use diarizer::{DiarizerConfig, SherpaDiarizer};
 use minutist_common::{AsrBackend, AudioChunk, Segment};
 use persistence::read_audio_pcm;
@@ -51,27 +50,45 @@ fn find_recording(dir: &str) -> Option<PathBuf> {
 /// Transcribe the whole PCM with Parakeet by VAD-chunking it (the production
 /// segmenter) and decoding each VAD segment; `words` land on the recording clock
 /// via `AudioChunk::start_ms`.
-fn parakeet_segments(pcm: &[f32], parakeet_dir: &str) -> Vec<Segment> {
-    let mut backend = ParakeetBackend::new(ParakeetConfig::new(parakeet_dir))
-        .expect("open Parakeet backend");
+fn parakeet_segments(pcm: &[f32], parakeet_path: &str) -> Vec<Segment> {
+    let mut config = ParakeetConfig::new(PathBuf::from(parakeet_path));
+    config.backend = Backend::Cpu;
+    let mut backend = ParakeetBackend::new(config).expect("open Parakeet backend");
     let mut vad =
         VadChunker::open(&default_model_path(), VadConfig::default()).expect("open Silero VAD");
 
     let mut ends: Vec<(u64, u64, Vec<f32>)> = Vec::new();
     for ev in vad.process_samples(pcm, 0).expect("vad process") {
-        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, .. } = ev {
+        if let VadEvent::SegmentEnd {
+            start_ms,
+            end_ms,
+            samples,
+            ..
+        } = ev
+        {
             ends.push((start_ms, end_ms, samples));
         }
     }
     for ev in vad.flush_end_of_stream().expect("vad flush") {
-        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, .. } = ev {
+        if let VadEvent::SegmentEnd {
+            start_ms,
+            end_ms,
+            samples,
+            ..
+        } = ev
+        {
             ends.push((start_ms, end_ms, samples));
         }
     }
 
     let mut out: Vec<Segment> = Vec::new();
     for (start_ms, end_ms, samples) in ends {
-        let chunk = AudioChunk { samples, sample_rate: 16_000, start_ms, end_ms };
+        let chunk = AudioChunk {
+            samples,
+            sample_rate: 16_000,
+            start_ms,
+            end_ms,
+        };
         if let Ok(segs) = backend.transcribe_chunk(&chunk) {
             out.extend(segs.into_iter().filter(|s| !s.text.trim().is_empty()));
         }
@@ -80,19 +97,19 @@ fn parakeet_segments(pcm: &[f32], parakeet_dir: &str) -> Vec<Segment> {
 }
 
 #[test]
-#[ignore = "model-gated: set MINUTIST_RECORDINGS_DIR + MINUTIST_PARAKEET_DIR + \
+#[ignore = "model-gated: set MINUTIST_RECORDINGS_DIR + MINUTIST_TC_PARAKEET_PATH + \
             MINUTIST_DIARIZE_SEG_PATH + MINUTIST_DIARIZE_EMB_PATH"]
 fn parakeet_split_on_real_recording() {
-    let (recordings, parakeet_dir, seg, emb) = match (
+    let (recordings, parakeet_path, seg, emb) = match (
         env_ne("MINUTIST_RECORDINGS_DIR"),
-        env_ne("MINUTIST_PARAKEET_DIR"),
+        env_ne("MINUTIST_TC_PARAKEET_PATH"),
         env_ne("MINUTIST_DIARIZE_SEG_PATH"),
         env_ne("MINUTIST_DIARIZE_EMB_PATH"),
     ) {
         (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
         _ => {
             eprintln!(
-                "skipping: set MINUTIST_RECORDINGS_DIR + MINUTIST_PARAKEET_DIR \
+                "skipping: set MINUTIST_RECORDINGS_DIR + MINUTIST_TC_PARAKEET_PATH \
                  + MINUTIST_DIARIZE_SEG_PATH + MINUTIST_DIARIZE_EMB_PATH"
             );
             return;
@@ -114,7 +131,9 @@ fn parakeet_split_on_real_recording() {
         None => match find_recording(&recordings) {
             Some(m) => m,
             None => {
-                eprintln!("no multi-speaker recording with audio.opus under {recordings}; skipping");
+                eprintln!(
+                    "no multi-speaker recording with audio.opus under {recordings}; skipping"
+                );
                 return;
             }
         },
@@ -127,7 +146,7 @@ fn parakeet_split_on_real_recording() {
     );
 
     // 1. Parakeet transcript WITH word timestamps (the split's precondition).
-    let para = parakeet_segments(&pcm, &parakeet_dir);
+    let para = parakeet_segments(&pcm, &parakeet_path);
     let with_words = para.iter().filter(|s| !s.words.is_empty()).count();
     let total_words: usize = para.iter().map(|s| s.words.len()).sum();
     eprintln!(
@@ -145,8 +164,9 @@ fn parakeet_split_on_real_recording() {
     let diar = SherpaDiarizer::open(Path::new(&seg), Path::new(&emb), DiarizerConfig::default())
         .expect("open diarizer");
     let input_len = para.len();
-    let (split_on, count_on) =
-        diar.assign_speakers(&pcm, 16_000, para).expect("assign_speakers");
+    let (split_on, count_on) = diar
+        .assign_speakers(&pcm, 16_000, para)
+        .expect("assign_speakers");
 
     // overlay_speakers only ever KEEPS (1) or SPLITS (N) each input segment, so
     // the output is never shorter than the input; the delta is the number of
@@ -160,13 +180,19 @@ fn parakeet_split_on_real_recording() {
         split_on.len(),
         added
     );
-    assert!(split_on.len() >= input_len, "the split must not reduce the segment count");
+    assert!(
+        split_on.len() >= input_len,
+        "the split must not reduce the segment count"
+    );
 
     // Every emitted segment that got a label is single-speaker by construction
     // (split sub-segments carry one cluster). Report the labelled coverage; a
     // split sub-segment must carry no multi-speaker flag.
     let labelled = split_on.iter().filter(|s| s.speaker_id.is_some()).count();
-    let flagged = split_on.iter().filter(|s| !s.shared_speakers.is_empty()).count();
+    let flagged = split_on
+        .iter()
+        .filter(|s| !s.shared_speakers.is_empty())
+        .count();
     eprintln!(
         "labelled {}/{} segments; {} still carry a shared-speaker flag (Qwen-style no-words mixed)",
         labelled,

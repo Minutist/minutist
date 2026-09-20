@@ -1,25 +1,79 @@
 //! The ASR worker task: drains flush payloads from the runner's queue, transcribes each with the resolved ASR backend, and reports segments back to the runner.
 
-use super::*;
 use super::drain_loop::*;
+use super::*;
 
+use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig, QwenBackend, QwenConfig};
+
+/// Fully resolved ASR configuration shared by every live and offline entry
+/// point. `Auto` alone may fall back to another available model.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedAsrConfig {
+    pub(crate) engine: AsrEngine,
+    qwen_backend: Backend,
+    parakeet_backend: Backend,
+    pub(crate) language: Option<String>,
+    pub(crate) allow_fallback: bool,
+}
+
+impl ResolvedAsrConfig {
+    pub(crate) fn backend_for(&self, engine: AsrEngine) -> Backend {
+        match engine {
+            AsrEngine::ParakeetEuV3 => self.parakeet_backend.clone(),
+            AsrEngine::Qwen06B | AsrEngine::Qwen17B => self.qwen_backend.clone(),
+        }
+    }
+}
+
+/// Resolve model selection, execution placement, and the Qwen ISO language
+/// hint. GPU availability changes placement only; in `Auto`, it never changes
+/// a supported-language route from Parakeet to Qwen.
+pub(crate) fn resolve_asr_config(
+    transcription_language: &str,
+    model_selection: AsrModelSelection,
+    gpu_acceleration: GpuAcceleration,
+    gpu_detected: bool,
+    gpu_plan: GpuPlan,
+) -> ResolvedAsrConfig {
+    let engine = minutist_common::asr_engine_for_selection(
+        transcription_language,
+        model_selection,
+        gpu_plan.effective_prefer_large,
+    );
+    let qwen_backend = match gpu_acceleration {
+        GpuAcceleration::Off => Backend::Cpu,
+        GpuAcceleration::On => Backend::Auto,
+        GpuAcceleration::Auto if gpu_plan.asr_gpu => Backend::Auto,
+        GpuAcceleration::Auto => Backend::Cpu,
+    };
+    let parakeet_backend = match gpu_acceleration {
+        GpuAcceleration::Off => Backend::Cpu,
+        GpuAcceleration::On => Backend::Auto,
+        GpuAcceleration::Auto if gpu_detected => Backend::Auto,
+        GpuAcceleration::Auto => Backend::Cpu,
+    };
+
+    ResolvedAsrConfig {
+        engine,
+        qwen_backend,
+        parakeet_backend,
+        language: resolve_transcription_language(transcription_language),
+        allow_fallback: model_selection == AsrModelSelection::Auto,
+    }
+}
 
 /// The ASR worker runs as a dedicated `spawn_blocking` task. It drains
-/// `FlushPayload`s from the flush queue, transcribes each with the ASR
-/// runtime, emits `AppEvent::TranscriptSegment` events, and sends transcript
-/// segments back to the runner via `writer_cmd_tx` for persistence.
+/// `FlushPayload`s from the flush queue, transcribes each with transcribe.cpp,
+/// emits `AppEvent::TranscriptSegment` events, and sends transcript segments
+/// back to the runner via `writer_cmd_tx` for persistence.
 ///
 /// `prebuilt_backend`: when `Some`, the provided backend is used directly
-/// (test injection path). When `None`, the `AsrRuntime` is lazy-initialised
-/// on the first flush from the `model_registry` (production path).
+/// (test injection path). When `None`, the production backend is lazily
+/// initialised on the first flush from the `model_registry`.
 ///
-/// `n_gpu_layers`: the runtime-resolved GPU-offload count (from the
-/// `gpu_acceleration` setting via [`resolve_gpu_layers`]) applied to the lazily
-/// built production `AsrRuntime`.
-///
-/// `language`: the runtime-resolved ASR language hint (from the
-/// `transcription_language` setting via [`resolve_transcription_language`]);
-/// `None` = auto-detect. Passed by value into the one-shot `init_asr_backend`.
+/// `asr_config`: the start-resolved model, CPU/GPU placement, Qwen ISO language
+/// hint, and Auto-only availability-fallback policy. Passed by value into the
+/// one-shot initialiser.
 ///
 /// One flush is in-flight at a time: the worker pops one payload, processes
 /// it fully, then waits for the next notification.
@@ -28,9 +82,7 @@ pub(super) fn run_asr_worker(
     flush_queue: FlushQueue,
     prebuilt_backend: Option<Box<dyn AsrBackend + Send>>,
     model_registry: Arc<ModelRegistry>,
-    n_gpu_layers: u32,
-    language: Option<String>,
-    engine: AsrEngine,
+    asr_config: ResolvedAsrConfig,
     event_tx: broadcast::Sender<AppEvent>,
     writer_cmd_tx: mpsc::Sender<WriterCommand>,
 ) {
@@ -146,12 +198,7 @@ pub(super) fn run_asr_worker(
                     // `init_asr_backend` runs at most once (lazy init), but the
                     // borrow checker can't see that across the loop, so clone the
                     // owned hint into the one-shot call.
-                    let result = rt.block_on(init_asr_backend(
-                        &model_registry,
-                        engine,
-                        n_gpu_layers,
-                        language.clone(),
-                    ));
+                    let result = rt.block_on(init_asr_backend(&model_registry, asr_config.clone()));
                     match result {
                         Ok(Some(runtime)) => {
                             lazy_runtime = Some(runtime);
@@ -228,124 +275,141 @@ pub(super) fn run_asr_worker(
     }
 }
 
-/// Resolve the ASR `n_gpu_layers` from the runtime `gpu_acceleration` setting.
-///
-/// GPU offload happens ONLY when BOTH (a) the build was compiled with a GPU
-/// feature AND (b) the setting is on. `enabled == true` → the compile-time
-/// ceiling [`asr_runtime::default_n_gpu_layers`] (which is already `0` in a
-/// default CPU-only build, so a CPU build is unaffected by the flag);
-/// `enabled == false` → `0` (force CPU even in a GPU build). Pure + unit-tested
-/// so the wiring is verified without a model. See `architecture/cross-cutting.md`
-/// — "GPU portability".
-pub(crate) fn resolve_gpu_layers(enabled: bool) -> u32 {
-    if enabled {
-        asr_runtime::default_n_gpu_layers()
-    } else {
-        0
-    }
-}
-
-/// Resolve the ASR language hint from the `transcription_language` setting.
-///
-/// Mirrors [`resolve_gpu_layers`]: a pure, model-free mapping from the settings
-/// String to the `AsrRuntimeConfig.language: Option<String>` the runtime
-/// consumes. The reserved sentinel `"auto"` (case-insensitive), the empty
-/// string, and whitespace-only all map to `None` → no prefix → auto-detect
-/// (byte-identical to the pre-feature behaviour). Any other value is a full
-/// English language name, trimmed and forwarded verbatim → prefix-force.
+/// Map the transcription-language setting to the ISO 639-1 value transcribe.cpp
+/// expects. The UI persists full English names; `auto`, empty, and unknown
+/// values retain the backend's auto-detect behaviour.
 pub(crate) fn resolve_transcription_language(setting: &str) -> Option<String> {
-    let t = setting.trim();
-    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
-        None
-    } else {
-        Some(t.to_string())
+    let language = setting.trim().to_ascii_lowercase();
+    if language.len() == 2 && language.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return Some(language);
     }
+    let code = match language.as_str() {
+        "arabic" => "ar",
+        "bulgarian" => "bg",
+        "chinese" => "zh",
+        "croatian" => "hr",
+        "czech" => "cs",
+        "danish" => "da",
+        "dutch" => "nl",
+        "english" => "en",
+        "estonian" => "et",
+        "finnish" => "fi",
+        "french" => "fr",
+        "german" => "de",
+        "greek" => "el",
+        "hungarian" => "hu",
+        "italian" => "it",
+        "japanese" => "ja",
+        "korean" => "ko",
+        "latvian" => "lv",
+        "lithuanian" => "lt",
+        "maltese" => "mt",
+        "polish" => "pl",
+        "portuguese" => "pt",
+        "romanian" => "ro",
+        "russian" => "ru",
+        "slovak" => "sk",
+        "slovenian" => "sl",
+        "spanish" => "es",
+        "swedish" => "sv",
+        "ukrainian" => "uk",
+        _ => return None,
+    };
+    Some(code.to_string())
 }
 
 /// Map the resolved [`AsrEngine`] to its `resources/models.json` model id.
 pub(crate) fn engine_model_id(engine: AsrEngine) -> &'static str {
     match engine {
-        AsrEngine::ParakeetEuV3 => "parakeet-tdt-0.6b-v3-int8",
+        AsrEngine::ParakeetEuV3 => "parakeet-tdt-0.6b-v3-q8_0",
         AsrEngine::Qwen06B => "qwen3-asr-0.6b-q8_0",
         AsrEngine::Qwen17B => "qwen3-asr-1.7b-q8_0",
     }
 }
 
-/// Lazily initialise the ASR backend chosen by `engine` on the first flush.
+/// Resolve an available engine without changing the forced-selection contract.
+/// Auto preserves the existing missing-model fallback order; forced choices
+/// never cross to another model.
+pub(crate) fn select_available_asr_engine(
+    engine: AsrEngine,
+    allow_fallback: bool,
+    is_available: impl Fn(AsrEngine) -> bool,
+) -> Option<AsrEngine> {
+    if is_available(engine) {
+        return Some(engine);
+    }
+    if !allow_fallback {
+        return None;
+    }
+
+    [
+        AsrEngine::Qwen06B,
+        AsrEngine::ParakeetEuV3,
+        AsrEngine::Qwen17B,
+    ]
+    .into_iter()
+    .find(|candidate| *candidate != engine && is_available(*candidate))
+}
+
+/// Lazily initialise the ASR backend selected at recording start.
 ///
-/// `engine` is resolved at recording start from the `transcription_language`
-/// setting (and the GPU-model opt-in) via [`common::asr_engine_for_language`]:
-/// Parakeet (`asr-parakeet`, sherpa-onnx) for the languages it covers, else a
-/// Qwen tier (`asr-runtime`, llama-cpp-2 mtmd).
-///
-/// `n_gpu_layers` + `language` only affect the Qwen path — Parakeet is
-/// multilingual auto-detect and runs on the ONNX-Runtime CPU EP.
-///
-/// Returns `Ok(None)` if the selected model is not yet available (caller should
-/// skip the flush). Returns `Ok(Some(backend))` when initialisation succeeded.
+/// A missing model falls back only for `Auto`; an explicit selection returns
+/// `Ok(None)` so the caller uses the normal selected-model download/error path.
 pub(super) async fn init_asr_backend(
     model_registry: &ModelRegistry,
-    engine: AsrEngine,
-    n_gpu_layers: u32,
-    language: Option<String>,
+    asr_config: ResolvedAsrConfig,
 ) -> AppResult<Option<Box<dyn AsrBackend + Send>>> {
-    // Is a given model id locally `Available` (downloaded + hash-verified)? A
-    // synchronous, no-network check — the live path must never download or block.
     let is_available = |id: &ModelId| -> bool {
         model_registry
             .list_models()
             .into_iter()
-            .find(|s| &s.id == id)
-            .map(|s| matches!(s.status, ModelStatusState::Available { .. }))
+            .find(|status| &status.id == id)
+            .map(|status| matches!(status.status, ModelStatusState::Available { .. }))
             .unwrap_or(false)
     };
 
-    // Resolve the effective engine. The routed engine is preferred, but if its
-    // model isn't downloaded yet we fall back to any available ASR engine rather
-    // than silently producing no transcript (e.g. a fresh English install whose
-    // onboarding fetched only the Qwen model still transcribes via Qwen until
-    // Parakeet is downloaded). Preference keeps the broad Qwen-0.6B as the safety
-    // net, then Parakeet, then the GPU Qwen.
-    let routed_id = ModelId::from(engine_model_id(engine));
-    let (engine, model_id) = if is_available(&routed_id) {
-        (engine, routed_id)
-    } else {
-        let fallback = [AsrEngine::Qwen06B, AsrEngine::ParakeetEuV3, AsrEngine::Qwen17B]
-            .into_iter()
-            .filter(|&e| e != engine)
-            .find(|&e| is_available(&ModelId::from(engine_model_id(e))));
-        match fallback {
-            Some(fb) => {
-                tracing::warn!(
-                    target: "orchestrator",
-                    "routed ASR model {} not downloaded; falling back to {}",
-                    routed_id.0,
-                    engine_model_id(fb)
-                );
-                (fb, ModelId::from(engine_model_id(fb)))
-            }
-            None => {
-                tracing::debug!(
-                    target: "orchestrator",
-                    "no ASR model available (routed {}); skipping flush",
-                    routed_id.0
-                );
-                return Ok(None);
-            }
+    let engine = match select_available_asr_engine(
+        asr_config.engine,
+        asr_config.allow_fallback,
+        |candidate| is_available(&ModelId::from(engine_model_id(candidate))),
+    ) {
+        Some(engine) => engine,
+        None => {
+            let message = if asr_config.allow_fallback {
+                "no Auto ASR model available; skipping flush"
+            } else {
+                "selected ASR model not downloaded; skipping flush"
+            };
+            tracing::debug!(
+                target: "orchestrator",
+                model = engine_model_id(asr_config.engine),
+                "{message}"
+            );
+            return Ok(None);
         }
     };
+    if engine != asr_config.engine {
+        tracing::warn!(
+            target: "orchestrator",
+            "Auto ASR model {} not downloaded; falling back to {}",
+            engine_model_id(asr_config.engine),
+            engine_model_id(engine)
+        );
+    }
+    let model_id = ModelId::from(engine_model_id(engine));
 
-    let model_dir = model_registry.ensure(&model_id).await.map_err(|e| {
-        tracing::warn!(target: "orchestrator", "model ensure failed: {e}");
-        e
+    let model_dir = model_registry.ensure(&model_id).await.map_err(|error| {
+        tracing::warn!(target: "orchestrator", "model ensure failed: {error}");
+        error
     })?;
+    let backend = asr_config.backend_for(engine);
 
     match engine {
         AsrEngine::ParakeetEuV3 => {
-            // sherpa-onnx offline transducer; reads the 4 model files by name.
-            let backend = asr_parakeet::ParakeetBackend::new(
-                asr_parakeet::ParakeetConfig::new(model_dir.clone()),
-            )?;
+            let model_path = find_file_in_dir(&model_dir, |name| name.ends_with(".gguf"))?;
+            let mut config = ParakeetConfig::new(model_path);
+            config.backend = backend;
+            let backend = ParakeetBackend::new(config)?;
             tracing::info!(
                 target: "orchestrator",
                 "Parakeet ASR initialised from {}",
@@ -354,32 +418,19 @@ pub(super) async fn init_asr_backend(
             Ok(Some(Box::new(backend)))
         }
         AsrEngine::Qwen06B | AsrEngine::Qwen17B => {
-            // llama-cpp-2 mtmd. The convention is the first .gguf file in the
-            // model dir; mmproj is the file whose name contains "mmproj".
-            let gguf_path = find_file_in_dir(&model_dir, |name| {
+            let model_path = find_file_in_dir(&model_dir, |name| {
                 name.ends_with(".gguf") && !name.contains("mmproj")
             })?;
-            let mmproj_path = find_file_in_dir(&model_dir, |name| name.contains("mmproj"))?;
-
-            let config = AsrRuntimeConfig {
-                n_gpu_layers,
-                language,
-                ..AsrRuntimeConfig::default()
-            };
-            match AsrRuntime::new(&gguf_path, &mmproj_path, config) {
-                Ok(runtime) => {
-                    tracing::info!(
-                        target: "orchestrator",
-                        "Qwen ASR runtime initialised from {}",
-                        model_dir.display()
-                    );
-                    Ok(Some(Box::new(runtime)))
-                }
-                Err(e) => {
-                    tracing::warn!(target: "orchestrator", "ASR runtime init failed: {e}");
-                    Err(e)
-                }
-            }
+            let mut config = QwenConfig::new(model_path, model_id.0.clone());
+            config.backend = backend;
+            config.language = asr_config.language;
+            let backend = QwenBackend::new(config)?;
+            tracing::info!(
+                target: "orchestrator",
+                "Qwen ASR runtime initialised from {}",
+                model_dir.display()
+            );
+            Ok(Some(Box::new(backend)))
         }
     }
 }
@@ -530,7 +581,13 @@ pub(super) fn finalise_on_stop(
         match vad.flush_end_of_stream() {
             Ok(events) => {
                 for ev in events {
-                    if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
+                    if let VadEvent::SegmentEnd {
+                        start_ms,
+                        end_ms,
+                        samples,
+                        continues,
+                    } = ev
+                    {
                         // Live label from the un-padded slice (Phase B); this
                         // end-of-stream flush is a SegmentEnd site too.
                         let label = live_segment_label(online_diarizer, &samples);
@@ -597,4 +654,3 @@ pub(crate) fn find_file_in_dir(
         context: format!("no matching file found in {}", dir.display()),
     })
 }
-

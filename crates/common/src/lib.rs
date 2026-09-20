@@ -51,11 +51,10 @@
 //!   crosses IPC; per-crate error enums convert into it via `From`).
 //! - **Traits (the dependency-inversion seam)** — [`AsrBackend`],
 //!   [`Summariser`], [`DocVlm`], [`Embedder`].
-//! - **GPU placement** — [`GpuProbe`], [`GpuAcceleration`], [`GpuPlan`],
-//!   [`resolve_gpu_plan`], [`probe_and_resolve_gpu_plan`],
-//!   [`asr_engine_for_language`]: the pure VRAM-budget decision every
-//!   model-load call site uses, decoupled from the probe so it is
-//!   unit-testable without a GPU.
+//! - **GPU placement and ASR selection** — [`GpuProbe`], [`GpuAcceleration`],
+//!   [`GpuPlan`], [`resolve_gpu_plan`], [`probe_and_resolve_gpu_plan`],
+//!   [`AsrModelSelection`], [`asr_engine_for_selection`]: pure decisions
+//!   decoupled from hardware probing so they are unit-testable without a GPU.
 //! - **Diagnostics** — [`DiagnosticReport`], deliberately shaped with no
 //!   meeting-content field so a "Report a problem" payload cannot carry
 //!   transcript/notes/title/speaker-name text by construction.
@@ -1691,13 +1690,12 @@ pub type AppResult<T> = Result<T, AppError>;
 // Architectural traits
 // ---------------------------------------------------------------------------
 
-/// Synchronous ASR backend. Implementations live in `asr-runtime`
-/// (production) and may be mocked in tests.
+/// Synchronous ASR backend. Production implementations live in
+/// `asr-transcribe-cpp` and tests may use stubs.
 ///
-/// Threading: the trait is sync because real implementations are FFI-bound
-/// (llama.cpp) and don't expose async. Callers wrap calls in
-/// `tokio::task::spawn_blocking`. See `architecture/cross-cutting.md` —
-/// Threading model.
+/// Threading: the trait is sync because real implementations are FFI-bound and
+/// don't expose async. Callers wrap calls in `tokio::task::spawn_blocking`. See
+/// `architecture/cross-cutting.md` — Threading model.
 ///
 /// Lifecycle: implementations own their loaded model. `Drop` releases it.
 /// The trait does not include load / unload; the consuming crate constructs
@@ -1714,23 +1712,35 @@ pub trait AsrBackend: Send {
     fn transcribe_chunk(&mut self, chunk: &AudioChunk) -> AppResult<Vec<Segment>>;
 }
 
-/// Which ASR backend transcribes a recording (Phase 8 — hybrid ASR).
+/// Which ASR backend transcribes a recording.
 ///
-/// Two backends implement [`AsrBackend`]: `asr-parakeet` (sherpa-onnx Parakeet
-/// TDT v3 — English + 24 EU languages, per-word timestamps) and `asr-runtime`
-/// (llama-cpp-2 Qwen3-ASR — 52 languages/dialects, no timestamps; a 0.6B CPU
-/// default and an optional 1.7B GPU tier). The orchestrator builds the chosen
-/// one behind `Box<dyn AsrBackend>`.
+/// `AsrEngine` is the resolved runtime engine. The user's persistent choice is
+/// [`AsrModelSelection`], which `asr_engine_for_selection` resolves together
+/// with the transcription-language hint and Qwen large-tier fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AsrEngine {
-    /// Parakeet TDT 0.6B v3 via sherpa-onnx. Primary for the languages it
-    /// covers when the GPU-Qwen tier isn't available.
+    /// Parakeet TDT 0.6B v3. Primary for its supported languages in Auto mode.
     ParakeetEuV3,
-    /// Qwen3-ASR 0.6B via llama-cpp-2 mtmd. Broad-language CPU default / fallback.
+    /// Qwen3-ASR 0.6B. Broad-language Auto default when the large tier does not fit.
     Qwen06B,
-    /// Qwen3-ASR 1.7B via llama-cpp-2 mtmd. GPU tier, preferred over Parakeet
-    /// for EVERY language once it fits in VRAM — real-world (non-clean-benchmark)
-    /// audio favours it over Parakeet even for English/EU.
+    /// Qwen3-ASR 1.7B. The large Qwen tier or an explicit model choice.
+    Qwen17B,
+}
+
+/// Persistent ASR model choice.
+///
+/// `Auto` is language-first: Parakeet for a supported explicitly selected
+/// language, otherwise the Qwen tier selected by the GPU plan. The other
+/// variants are intentional overrides and are never silently substituted by
+/// routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub enum AsrModelSelection {
+    #[default]
+    Auto,
+    ParakeetTdtV3,
+    Qwen06B,
     Qwen17B,
 }
 
@@ -1983,7 +1993,9 @@ pub fn resolve_gpu_plan(
 /// the two reads disagreeing. Returns the probe alongside the plan for
 /// callers (e.g. diagnostic logging) that also want the raw VRAM reading;
 /// callers that only need the plan can discard it.
-pub fn probe_and_resolve_gpu_plan(gpu_acceleration: GpuAcceleration) -> (Option<GpuProbe>, GpuPlan) {
+pub fn probe_and_resolve_gpu_plan(
+    gpu_acceleration: GpuAcceleration,
+) -> (Option<GpuProbe>, GpuPlan) {
     let probe = probe_primary_gpu();
     let plan = resolve_gpu_plan(probe.as_ref(), gpu_acceleration, true);
     (probe, plan)
@@ -2027,36 +2039,46 @@ pub struct DiagnosticReport {
     pub backtrace: Option<String>,
 }
 
-/// Choose the ASR engine deterministically from the user's transcription-language
-/// setting and GPU capability (never by inspecting the audio — the language
-/// isn't known before transcription). Pure so the orchestrator and any future
-/// UI surface agree.
+/// Resolve the ASR engine from the language setting, model selection, and
+/// resolved Qwen large-tier fit. This is pure so the orchestrator and settings
+/// UI can share one documented policy.
 ///
-/// - `prefer_gpu_qwen` (the caller's resolved `GpuPlan::effective_prefer_large`)
-///   → [`AsrEngine::Qwen17B`], for every language including
-///   [`PARAKEET_LANGUAGES`]: on a GPU that fits the large tier, Qwen-1.7B
-///   out-transcribes Parakeet on real-world (non-clean-benchmark) audio, so it
-///   takes priority over the language-based route;
-/// - else, language in [`PARAKEET_LANGUAGES`] → [`AsrEngine::ParakeetEuV3`]
-///   (better English/EU accuracy + timestamps than the CPU-tier Qwen);
-/// - else (the `""` / `"auto"` sentinel, or any other named language such as
-///   Chinese/Japanese/…) → [`AsrEngine::Qwen06B`], the broad-coverage CPU
-///   default.
-pub fn asr_engine_for_language(transcription_language: &str, prefer_gpu_qwen: bool) -> AsrEngine {
-    if prefer_gpu_qwen {
-        return AsrEngine::Qwen17B;
+/// `Auto` uses Parakeet for a non-auto language in
+/// [`PARAKEET_LANGUAGES`]. Other named languages and the `""`/`"auto"`
+/// sentinel use Qwen 1.7B only when `effective_prefer_large` is true, otherwise
+/// Qwen 0.6B. An explicit [`AsrModelSelection`] bypasses that automatic route.
+pub fn asr_engine_for_selection(
+    transcription_language: &str,
+    selection: AsrModelSelection,
+    effective_prefer_large: bool,
+) -> AsrEngine {
+    match selection {
+        AsrModelSelection::ParakeetTdtV3 => AsrEngine::ParakeetEuV3,
+        AsrModelSelection::Qwen06B => AsrEngine::Qwen06B,
+        AsrModelSelection::Qwen17B => AsrEngine::Qwen17B,
+        AsrModelSelection::Auto => {
+            if is_parakeet_language(transcription_language) {
+                AsrEngine::ParakeetEuV3
+            } else if effective_prefer_large {
+                AsrEngine::Qwen17B
+            } else {
+                AsrEngine::Qwen06B
+            }
+        }
     }
+}
+
+/// Whether `transcription_language` is an explicit Parakeet-supported language.
+///
+/// The empty and `"auto"` sentinels are deliberately false because their
+/// language is unknown before transcription.
+pub fn is_parakeet_language(transcription_language: &str) -> bool {
     let lang = transcription_language.trim();
-    let is_auto = lang.is_empty() || lang.eq_ignore_ascii_case("auto");
-    if !is_auto
+    !lang.is_empty()
+        && !lang.eq_ignore_ascii_case("auto")
         && PARAKEET_LANGUAGES
             .iter()
-            .any(|l| l.eq_ignore_ascii_case(lang))
-    {
-        AsrEngine::ParakeetEuV3
-    } else {
-        AsrEngine::Qwen06B
-    }
+            .any(|candidate| candidate.eq_ignore_ascii_case(lang))
 }
 
 /// Synchronous summariser. Implementations live in `summariser`
@@ -2233,9 +2255,7 @@ mod tests {
     }
 
     #[test]
-    fn asr_routing_picker_languages_map_to_expected_engine() {
-        // The languages the LanguagePicker offers today, and where each routes.
-        let cpu = false;
+    fn auto_asr_routing_picker_languages_map_to_expected_engine() {
         for lang in [
             "English",
             "Spanish",
@@ -2247,14 +2267,14 @@ mod tests {
             "Dutch",
         ] {
             assert_eq!(
-                asr_engine_for_language(lang, cpu),
+                asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
                 AsrEngine::ParakeetEuV3,
                 "{lang} should use Parakeet"
             );
         }
         for lang in ["Chinese", "Japanese", "Korean", "Arabic"] {
             assert_eq!(
-                asr_engine_for_language(lang, cpu),
+                asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
                 AsrEngine::Qwen06B,
                 "{lang} should use Qwen"
             );
@@ -2262,44 +2282,56 @@ mod tests {
     }
 
     #[test]
-    fn asr_routing_auto_detect_and_empty_route_to_qwen() {
+    fn auto_asr_routing_is_case_whitespace_and_gpu_tier_safe() {
+        assert_eq!(
+            asr_engine_for_selection("  english ", AsrModelSelection::Auto, true),
+            AsrEngine::ParakeetEuV3
+        );
+        assert_eq!(
+            asr_engine_for_selection("FRENCH", AsrModelSelection::Auto, true),
+            AsrEngine::ParakeetEuV3
+        );
         for sentinel in ["", "auto", "Auto", "AUTO", "  "] {
-            assert_eq!(asr_engine_for_language(sentinel, false), AsrEngine::Qwen06B);
+            assert_eq!(
+                asr_engine_for_selection(sentinel, AsrModelSelection::Auto, false),
+                AsrEngine::Qwen06B
+            );
+            assert_eq!(
+                asr_engine_for_selection(sentinel, AsrModelSelection::Auto, true),
+                AsrEngine::Qwen17B
+            );
+        }
+        assert_eq!(
+            asr_engine_for_selection("Arabic", AsrModelSelection::Auto, true),
+            AsrEngine::Qwen17B
+        );
+    }
+
+    #[test]
+    fn explicit_asr_selection_overrides_language_and_qwen_tier() {
+        for (selection, expected) in [
+            (AsrModelSelection::ParakeetTdtV3, AsrEngine::ParakeetEuV3),
+            (AsrModelSelection::Qwen06B, AsrEngine::Qwen06B),
+            (AsrModelSelection::Qwen17B, AsrEngine::Qwen17B),
+        ] {
+            assert_eq!(
+                asr_engine_for_selection("Arabic", selection, false),
+                expected
+            );
+            assert_eq!(
+                asr_engine_for_selection("English", selection, true),
+                expected
+            );
         }
     }
 
     #[test]
-    fn asr_routing_is_case_and_whitespace_insensitive() {
-        assert_eq!(
-            asr_engine_for_language("  english ", false),
-            AsrEngine::ParakeetEuV3
-        );
-        assert_eq!(
-            asr_engine_for_language("FRENCH", false),
-            AsrEngine::ParakeetEuV3
-        );
-    }
-
-    #[test]
-    fn asr_routing_gpu_qwen_tier_takes_priority_over_parakeet_languages() {
-        // The GPU-Qwen preference overrides Parakeet languages, not just the
-        // Qwen branch: a GPU that fits the large tier out-transcribes Parakeet
-        // on English/EU audio too.
-        assert_eq!(asr_engine_for_language("English", true), AsrEngine::Qwen17B);
-        assert_eq!(asr_engine_for_language("French", true), AsrEngine::Qwen17B);
-        // Without the GPU tier, Parakeet languages still route to Parakeet.
-        assert_eq!(
-            asr_engine_for_language("English", false),
-            AsrEngine::ParakeetEuV3
-        );
-        // Qwen languages honour it regardless: 1.7B when opted in, else 0.6B.
-        assert_eq!(asr_engine_for_language("Chinese", true), AsrEngine::Qwen17B);
-        assert_eq!(
-            asr_engine_for_language("Chinese", false),
-            AsrEngine::Qwen06B
-        );
-        // Auto-detect + GPU opt-in -> the bigger Qwen.
-        assert_eq!(asr_engine_for_language("auto", true), AsrEngine::Qwen17B);
+    fn parakeet_language_detection_excludes_auto_and_unknown_languages() {
+        assert!(is_parakeet_language("English"));
+        assert!(is_parakeet_language("  french "));
+        for language in ["", "auto", "Arabic", "Chinese"] {
+            assert!(!is_parakeet_language(language));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2651,8 +2683,7 @@ mod tests {
         }
 
         // Internally tagged on `state`, snake_case — mirrors `ModelStatusState`.
-        let pending =
-            serde_json::to_string(&ProcessingLifecycle::PendingProcessing).unwrap();
+        let pending = serde_json::to_string(&ProcessingLifecycle::PendingProcessing).unwrap();
         assert_eq!(pending, r#"{"state":"pending_processing"}"#);
     }
 
@@ -3314,6 +3345,9 @@ mod tests {
 
         let back: AttachmentEntry = serde_json::from_str(&stripped).unwrap();
         assert_eq!(back.id, entry.id);
-        assert_eq!(back.awareness, None, "missing awareness field must default to None");
+        assert_eq!(
+            back.awareness, None,
+            "missing awareness field must default to None"
+        );
     }
 }

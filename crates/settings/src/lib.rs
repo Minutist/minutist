@@ -61,7 +61,7 @@
 
 use std::path::PathBuf;
 
-use minutist_common::{GpuAcceleration, LiveAgentMode, ModelId};
+use minutist_common::{AsrModelSelection, GpuAcceleration, LiveAgentMode, ModelId};
 use serde::{Deserialize, Serialize};
 
 pub mod error;
@@ -106,6 +106,12 @@ const fn default_autosave_interval_secs() -> u32 {
 /// "GPU portability".
 const fn default_gpu_acceleration() -> GpuAcceleration {
     GpuAcceleration::Auto
+}
+
+/// Default ASR model selection. `Auto` preserves the language-first route for
+/// existing stores while allowing users to choose a specific engine explicitly.
+const fn default_asr_model_selection() -> AsrModelSelection {
+    AsrModelSelection::Auto
 }
 
 /// Deserialize `gpu_acceleration` accepting EITHER the new string enum
@@ -596,6 +602,15 @@ pub struct Settings {
     )]
     pub gpu_acceleration: GpuAcceleration,
 
+    /// ASR engine selection, independent of GPU placement.
+    ///
+    /// `Auto` chooses Parakeet for an explicitly selected supported language,
+    /// otherwise the Qwen tier selected by the resolved GPU plan. The explicit
+    /// variants always choose that model; `GpuAcceleration` still determines
+    /// whether it runs on GPU or CPU. An older store defaults to `Auto`.
+    #[serde(default = "default_asr_model_selection")]
+    pub asr_model_selection: AsrModelSelection,
+
     /// Whether to capture and mix the system/call (loopback) audio alongside
     /// the microphone, so a Teams-style call transcribes all participants.
     ///
@@ -872,6 +887,7 @@ impl Default for Settings {
             diarization_enabled: default_diarization_enabled(),
             onboarding_completed: false,
             gpu_acceleration: default_gpu_acceleration(),
+            asr_model_selection: default_asr_model_selection(),
             capture_system_audio: true,
             transcription_language: default_transcription_language(),
             notes_paper_rules: default_notes_paper_rules(),
@@ -936,6 +952,7 @@ mod tests {
             diarization_enabled: true,
             onboarding_completed: true,
             gpu_acceleration: GpuAcceleration::On,
+            asr_model_selection: AsrModelSelection::Qwen17B,
             capture_system_audio: true,
             transcription_language: "Japanese".to_string(),
             notes_paper_rules: false,
@@ -1319,6 +1336,40 @@ mod tests {
         assert!(restored.start_hidden);
     }
 
+    // -----------------------------------------------------------------------
+    // 1g. asr_model_selection: explicit model choice and Auto migration
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn asr_model_selection_defaults_to_auto() {
+        assert_eq!(
+            Settings::default().asr_model_selection,
+            AsrModelSelection::Auto
+        );
+        let old_store: Settings =
+            serde_json::from_str(r#"{ "theme": "dark" }"#).expect("deserialise old store");
+        assert_eq!(old_store.asr_model_selection, AsrModelSelection::Auto);
+    }
+
+    #[test]
+    fn asr_model_selection_round_trips() {
+        for selection in [
+            AsrModelSelection::Auto,
+            AsrModelSelection::ParakeetTdtV3,
+            AsrModelSelection::Qwen06B,
+            AsrModelSelection::Qwen17B,
+        ] {
+            let original = Settings {
+                asr_model_selection: selection,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&original).expect("serialise");
+            let restored: Settings = serde_json::from_str(&json).expect("deserialise");
+            assert_eq!(restored.asr_model_selection, selection);
+            assert_eq!(original, restored);
+        }
+    }
+
     #[test]
     fn live_agent_system_prompt_migrates_legacy_digest_store() {
         // A store persisted before the U2 cutover carries the digest-maintenance
@@ -1326,8 +1377,13 @@ mod tests {
         // stops asking the user to "provide the digest and transcript segments".
         let legacy = r#"{ "live_agent_system_prompt": "You are a live meeting assistant maintaining a structured digest of an ongoing meeting. UPDATE the digest in place." }"#;
         let s: Settings = serde_json::from_str(legacy).expect("deserialise legacy store");
-        assert_eq!(s.live_agent_system_prompt, default_live_agent_system_prompt());
-        assert!(!s.live_agent_system_prompt.contains(LEGACY_DIGEST_PROMPT_MARKER));
+        assert_eq!(
+            s.live_agent_system_prompt,
+            default_live_agent_system_prompt()
+        );
+        assert!(!s
+            .live_agent_system_prompt
+            .contains(LEGACY_DIGEST_PROMPT_MARKER));
 
         // A genuinely customised prompt (no legacy marker) is preserved verbatim.
         let custom = r#"{ "live_agent_system_prompt": "Be my terse meeting helper." }"#;
@@ -1336,7 +1392,10 @@ mod tests {
 
         // An absent field falls back to the co-pilot default.
         let s3: Settings = serde_json::from_str("{}").expect("deserialise empty store");
-        assert_eq!(s3.live_agent_system_prompt, default_live_agent_system_prompt());
+        assert_eq!(
+            s3.live_agent_system_prompt,
+            default_live_agent_system_prompt()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1791,7 +1850,10 @@ mod tests {
             .await
             .expect("update");
         assert_eq!(handle.current().theme, Theme::Light);
-        assert!(!handle.current().diarization_enabled, "prior field retained");
+        assert!(
+            !handle.current().diarization_enabled,
+            "prior field retained"
+        );
     }
 
     // -----------------------------------------------------------------------

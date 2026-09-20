@@ -103,7 +103,13 @@ pub(crate) fn re_transcribe_buffer(
             match vad.process_samples(chunk, start_ms) {
                 Ok(events) => {
                     for ev in events {
-                        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
+                        if let VadEvent::SegmentEnd {
+                            start_ms,
+                            end_ms,
+                            samples,
+                            continues,
+                        } = ev
+                        {
                             // Offline re-transcribe is a distinct path: the
                             // on-stop SherpaDiarizer pass owns labels here, so no
                             // live label is assigned (Phase B).
@@ -130,12 +136,7 @@ pub(crate) fn re_transcribe_buffer(
                     meeting_id,
                     &mut produced,
                 )?;
-                emit_retranscribe_progress(
-                    event_tx,
-                    meeting_id,
-                    samples_fed,
-                    total_kept_samples,
-                );
+                emit_retranscribe_progress(event_tx, meeting_id, samples_fed, total_kept_samples);
             }
         }
 
@@ -153,7 +154,13 @@ pub(crate) fn re_transcribe_buffer(
             match vad.flush_end_of_stream() {
                 Ok(events) => {
                     for ev in events {
-                        if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
+                        if let VadEvent::SegmentEnd {
+                            start_ms,
+                            end_ms,
+                            samples,
+                            continues,
+                        } = ev
+                        {
                             acc.append(start_ms, end_ms, &samples, None, continues);
                         }
                     }
@@ -173,7 +180,13 @@ pub(crate) fn re_transcribe_buffer(
     match vad.flush_end_of_stream() {
         Ok(events) => {
             for ev in events {
-                if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
+                if let VadEvent::SegmentEnd {
+                    start_ms,
+                    end_ms,
+                    samples,
+                    continues,
+                } = ev
+                {
                     // Offline path: no live label (the on-stop pass owns it).
                     acc.append(start_ms, end_ms, &samples, None, continues);
                 }
@@ -278,20 +291,13 @@ fn transcribe_one_flush(
     Ok(())
 }
 
-/// Resolve and construct the production ASR backend for the re-transcribe path.
+/// Resolve and construct the production ASR backend for an offline path.
 ///
-/// Reuses the live-path engine routing + model-resolution logic
-/// ([`init_asr_backend`]): the model for the chosen `engine` must already be
-/// `Available` in the registry. `n_gpu_layers` + `language` only affect the Qwen
-/// tiers (Parakeet ignores them). Returns `Ok(None)` when the model is not
-/// available (the caller surfaces this as an error, since an explicit
-/// user-triggered re-transcribe with no model is a failure, unlike the live
-/// path's best-effort skip).
+/// Uses the exact configuration resolved at the caller's entry point, including
+/// explicit-selection and Auto-only fallback semantics.
 pub(crate) async fn build_asr_backend_for_retranscribe(
     model_registry: &ModelRegistry,
-    engine: AsrEngine,
-    n_gpu_layers: u32,
-    language: Option<String>,
+    asr_config: ResolvedAsrConfig,
 ) -> AppResult<Option<Box<dyn AsrBackend + Send>>> {
-    init_asr_backend(model_registry, engine, n_gpu_layers, language).await
+    init_asr_backend(model_registry, asr_config).await
 }

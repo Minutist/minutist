@@ -2,13 +2,14 @@
 //! companion passes.
 //!
 //! Owns the recording lifecycle (start / pause / resume / stop), wires
-//! `audio-capture → vad-chunker → asr-runtime → persistence`, kicks off
-//! `diarizer` on stop, and fans out `AppEvent` (transcript-segment-appended,
-//! meter-level, state-changed, recording-clock, diarization-complete, …) that
-//! `ipc-bridge` forwards to the webview.
+//! `audio-capture → vad-chunker → asr-transcribe-cpp → persistence`, resolves
+//! ASR selection and placement, kicks off `diarizer` on stop, and fans out
+//! `AppEvent` (transcript-segment-appended, meter-level, state-changed,
+//! recording-clock, diarization-complete, …) that `ipc-bridge` forwards to the
+//! webview.
 //!
 //! This is the **thorniest crate** in the workspace: it is the one place that
-//! wires `audio-capture`, `vad-chunker`, `asr-runtime`, `diarizer`,
+//! wires `audio-capture`, `vad-chunker`, `asr-transcribe-cpp`, `diarizer`,
 //! `model-registry`, `persistence`, and `settings` together into one state
 //! machine. A change to any one of those crates that affects the live
 //! pipeline's shape (buffering, flush cadence, event ordering) is an
@@ -17,8 +18,8 @@
 //!
 //! ## Dependency shape
 //!
-//! `orchestrator → { audio-capture, vad-chunker, asr-runtime, asr-parakeet,
-//! diarizer, model-registry, persistence, settings }` (see `Cargo.toml`). It
+//! `orchestrator → { audio-capture, vad-chunker, asr-transcribe-cpp, diarizer,
+//! model-registry, persistence, settings }` (see `Cargo.toml`). It
 //! is the only crate below `ipc-bridge` allowed to depend on `model-registry`
 //! AND `diarizer` AND `persistence` simultaneously: the live pipeline needs
 //! model resolution (ASR + diarize models), audio persistence, and the
@@ -169,9 +170,9 @@
 //! This crate does **not** import `tauri::*`. Tauri glue lives only in
 //! `ipc-bridge` and `app-main`.
 
+mod diarize_pipeline;
 pub mod error;
 pub mod matcher;
-mod diarize_pipeline;
 mod runner;
 mod state;
 
@@ -192,10 +193,12 @@ use diarize_pipeline::{
     centroid_from_windows, clean_segments_for_label, run_diarization_blocking, segment_windows,
     timeline_jaccard, total_speech_ms, DiarizationJob, TIMELINE_JACCARD_THRESHOLD,
 };
-use diarizer::{OnlineDiarizer, SpeakerTurn};
+use diarizer::OnlineDiarizer;
+#[cfg(feature = "test-source")]
+use diarizer::SpeakerTurn;
 use minutist_common::{
-    AppError, AppEvent, AppResult, AsrBackend, AsrEngine, AudioFormat, MeetingId,
-    MeetingListEntry, MeetingMeta, ModelDescriptor, ModelId, ModelStatus, RecordingState, Segment,
+    AppError, AppEvent, AppResult, AsrBackend, AsrEngine, AudioFormat, MeetingId, MeetingListEntry,
+    MeetingMeta, ModelDescriptor, ModelId, ModelStatus, RecordingState, Segment,
 };
 use model_registry::ModelRegistry;
 use persistence::{MeetingIndex, MeetingWriter};
@@ -273,8 +276,7 @@ pub struct Orchestrator {
     /// `std::sync::Mutex` because every access is a brief, non-awaiting
     /// check/insert.
     #[allow(clippy::type_complexity)]
-    relisten_pcm_cache:
-        StdMutex<Option<(MeetingId, Arc<Vec<f32>>, Arc<Vec<runner::KeptRegion>>)>>,
+    relisten_pcm_cache: StdMutex<Option<(MeetingId, Arc<Vec<f32>>, Arc<Vec<runner::KeptRegion>>)>>,
     /// Caps concurrent whole-file decodes on the re-listen cache-miss path so a
     /// flood of `meetingrecording:` requests for distinct meetings cannot pile up
     /// unbounded full-file PCM allocations (defence-in-depth — the normal UI uses
@@ -407,83 +409,81 @@ impl Orchestrator {
     /// remains the safety net), so prewarm can never fail a startup.
     /// VRAM-aware GPU plan for an ASR/model load, from the current settings.
     ///
-    /// Computes ONE [`minutist_common::GpuPlan`] from the live VRAM probe +
-    /// the user's `gpu_acceleration` mode. The large ASR tier is requested
-    /// unconditionally — [`minutist_common::resolve_gpu_plan`] applies the VRAM
-    /// clamp and downgrades to the small tier when the large one would not fit.
-    /// Call it once per model-load decision and read `plan.asr_gpu` /
-    /// `plan.effective_prefer_large`; probing twice in one decision would risk
-    /// the two reads disagreeing. See `architecture/cross-cutting.md` — "GPU
-    /// portability" and "ASR engine routing".
-    fn gpu_plan(&self) -> minutist_common::GpuPlan {
-        let s = self.settings.current();
-        minutist_common::probe_and_resolve_gpu_plan(s.gpu_acceleration).1
+    /// Resolve one ASR configuration from the current settings and GPU probe.
+    ///
+    /// The configuration carries model selection, execution placement, and
+    /// Qwen's ISO language hint together so live and offline paths cannot apply
+    /// different routing policy.
+    fn asr_config(&self) -> runner::ResolvedAsrConfig {
+        let settings = self.settings.current();
+        let (probe, plan) = minutist_common::probe_and_resolve_gpu_plan(settings.gpu_acceleration);
+        runner::resolve_asr_config(
+            &settings.transcription_language,
+            settings.asr_model_selection,
+            settings.gpu_acceleration,
+            probe.is_some(),
+            plan,
+        )
     }
 
     pub async fn prewarm_asr(&self) {
-        let plan = self.gpu_plan();
-        let engine = minutist_common::asr_engine_for_language(
-            &self.settings.current().transcription_language,
-            plan.effective_prefer_large,
-        );
+        let asr_config = self.asr_config();
+        let engine = asr_config.engine;
 
-        // The large-tier GPU route only helps once the 1.7B weights are on
-        // disk; nothing else fetches it proactively (unlike the mandatory
-        // Qwen-0.6B onboarding download). Kick off a background fetch here so
-        // a GPU-qualifying routing decision (see `asr_engine_for_language`)
-        // is actually honoured on the next launch rather than silently
-        // falling back to whatever `init_asr_backend`'s fallback chain finds.
-        if engine == AsrEngine::Qwen17B {
+        // Auto may select the large Qwen tier based on current VRAM. Keep its
+        // existing background fetch so that automatic choice can take effect on
+        // the next launch. Explicit selections use the Models download surface.
+        if asr_config.allow_fallback && engine == AsrEngine::Qwen17B {
             self.spawn_asr_model_prefetch(engine);
         }
 
         // Idempotent: skip if we already hold a backend for this engine.
         {
             let guard = self.prewarmed_asr.lock().expect("prewarm mutex poisoned");
-            if guard.as_ref().map(|(e, _)| *e == engine).unwrap_or(false) {
+            if guard
+                .as_ref()
+                .map(|(cached, _)| *cached == engine)
+                .unwrap_or(false)
+            {
                 return;
             }
         }
 
-        let n_gpu_layers = runner::resolve_gpu_layers(plan.asr_gpu);
-        let language =
-            runner::resolve_transcription_language(&self.settings.current().transcription_language);
         let registry = Arc::clone(&self.model_registry);
 
         // Build off the async executor (the model load is heavy + synchronous).
         // Drive the async `init_asr_backend` on a current-thread runtime inside
         // the blocking closure, exactly as the re-transcribe path does.
-        let built = tokio::task::spawn_blocking(move || -> Option<(AsrEngine, Box<dyn AsrBackend + Send>)> {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(target: "orchestrator", "prewarm runtime build failed: {e}");
-                    return None;
+        let built = tokio::task::spawn_blocking(
+            move || -> Option<(AsrEngine, Box<dyn AsrBackend + Send>)> {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!(target: "orchestrator", "prewarm runtime build failed: {e}");
+                        return None;
+                    }
+                };
+                match rt.block_on(runner::build_asr_backend_for_retranscribe(
+                    &registry, asr_config,
+                )) {
+                    Ok(Some(backend)) => Some((engine, backend)),
+                    Ok(None) => {
+                        tracing::info!(
+                            target: "orchestrator",
+                            "ASR prewarm skipped: routed model not downloaded yet"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "orchestrator", "ASR prewarm build failed: {e}");
+                        None
+                    }
                 }
-            };
-            match rt.block_on(runner::build_asr_backend_for_retranscribe(
-                &registry,
-                engine,
-                n_gpu_layers,
-                language,
-            )) {
-                Ok(Some(backend)) => Some((engine, backend)),
-                Ok(None) => {
-                    tracing::info!(
-                        target: "orchestrator",
-                        "ASR prewarm skipped: routed model not downloaded yet"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!(target: "orchestrator", "ASR prewarm build failed: {e}");
-                    None
-                }
-            }
-        })
+            },
+        )
         .await;
 
         match built {
@@ -662,31 +662,10 @@ impl Orchestrator {
             },
         });
 
-        // GPU offload is a VRAM-aware runtime decision: a single plan probes the
-        // GPU once and decides per model (see `architecture/cross-cutting.md` —
-        // "GPU portability"). `resolve_gpu_layers` maps `plan.asr_gpu` to the
-        // compile-time ceiling (GPU) or `0` (force CPU).
-        let plan = self.gpu_plan();
-        let n_gpu_layers = runner::resolve_gpu_layers(plan.asr_gpu);
-
-        // Resolve the ASR language hint from the `transcription_language`
-        // setting (see `runner::resolve_transcription_language`): a full English
-        // name forces that language via the assistant-turn prefix; the `"auto"`
-        // sentinel resolves to `None` (auto-detect, byte-identical to the
-        // pre-feature behaviour).
-        let language =
-            runner::resolve_transcription_language(&self.settings.current().transcription_language);
-
-        // Hybrid ASR (Phase 8): pick the engine from the transcription-language
-        // setting — Parakeet for the languages it covers, else a Qwen tier. The
-        // tier honours `plan.effective_prefer_large` (the requested large tier
-        // only when it ALSO fits the VRAM budget), so a CPU-bound large request
-        // downgrades to the 0.6B default. The `language` hint above only affects
-        // the Qwen tiers. See `common::asr_engine_for_language`.
-        let engine = minutist_common::asr_engine_for_language(
-            &self.settings.current().transcription_language,
-            plan.effective_prefer_large,
-        );
+        // Resolve model selection and placement once for this recording. Auto is
+        // language-first; explicit selections remain fixed regardless of VRAM.
+        let asr_config = self.asr_config();
+        let engine = asr_config.engine;
 
         // Live diarization (Phase B): build the additive `OnlineDiarizer` BEFORE
         // spawning the runner, gated on the `diarization_enabled` setting AND the
@@ -695,8 +674,9 @@ impl Orchestrator {
         // load runs on `spawn_blocking` so it never stalls the async runtime,
         // mirroring the on-stop diarizer build. Every failure mode degrades to
         // `None` → no live label; recording/transcription proceed identically.
-        let online_diarizer =
-            self.build_live_diarizer(self.settings.current().diarization_enabled).await;
+        let online_diarizer = self
+            .build_live_diarizer(self.settings.current().diarization_enabled)
+            .await;
 
         // Live-test UX T2: hand the runner the prewarmed backend if one was
         // warmed for this session's engine; else `None` → the worker lazy-inits
@@ -715,9 +695,7 @@ impl Orchestrator {
             self.event_tx.clone(),
             Arc::clone(&self.model_registry),
             meeting_id,
-            n_gpu_layers,
-            language,
-            engine,
+            asr_config,
             online_diarizer,
             prewarmed_backend,
         );
@@ -879,9 +857,10 @@ impl Orchestrator {
         // not happen — the folder exists from draft creation onward) leaves
         // all three at their fresh-meeting defaults.
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-        let existing = tokio::task::spawn_blocking(move || persistence::read_metadata(&meeting_dir).ok())
-            .await
-            .unwrap_or(None);
+        let existing =
+            tokio::task::spawn_blocking(move || persistence::read_metadata(&meeting_dir).ok())
+                .await
+                .unwrap_or(None);
         let existing_title = existing
             .as_ref()
             .map(|m| m.title.clone())
@@ -892,7 +871,9 @@ impl Orchestrator {
         // meeting" draft can be soft-deleted before it is ever promoted to
         // recording (unusual, but the raw-overwrite finalise write must not
         // silently un-delete it).
-        let deletion = existing.as_ref().map_or_else(Default::default, |m| m.deletion.clone());
+        let deletion = existing
+            .as_ref()
+            .map_or_else(Default::default, |m| m.deletion.clone());
 
         // Use the title the user typed during recording when present + non-blank;
         // else fall back to whatever is already on disk. Only when NEITHER
@@ -1140,7 +1121,8 @@ impl Orchestrator {
     /// `audio.opus` (the authoritative repair, since the audio is fully captured
     /// regardless of live-ASR speed). Read-and-reset so it is consumed once.
     pub fn take_transcript_incomplete(&self) -> bool {
-        self.last_transcript_incomplete.swap(false, Ordering::AcqRel)
+        self.last_transcript_incomplete
+            .swap(false, Ordering::AcqRel)
     }
 
     /// Return a snapshot of the current recording state.
@@ -1169,7 +1151,11 @@ impl Orchestrator {
     /// - `AppError::ModelLoad` / `AppError::Inference` if the ASR model is not
     ///   available or fails to load (unlike the live path's best-effort skip, an
     ///   explicit user-triggered re-transcribe with no model is an error).
-    pub async fn re_transcribe(&self, index: &MeetingIndex, meeting_id: MeetingId) -> AppResult<()> {
+    pub async fn re_transcribe(
+        &self,
+        index: &MeetingIndex,
+        meeting_id: MeetingId,
+    ) -> AppResult<()> {
         // Atomically CLAIM the recorder (not just check Idle) so a concurrent
         // start / re_transcribe / rediarize is rejected and cannot clobber the
         // same `transcript.json` (TIMELINE-DRIFT #5). Released on every exit.
@@ -1188,7 +1174,9 @@ impl Orchestrator {
         meeting_id: MeetingId,
     ) -> AppResult<()> {
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-        let segments = self.re_transcribe_segments(meeting_id, &meeting_dir).await?;
+        let segments = self
+            .re_transcribe_segments(meeting_id, &meeting_dir)
+            .await?;
         self.finalise_retranscribe(index, meeting_id, &meeting_dir, segments)
             .await
     }
@@ -1214,24 +1202,11 @@ impl Orchestrator {
         let registry = Arc::clone(&self.model_registry);
         let event_tx = self.event_tx.clone();
         let meeting_dir_for_blocking = meeting_dir.to_path_buf();
-        // Resolve the VRAM-aware GPU plan before entering the blocking closure
-        // (it cannot read `self.settings`). The offline re-transcribe honours the
-        // same GPU policy + ASR tier as the live path.
-        let plan = self.gpu_plan();
-        let n_gpu_layers = runner::resolve_gpu_layers(plan.asr_gpu);
-        // Resolve the ASR language hint before entering the blocking closure (it
-        // cannot read `self.settings`). The offline re-transcribe honours the
-        // same `transcription_language` setting as the live path.
-        let language =
-            runner::resolve_transcription_language(&self.settings.current().transcription_language);
-        // Hybrid ASR (Phase 8): same engine routing as the live path, so a
-        // re-transcribe of an English/EU meeting uses Parakeet (timestamps) and
-        // others use the resolved Qwen tier (`plan.effective_prefer_large`).
-        let engine = minutist_common::asr_engine_for_language(
-            &self.settings.current().transcription_language,
-            plan.effective_prefer_large,
-        );
-        let missing_model_id = runner::engine_model_id(engine);
+        // Resolve one configuration before the blocking closure. Offline
+        // re-transcription uses the same model selection and placement policy as
+        // live recording.
+        let asr_config = self.asr_config();
+        let missing_model_id = runner::engine_model_id(asr_config.engine);
 
         // Bound the (uninterruptible) offline ASR run with a length-relative
         // timeout sized for ASR (slower than diarization), mirroring the
@@ -1253,31 +1228,33 @@ impl Orchestrator {
         let segments: Vec<Segment> = match tokio::time::timeout(
             budget,
             tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-            // Decode pause-INCLUDING PCM.
-            let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?;
+                // Decode pause-INCLUDING PCM.
+                let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?;
 
-            // Build the production ASR backend for the routed engine.
-            // `init_asr_backend` is async; drive it on a current-thread runtime
-            // inside this blocking context (the same approach the ASR worker
-            // uses). Model resolution itself is the only async step.
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| AppError::Internal {
-                    context: format!("re_transcribe runtime build failed: {e}"),
-                })?;
+                // Build the production ASR backend for the routed engine.
+                // `init_asr_backend` is async; drive it on a current-thread runtime
+                // inside this blocking context (the same approach the ASR worker
+                // uses). Model resolution itself is the only async step.
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| AppError::Internal {
+                        context: format!("re_transcribe runtime build failed: {e}"),
+                    })?;
 
-            let mut runtime = match rt.block_on(runner::build_asr_backend_for_retranscribe(&registry, engine, n_gpu_layers, language))? {
-                Some(r) => r,
-                None => {
-                    return Err(AppError::ModelLoad {
-                        model_id: missing_model_id.into(),
-                        context: "ASR model not available; cannot re-transcribe".into(),
-                    });
-                }
-            };
+                let mut runtime = match rt.block_on(runner::build_asr_backend_for_retranscribe(
+                    &registry, asr_config,
+                ))? {
+                    Some(r) => r,
+                    None => {
+                        return Err(AppError::ModelLoad {
+                            model_id: missing_model_id.into(),
+                            context: "ASR model not available; cannot re-transcribe".into(),
+                        });
+                    }
+                };
 
-            runner::re_transcribe_buffer(&pcm, runtime.as_mut(), &event_tx, meeting_id)
+                runner::re_transcribe_buffer(&pcm, runtime.as_mut(), &event_tx, meeting_id)
             }),
         )
         .await
@@ -1444,60 +1421,61 @@ impl Orchestrator {
         // spawn_blocking. The store async operations are awaited afterwards.
         // Returns `(centroid, window_count)` so the caller can use the count
         // as the contribution weight when refining an existing identity.
-        let centroid_result = tokio::task::spawn_blocking(move || -> AppResult<Option<(diarizer::Voiceprint, u64)>> {
-            use runner::find_file_in_dir;
+        let centroid_result = tokio::task::spawn_blocking(
+            move || -> AppResult<Option<(diarizer::Voiceprint, u64)>> {
+                use runner::find_file_in_dir;
 
-            let emb_onnx = find_file_in_dir(
-                std::path::Path::new(&emb_dir),
-                |name| name.ends_with(".onnx"),
-            )?;
+                let emb_onnx = find_file_in_dir(std::path::Path::new(&emb_dir), |name| {
+                    name.ends_with(".onnx")
+                })?;
 
-            let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
+                let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
 
-            let pcm = persistence::read_audio_pcm(&meeting_dir)?;
-            let segments = persistence::read_transcript(&meeting_dir)?;
+                let pcm = persistence::read_audio_pcm(&meeting_dir)?;
+                let segments = persistence::read_transcript(&meeting_dir)?;
 
-            // §2.3.1 cleanliness filter: speaker_id == label, shared_speakers empty,
-            // duration >= 1.0 s (1000 ms).
-            let clean_segs = clean_segments_for_label(&segments, &label_clone);
+                // §2.3.1 cleanliness filter: speaker_id == label, shared_speakers empty,
+                // duration >= 1.0 s (1000 ms).
+                let clean_segs = clean_segments_for_label(&segments, &label_clone);
 
-            if clean_segs.is_empty() {
+                if clean_segs.is_empty() {
+                    tracing::debug!(
+                        target: "orchestrator",
+                        label = %label_clone,
+                        "enrol_voiceprint: no clean segments above minimum duration; skipping"
+                    );
+                    return Ok(None);
+                }
+
+                // Map each clean segment through the pause-excl → incl clock mapper
+                // (§2.3 clock-mismatch hazard), against ONE pause scan for this meeting
+                // (B2). Collect only those windows that the mapper resolves to a
+                // non-empty PCM slice.
+                let regions = runner::pause_excluding_segments(&pcm);
+                let windows = segment_windows(&pcm, &regions, &clean_segs);
+
+                if windows.is_empty() {
+                    tracing::debug!(
+                        target: "orchestrator",
+                        label = %label_clone,
+                        "enrol_voiceprint: clock mapper yielded no usable PCM windows; skipping"
+                    );
+                    return Ok(None);
+                }
+
+                let (centroid, window_count) = centroid_from_windows(&extractor, &windows, 16_000)?;
+
                 tracing::debug!(
                     target: "orchestrator",
                     label = %label_clone,
-                    "enrol_voiceprint: no clean segments above minimum duration; skipping"
+                    windows = window_count,
+                    dim = centroid.dim(),
+                    "enrol_voiceprint: centroid built"
                 );
-                return Ok(None);
-            }
 
-            // Map each clean segment through the pause-excl → incl clock mapper
-            // (§2.3 clock-mismatch hazard), against ONE pause scan for this meeting
-            // (B2). Collect only those windows that the mapper resolves to a
-            // non-empty PCM slice.
-            let regions = runner::pause_excluding_segments(&pcm);
-            let windows = segment_windows(&pcm, &regions, &clean_segs);
-
-            if windows.is_empty() {
-                tracing::debug!(
-                    target: "orchestrator",
-                    label = %label_clone,
-                    "enrol_voiceprint: clock mapper yielded no usable PCM windows; skipping"
-                );
-                return Ok(None);
-            }
-
-            let (centroid, window_count) = centroid_from_windows(&extractor, &windows, 16_000)?;
-
-            tracing::debug!(
-                target: "orchestrator",
-                label = %label_clone,
-                windows = window_count,
-                dim = centroid.dim(),
-                "enrol_voiceprint: centroid built"
-            );
-
-            Ok(Some((centroid, window_count)))
-        })
+                Ok(Some((centroid, window_count)))
+            },
+        )
         .await
         .map_err(|e| AppError::Internal {
             context: format!("enrol_voiceprint spawn_blocking join failed: {e}"),
@@ -1517,7 +1495,14 @@ impl Orchestrator {
 
         let identity_id = if let Some(id) = existing_id {
             store
-                .refine(id, &centroid.vector, window_count, &model_id_str, meeting_id, &label)
+                .refine(
+                    id,
+                    &centroid.vector,
+                    window_count,
+                    &model_id_str,
+                    meeting_id,
+                    &label,
+                )
                 .await?;
             tracing::info!(
                 target: "orchestrator",
@@ -1531,7 +1516,14 @@ impl Orchestrator {
         } else {
             let dim = centroid.dim();
             let id = store
-                .enrol(&name_clone, &centroid.vector, dim, &model_id_str, meeting_id, &label)
+                .enrol(
+                    &name_clone,
+                    &centroid.vector,
+                    dim,
+                    &model_id_str,
+                    meeting_id,
+                    &label,
+                )
                 .await?;
             tracing::info!(
                 target: "orchestrator",
@@ -1629,7 +1621,9 @@ impl Orchestrator {
         // `rediarize_inner_with_snapshot` so it can restore matched names after
         // the fresh diarize pass. Best-effort: a snapshot failure is logged and
         // the re-map is skipped for this run; the reprocess itself continues.
-        let pre_snapshot = self.capture_reprocess_snapshot(meeting_id, &meeting_dir).await;
+        let pre_snapshot = self
+            .capture_reprocess_snapshot(meeting_id, &meeting_dir)
+            .await;
 
         // Timeout budget under the single claim: each sub-step keeps its own
         // `retranscribe_timeout(duration_ms)` watchdog (the ASR run inside
@@ -1641,7 +1635,9 @@ impl Orchestrator {
         // (each `spawn_blocking` is individually bounded).
 
         // (a) Re-transcribe FIRST: produce the fresh segment list (no finalise).
-        let segments = self.re_transcribe_segments(meeting_id, &meeting_dir).await?;
+        let segments = self
+            .re_transcribe_segments(meeting_id, &meeting_dir)
+            .await?;
 
         // (b) Persist the fresh transcript so the diarize funnel — which re-reads
         // `transcript.json` from disk in `run_diarization_blocking` — diarizes the
@@ -1707,11 +1703,13 @@ impl Orchestrator {
             return None;
         }
         let snap_dir = meeting_dir.to_path_buf();
-        match tokio::task::spawn_blocking(move || -> AppResult<(std::collections::BTreeMap<String, String>, Vec<Segment>)> {
-            let meta = persistence::read_metadata(&snap_dir)?;
-            let segs = persistence::read_transcript(&snap_dir)?;
-            Ok((meta.speaker_names, segs))
-        })
+        match tokio::task::spawn_blocking(
+            move || -> AppResult<(std::collections::BTreeMap<String, String>, Vec<Segment>)> {
+                let meta = persistence::read_metadata(&snap_dir)?;
+                let segs = persistence::read_transcript(&snap_dir)?;
+                Ok((meta.speaker_names, segs))
+            },
+        )
         .await
         {
             Ok(Ok(pair)) => {
@@ -1833,73 +1831,76 @@ impl Orchestrator {
         // onto the new segments before writing. All done in one blocking task to
         // avoid two round-trips.
         let meeting_dir_for_write = meeting_dir.to_path_buf();
-        let (segments_written, speaker_count) = tokio::task::spawn_blocking(move || -> AppResult<(Vec<Segment>, u32)> {
-            // Build the prior (start_ms, end_ms, speaker_id) triples from the
-            // existing transcript.json, if present. Missing or unreadable transcript
-            // is treated as an empty prior (first-ever transcription).
-            let prior_triples: Vec<(u64, u64, Option<String>)> = persistence::read_transcript(&meeting_dir_for_write)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|s| (s.start_ms, s.end_ms, s.speaker_id))
-                .collect();
+        let (segments_written, speaker_count) =
+            tokio::task::spawn_blocking(move || -> AppResult<(Vec<Segment>, u32)> {
+                // Build the prior (start_ms, end_ms, speaker_id) triples from the
+                // existing transcript.json, if present. Missing or unreadable transcript
+                // is treated as an empty prior (first-ever transcription).
+                let prior_triples: Vec<(u64, u64, Option<String>)> =
+                    persistence::read_transcript(&meeting_dir_for_write)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| (s.start_ms, s.end_ms, s.speaker_id))
+                        .collect();
 
-            let mut new_segments = segments;
-            diarizer::overlay_speakers_from_prior(&mut new_segments, &prior_triples);
+                let mut new_segments = segments;
+                diarizer::overlay_speakers_from_prior(&mut new_segments, &prior_triples);
 
-            // Count the distinct non-None labels now present in the new transcript.
-            let mut seen_labels: Vec<String> = Vec::new();
-            for seg in &new_segments {
-                if let Some(ref label) = seg.speaker_id {
-                    if !seen_labels.contains(label) {
-                        seen_labels.push(label.clone());
+                // Count the distinct non-None labels now present in the new transcript.
+                let mut seen_labels: Vec<String> = Vec::new();
+                for seg in &new_segments {
+                    if let Some(ref label) = seg.speaker_id {
+                        if !seen_labels.contains(label) {
+                            seen_labels.push(label.clone());
+                        }
                     }
                 }
-            }
-            let speaker_count = seen_labels.len() as u32;
+                let speaker_count = seen_labels.len() as u32;
 
-            persistence::write_transcript(&meeting_dir_for_write, &new_segments)?;
-            Ok((new_segments, speaker_count))
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            context: format!("re_transcribe transcript write join failed: {e}"),
-        })??;
+                persistence::write_transcript(&meeting_dir_for_write, &new_segments)?;
+                Ok((new_segments, speaker_count))
+            })
+            .await
+            .map_err(|e| AppError::Internal {
+                context: format!("re_transcribe transcript write join failed: {e}"),
+            })??;
 
         // Update metadata.speaker_count to reflect the distinct labels in the new
         // transcript (may differ from before if ASR boundary changes moved some
         // segments off their prior speaker).
         let meeting_dir_for_meta = meeting_dir.to_path_buf();
         let root = self.persistence_root.clone();
-        let entry: MeetingListEntry = tokio::task::spawn_blocking(move || -> AppResult<MeetingListEntry> {
-            // Guarded RMW of `speaker_count` (issue 0025): the per-meeting metadata
-            // lock serialises this against the sync lifecycle subscriber so neither
-            // reverts the other's field. Returns the post-write meta for the entry.
-            let meta = persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
-                meta.speaker_count = speaker_count;
-                meta.clone()
-            })?;
-            // Mirror into the meta CRDT (issue 0052) — after the RMW, un-nested
-            // (see `meeting_ops::rename_meeting`'s lock-ordering note).
-            persistence::meeting_ops::meta_crdt::edit_meta_ydoc(&root, meeting_id, |doc| {
-                persistence::meeting_ops::meta_crdt::set_speaker_count(doc, speaker_count);
-            })?;
-            let transcript = persistence::read_transcript(&meeting_dir_for_meta)?;
-            Ok(MeetingListEntry {
-                id: meta.uuid,
-                title: meta.title,
-                started_at: meta.started_at,
-                duration_ms: meta.duration_ms,
-                speaker_count: meta.speaker_count,
-                excerpt: transcript.first().map(|s| s.text.clone()),
-                collection_id: meta.collection_id,
-                recording_started: meta.recording_started,
-                deleted_at: meta.deletion.deleted_at(),
+        let entry: MeetingListEntry =
+            tokio::task::spawn_blocking(move || -> AppResult<MeetingListEntry> {
+                // Guarded RMW of `speaker_count` (issue 0025): the per-meeting metadata
+                // lock serialises this against the sync lifecycle subscriber so neither
+                // reverts the other's field. Returns the post-write meta for the entry.
+                let meta = persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
+                    meta.speaker_count = speaker_count;
+                    meta.clone()
+                })?;
+                // Mirror into the meta CRDT (issue 0052) — after the RMW, un-nested
+                // (see `meeting_ops::rename_meeting`'s lock-ordering note).
+                persistence::meeting_ops::meta_crdt::edit_meta_ydoc(&root, meeting_id, |doc| {
+                    persistence::meeting_ops::meta_crdt::set_speaker_count(doc, speaker_count);
+                })?;
+                let transcript = persistence::read_transcript(&meeting_dir_for_meta)?;
+                Ok(MeetingListEntry {
+                    id: meta.uuid,
+                    title: meta.title,
+                    started_at: meta.started_at,
+                    duration_ms: meta.duration_ms,
+                    speaker_count: meta.speaker_count,
+                    excerpt: transcript.first().map(|s| s.text.clone()),
+                    collection_id: meta.collection_id,
+                    recording_started: meta.recording_started,
+                    deleted_at: meta.deletion.deleted_at(),
+                })
             })
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            context: format!("re_transcribe metadata read join failed: {e}"),
-        })??;
+            .await
+            .map_err(|e| AppError::Internal {
+                context: format!("re_transcribe metadata read join failed: {e}"),
+            })??;
 
         index.upsert(&entry).await?;
 
@@ -1951,7 +1952,9 @@ impl Orchestrator {
     ) -> AppResult<Vec<Segment>> {
         if end_ms <= start_ms {
             return Err(AppError::InvalidInput {
-                context: format!("relisten window end_ms ({end_ms}) must exceed start_ms ({start_ms})"),
+                context: format!(
+                    "relisten window end_ms ({end_ms}) must exceed start_ms ({start_ms})"
+                ),
             });
         }
 
@@ -1974,21 +1977,14 @@ impl Orchestrator {
             });
         }
 
-        // Resolve GPU plan + engine + language hint before entering the
-        // blocking closure (it cannot read `self.settings`), mirroring
-        // `re_transcribe_claimed`. An explicit caller-supplied `language`
-        // overrides the setting-derived hint (the agent may force a re-listen in
-        // a known language); the setting-derived engine routing is unchanged.
-        let plan = self.gpu_plan();
-        let n_gpu_layers = runner::resolve_gpu_layers(plan.asr_gpu);
-        let setting_language =
-            runner::resolve_transcription_language(&self.settings.current().transcription_language);
-        let effective_language = language.or(setting_language);
-        let engine = minutist_common::asr_engine_for_language(
-            &self.settings.current().transcription_language,
-            plan.effective_prefer_large,
-        );
-        let missing_model_id = runner::engine_model_id(engine);
+        // Resolve the same model and placement policy as live recording before
+        // entering the blocking closure. A caller may override Qwen's language
+        // hint without changing the selected engine.
+        let mut asr_config = self.asr_config();
+        if let Some(language) = language {
+            asr_config.language = runner::resolve_transcription_language(&language);
+        }
+        let missing_model_id = runner::engine_model_id(asr_config.engine);
         let registry = Arc::clone(&self.model_registry);
 
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
@@ -2017,10 +2013,7 @@ impl Orchestrator {
                         context: format!("transcribe_pcm_window runtime build failed: {e}"),
                     })?;
                 let mut backend = match rt.block_on(runner::build_asr_backend_for_retranscribe(
-                    &registry,
-                    engine,
-                    n_gpu_layers,
-                    effective_language,
+                    &registry, asr_config,
                 ))? {
                     Some(b) => b,
                     None => {
@@ -2137,35 +2130,35 @@ impl Orchestrator {
                 .filter(|(id, _, _)| *id == meeting_id)
                 .map(|(_, pcm, regions)| (Arc::clone(pcm), Arc::clone(regions)))
         };
-        let (pcm, regions) = match cached {
-            Some(hit) => hit,
-            None => {
-                let _permit = self.relisten_decode_sem.acquire().await.map_err(|e| {
-                    AppError::Internal {
-                        context: format!("relisten decode semaphore closed: {e}"),
-                    }
-                })?;
-                let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-                // Decode + the O(samples) pause scan together off the async
-                // threads; both are cached so subsequent clips skip them.
-                let (pcm, regions) = tokio::task::spawn_blocking(move || {
-                    persistence::read_audio_pcm(&meeting_dir)
-                        .map(|pcm| {
+        let (pcm, regions) =
+            match cached {
+                Some(hit) => hit,
+                None => {
+                    let _permit = self.relisten_decode_sem.acquire().await.map_err(|e| {
+                        AppError::Internal {
+                            context: format!("relisten decode semaphore closed: {e}"),
+                        }
+                    })?;
+                    let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
+                    // Decode + the O(samples) pause scan together off the async
+                    // threads; both are cached so subsequent clips skip them.
+                    let (pcm, regions) = tokio::task::spawn_blocking(move || {
+                        persistence::read_audio_pcm(&meeting_dir).map(|pcm| {
                             let regions = runner::pause_excluding_segments(&pcm);
                             (pcm, regions)
                         })
-                })
-                .await
-                .map_err(|e| AppError::Internal {
-                    context: format!("extract_segment_wav decode join failed: {e}"),
-                })??;
-                let pcm = Arc::new(pcm);
-                let regions = Arc::new(regions);
-                *self.relisten_pcm_cache.lock().unwrap() =
-                    Some((meeting_id, Arc::clone(&pcm), Arc::clone(&regions)));
-                (pcm, regions)
-            }
-        };
+                    })
+                    .await
+                    .map_err(|e| AppError::Internal {
+                        context: format!("extract_segment_wav decode join failed: {e}"),
+                    })??;
+                    let pcm = Arc::new(pcm);
+                    let regions = Arc::new(regions);
+                    *self.relisten_pcm_cache.lock().unwrap() =
+                        Some((meeting_id, Arc::clone(&pcm), Arc::clone(&regions)));
+                    (pcm, regions)
+                }
+            };
 
         // Map the window + encode the WAV off the async threads. The per-request
         // region→slice math is cheap; the O(samples) pause scan was done at decode
@@ -2207,7 +2200,7 @@ impl Orchestrator {
     ///
     /// The diarizer + re-ASR backend are built lazily off the async worker
     /// threads (resolving model directories via `model-registry`), mirroring the
-    /// re-transcribe lazy ASR-runtime pattern so the heavy model loads do not
+    /// re-transcribe lazy transcribe.cpp pattern so the heavy model loads do not
     /// stall the runtime. An absent re-ASR model degrades the split to
     /// keep-whole-and-flag (no regression).
     ///
@@ -2234,7 +2227,9 @@ impl Orchestrator {
         // Atomic claim/release (TIMELINE-DRIFT #5): rediarize also rewrites
         // `transcript.json`, so it must claim the slot just like re_transcribe.
         self.claim_offline(meeting_id).await?;
-        let result = self.rediarize_claimed(index, meeting_id, voiceprint_store).await;
+        let result = self
+            .rediarize_claimed(index, meeting_id, voiceprint_store)
+            .await;
         self.release_offline().await;
         result
     }
@@ -2297,39 +2292,27 @@ impl Orchestrator {
     /// a split simply degrades to keep-whole — a missing re-ASR model must never
     /// fail the whole diarization pass.
     async fn build_split_backend(&self) -> Option<Box<dyn AsrBackend + Send>> {
-        let plan = self.gpu_plan();
-        let n_gpu_layers = runner::resolve_gpu_layers(plan.asr_gpu);
-        let language =
-            runner::resolve_transcription_language(&self.settings.current().transcription_language);
-        let engine = minutist_common::asr_engine_for_language(
-            &self.settings.current().transcription_language,
-            plan.effective_prefer_large,
-        );
+        let asr_config = self.asr_config();
         let registry = Arc::clone(&self.model_registry);
 
-        let built = tokio::task::spawn_blocking(
-            move || -> Option<Box<dyn AsrBackend + Send>> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                match rt.block_on(runner::build_asr_backend_for_retranscribe(
-                    &registry,
-                    engine,
-                    n_gpu_layers,
-                    language,
-                )) {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "orchestrator",
-                            "split re-ASR backend build failed ({e}); keeping mixed Qwen segments whole"
-                        );
-                        None
-                    }
+        let built = tokio::task::spawn_blocking(move || -> Option<Box<dyn AsrBackend + Send>> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            match rt.block_on(runner::build_asr_backend_for_retranscribe(
+                &registry, asr_config,
+            )) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "orchestrator",
+                        "split re-ASR backend build failed ({e}); keeping mixed Qwen segments whole"
+                    );
+                    None
                 }
-            },
-        )
+            }
+        })
         .await;
 
         match built {
@@ -2489,17 +2472,19 @@ impl Orchestrator {
         // rewrites them. On the reprocess path the caller provides `pre_snapshot`
         // (captured before re-transcribe); on the standalone rediarize path we read
         // it here while the transcript still holds the pre-diarize state.
-        let old_snapshot: Option<(
-            std::collections::BTreeMap<String, String>,
-            Vec<Segment>,
-        )> = if self.settings.current().voiceprint_enrolment_enabled {
-            match pre_snapshot {
-                Some(snap) => {
-                    if snap.0.is_empty() { None } else { Some(snap) }
-                }
-                None => {
-                    let snap_dir = meeting_dir.clone();
-                    match tokio::task::spawn_blocking(move || -> AppResult<(std::collections::BTreeMap<String, String>, Vec<Segment>)> {
+        let old_snapshot: Option<(std::collections::BTreeMap<String, String>, Vec<Segment>)> =
+            if self.settings.current().voiceprint_enrolment_enabled {
+                match pre_snapshot {
+                    Some(snap) => {
+                        if snap.0.is_empty() {
+                            None
+                        } else {
+                            Some(snap)
+                        }
+                    }
+                    None => {
+                        let snap_dir = meeting_dir.clone();
+                        match tokio::task::spawn_blocking(move || -> AppResult<(std::collections::BTreeMap<String, String>, Vec<Segment>)> {
                         let meta = persistence::read_metadata(&snap_dir)?;
                         let segs = persistence::read_transcript(&snap_dir)?;
                         Ok((meta.speaker_names, segs))
@@ -2525,11 +2510,11 @@ impl Orchestrator {
                             None
                         }
                     }
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         // Read the recording length to size the timeout (a small metadata read on
         // a blocking thread).
@@ -2566,13 +2551,12 @@ impl Orchestrator {
         // as `gallery`; the extractor is built here (heavy ONNX load, blocking).
         // When either is absent (model not downloaded, gallery empty), the veto pass
         // is a no-op and the prune runs normally.
-        let prune_veto_extractor = if self.settings.current().voiceprint_enrolment_enabled
-            && !gallery.is_empty()
-        {
-            self.build_prune_veto_extractor(meeting_id).await
-        } else {
-            None
-        };
+        let prune_veto_extractor =
+            if self.settings.current().voiceprint_enrolment_enabled && !gallery.is_empty() {
+                self.build_prune_veto_extractor(meeting_id).await
+            } else {
+                None
+            };
 
         // Bound the (uninterruptible) sherpa `compute` + re-ASR split: a
         // pathologically slow or hung pass on a long recording must not block
@@ -2660,8 +2644,14 @@ impl Orchestrator {
         // (when the embedding model is available) centroid matching. Best-effort:
         // errors are logged; the meeting is left with cleared names, not failed.
         if let Some((old_names, old_segments)) = old_snapshot {
-            self.apply_ephemeral_remap(meeting_id, &meeting_dir, old_names, old_segments, &segments)
-                .await;
+            self.apply_ephemeral_remap(
+                meeting_id,
+                &meeting_dir,
+                old_names,
+                old_segments,
+                &segments,
+            )
+            .await;
         }
 
         // Refresh the index row's speaker_count (and keep the excerpt current).
@@ -2746,7 +2736,10 @@ impl Orchestrator {
             persistence::meeting_ops::meta_crdt::edit_meta_ydoc(&root, meeting_id, |doc| {
                 persistence::meeting_ops::meta_crdt::set_speaker_count(doc, speaker_count);
                 persistence::meeting_ops::meta_crdt::set_diarizer(doc, Some(&descriptor));
-                persistence::meeting_ops::meta_crdt::set_speaker_names(doc, &std::collections::BTreeMap::new());
+                persistence::meeting_ops::meta_crdt::set_speaker_names(
+                    doc,
+                    &std::collections::BTreeMap::new(),
+                );
             })
         })
         .await
@@ -2788,11 +2781,12 @@ impl Orchestrator {
 
         // Read the fresh transcript to know which labels exist.
         let meeting_dir_r = meeting_dir.clone();
-        let segments = tokio::task::spawn_blocking(move || persistence::read_transcript(&meeting_dir_r))
-            .await
-            .map_err(|e| AppError::Internal {
-                context: format!("apply_voiceprint_matches transcript read join failed: {e}"),
-            })??;
+        let segments =
+            tokio::task::spawn_blocking(move || persistence::read_transcript(&meeting_dir_r))
+                .await
+                .map_err(|e| AppError::Internal {
+                    context: format!("apply_voiceprint_matches transcript read join failed: {e}"),
+                })??;
 
         let (matched_names, uncertain) = match self
             .compute_voiceprint_matches(meeting_id, &meeting_dir, &segments, store, &model_id)
@@ -2928,62 +2922,62 @@ impl Orchestrator {
         let model_id_str = model_id.to_string();
 
         // Extract a centroid for every label on spawn_blocking.
-        let query_clusters: Vec<QueryCluster> = tokio::task::spawn_blocking(move || -> AppResult<Vec<QueryCluster>> {
-            use runner::find_file_in_dir;
+        let query_clusters: Vec<QueryCluster> =
+            tokio::task::spawn_blocking(move || -> AppResult<Vec<QueryCluster>> {
+                use runner::find_file_in_dir;
 
-            let emb_onnx = find_file_in_dir(
-                std::path::Path::new(&emb_dir),
-                |name| name.ends_with(".onnx"),
-            )?;
-            let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
-            let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?;
-            // ONE pause scan for the whole meeting (B2), shared across every label.
-            let regions = runner::pause_excluding_segments(&pcm);
+                let emb_onnx = find_file_in_dir(std::path::Path::new(&emb_dir), |name| {
+                    name.ends_with(".onnx")
+                })?;
+                let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
+                let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?;
+                // ONE pause scan for the whole meeting (B2), shared across every label.
+                let regions = runner::pause_excluding_segments(&pcm);
 
-            let mut clusters = Vec::new();
+                let mut clusters = Vec::new();
 
-            for label in &labels {
-                let clean_segs = clean_segments_for_label(&segments_owned, label);
+                for label in &labels {
+                    let clean_segs = clean_segments_for_label(&segments_owned, label);
 
-                if clean_segs.is_empty() {
-                    tracing::debug!(
-                        target: "orchestrator",
-                        label = %label,
-                        "compute_voiceprint_matches: no clean segments for label, skipping"
-                    );
-                    continue;
-                }
-
-                let windows = segment_windows(&pcm, &regions, &clean_segs);
-
-                if windows.is_empty() {
-                    continue;
-                }
-
-                match centroid_from_windows(&extractor, &windows, 16_000) {
-                    Ok((centroid, window_count)) => clusters.push(QueryCluster {
-                        label: label.clone(),
-                        centroid: centroid.vector,
-                        window_count,
-                    }),
-                    Err(e) => {
-                        tracing::warn!(
+                    if clean_segs.is_empty() {
+                        tracing::debug!(
                             target: "orchestrator",
                             label = %label,
-                            error = %e,
-                            "compute_voiceprint_matches: centroid extraction failed for label"
+                            "compute_voiceprint_matches: no clean segments for label, skipping"
                         );
+                        continue;
+                    }
+
+                    let windows = segment_windows(&pcm, &regions, &clean_segs);
+
+                    if windows.is_empty() {
+                        continue;
+                    }
+
+                    match centroid_from_windows(&extractor, &windows, 16_000) {
+                        Ok((centroid, window_count)) => clusters.push(QueryCluster {
+                            label: label.clone(),
+                            centroid: centroid.vector,
+                            window_count,
+                        }),
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "orchestrator",
+                                label = %label,
+                                error = %e,
+                                "compute_voiceprint_matches: centroid extraction failed for label"
+                            );
+                        }
                     }
                 }
-            }
 
-            let _ = model_id_str; // silence dead-code warning — used in the outer scope
-            Ok(clusters)
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            context: format!("voiceprint match extraction join failed: {e}"),
-        })??;
+                let _ = model_id_str; // silence dead-code warning — used in the outer scope
+                Ok(clusters)
+            })
+            .await
+            .map_err(|e| AppError::Internal {
+                context: format!("voiceprint match extraction join failed: {e}"),
+            })??;
 
         if query_clusters.is_empty() {
             return Ok(Default::default());
@@ -3103,10 +3097,16 @@ impl Orchestrator {
         }
 
         // --- Strategy 1: centroid matching (requires embedding model) ----------
-        let centroid_matches: std::collections::BTreeMap<String, String> =
-            self.ephemeral_centroid_match(meeting_id, meeting_dir, &old_names, &old_segments, new_segments)
-                .await
-                .unwrap_or_default();
+        let centroid_matches: std::collections::BTreeMap<String, String> = self
+            .ephemeral_centroid_match(
+                meeting_id,
+                meeting_dir,
+                &old_names,
+                &old_segments,
+                new_segments,
+            )
+            .await
+            .unwrap_or_default();
 
         // --- Strategy 2: timeline coherence fallback ---------------------------
         // For any fresh label not already covered by centroid matching, check
@@ -3673,21 +3673,12 @@ impl Orchestrator {
             }
         };
 
-        let plan = self.gpu_plan();
-        let n_gpu_layers = runner::resolve_gpu_layers(plan.asr_gpu);
-        // Resolve the ASR language hint, exactly as the production `start()`
-        // path (this test-source path is production-equivalent).
-        let language =
-            runner::resolve_transcription_language(&self.settings.current().transcription_language);
-        // Hybrid ASR (Phase 8): same engine routing as the production `start()`.
-        let engine = minutist_common::asr_engine_for_language(
-            &self.settings.current().transcription_language,
-            plan.effective_prefer_large,
-        );
+        let asr_config = self.asr_config();
         // Phase B: build the live diarizer (gated on diarization_enabled +
         // local model availability), exactly as the production `start()` path.
-        let online_diarizer =
-            self.build_live_diarizer(self.settings.current().diarization_enabled).await;
+        let online_diarizer = self
+            .build_live_diarizer(self.settings.current().diarization_enabled)
+            .await;
         // The test-source path uses the lazy worker-init path; prewarm is a
         // production-startup concern, so no prewarmed backend is threaded here.
         let runner_handle = runner::spawn_runner(
@@ -3696,9 +3687,7 @@ impl Orchestrator {
             self.event_tx.clone(),
             Arc::clone(&self.model_registry),
             meeting_id,
-            n_gpu_layers,
-            language,
-            engine,
+            asr_config,
             online_diarizer,
             None,
         );
@@ -3938,7 +3927,14 @@ impl Orchestrator {
         // ONE claim for the whole serial pass, exactly as production `reprocess`.
         self.claim_offline(meeting_id).await?;
         let result = self
-            .reprocess_with_inputs_claimed(index, meeting_id, asr_backend, turns, split_backend, config)
+            .reprocess_with_inputs_claimed(
+                index,
+                meeting_id,
+                asr_backend,
+                turns,
+                split_backend,
+                config,
+            )
             .await;
         self.release_offline().await;
         result
@@ -3959,7 +3955,9 @@ impl Orchestrator {
 
         // §2.6 snapshot: capture old speaker_names + transcript BEFORE the
         // re-transcribe overwrites transcript.json. Mirrors `reprocess_claimed`.
-        let pre_snapshot = self.capture_reprocess_snapshot(meeting_id, &meeting_dir).await;
+        let pre_snapshot = self
+            .capture_reprocess_snapshot(meeting_id, &meeting_dir)
+            .await;
 
         // (a) Re-transcribe FIRST via the stub backend (no finalise).
         let segments = self

@@ -58,10 +58,12 @@ in git log and `planning/journal.md`, not here.
   (architecture-owner) as the injection seam; the concrete `GemmaVlm`
   implementation lives in `ipc-bridge` (systems-engineer) — see `ipc-bridge`'s
   own module doc.
-- **VRAM-aware GPU placement.** `common` (architecture-owner) owns the VRAM
-  probe and the pure `resolve_gpu_plan()`; `ipc-bridge` and `orchestrator`
-  (systems-engineer) are consumers only. See `cross-cutting.md` — "GPU
-  portability".
+- **VRAM-aware GPU placement and ASR selection.** `common`
+  (architecture-owner) owns the probe, pure `resolve_gpu_plan()`,
+  `AsrModelSelection`, and language-first `asr_engine_for_selection()`.
+  `settings` persists the selection; `orchestrator` resolves it with model
+  availability and transcribe.cpp placement. See `cross-cutting.md` — "ASR
+  engine routing" and "GPU portability".
 - **Live in-meeting agent.** Gate types (`LiveAgentMode`,
   `live_agent_should_run`) are owned by `common`. The driver lives in
   `ipc-bridge::live_agent` (systems-engineer); the held-context backend lives
@@ -101,12 +103,14 @@ ring buffer, VAD chunking. Knowledge expected: `cpal`, Silero VAD, the
 back-pressure model for the live pipeline.
 
 ### `ml-runtime-engineer`
-Owns the ML-runtime crates: ASR (`asr-runtime`, `asr-parakeet`),
-diarization (`diarizer`), summarisation (`summariser`), model registry,
-RAG retrieval (`rag-retrieval`, `embedder`), and the chat-agent turn
-engine (`chat-agent`) — see the domain table above for the authoritative
-list. Knowledge expected: `llama-cpp-2` mtmd and text APIs, `sherpa-onnx`,
-model file formats, ONNX vs GGUF tradeoffs.
+
+Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp`), legacy A5
+deletion targets (`asr-runtime`, `asr-parakeet`), diarization (`diarizer`),
+summarisation (`summariser`), model registry, RAG retrieval
+(`rag-retrieval`, `embedder`), and the chat-agent turn engine (`chat-agent`) —
+see the domain table above for the authoritative list. Knowledge expected:
+`transcribe-cpp`, `llama-cpp-2` text APIs, `sherpa-onnx`, model file formats,
+and ONNX vs GGUF tradeoffs.
 
 A single agent can hold this role across these crates *if* changes are
 sequential. Parallelising within the role requires splitting the crates

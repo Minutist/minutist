@@ -64,7 +64,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         // The minutist system
         // ----------------------------------------------------------------
 
-        minutist = softwareSystem "Minutist" "Tauri desktop application. Records audio, transcribes locally via llama.cpp, takes hand-typed notes alongside, summarises with a local LLM." {
+        minutist = softwareSystem "Minutist" "Tauri desktop application. Records audio and transcribes locally via transcribe.cpp, takes hand-typed notes alongside, and summarises with a local LLM." {
 
             // ------------------------------------------------------------
             // Containers
@@ -95,17 +95,17 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
 
                 vadChunker = component "vad-chunker" "Silero VAD via vad-rs, plus the smoothing wrapper. Converts a frame stream into silence-bounded AudioChunks with start_ms / end_ms." "Rust crate: crates/vad-chunker"
 
-                asrRuntime = component "asr-runtime" "llama-cpp-2 (mtmd module) bound to Qwen3-ASR GGUF (0.6B CPU default + optional 1.7B GPU tier). Implements AsrBackend. Owns the Qwen ASR model lifecycle. Being replaced by asr-transcribe-cpp; deleted in migration phase A5." "Rust crate: crates/asr-runtime"
+                asrRuntime = component "asr-runtime" "Legacy llama-cpp-2 mtmd Qwen3-ASR implementation, retained until migration phase A5 deletes it. No production orchestrator dependency." "Rust crate: crates/asr-runtime"
 
-                asrParakeet = component "asr-parakeet" "sherpa-onnx offline-transducer bound to Parakeet TDT 0.6B v3 (English + 24 EU langs). Implements AsrBackend with per-word timestamps. Primary engine for its languages; orchestrator routes by transcription language. Being replaced by asr-transcribe-cpp; deleted in migration phase A5." "Rust crate: crates/asr-parakeet"
+                asrParakeet = component "asr-parakeet" "Legacy sherpa-onnx Parakeet TDT v3 implementation, retained until migration phase A5 deletes it. No production orchestrator dependency." "Rust crate: crates/asr-parakeet"
 
-                asrTranscribeCpp = component "asr-transcribe-cpp" "transcribe-cpp binding hosting both Parakeet TDT v3 (GGUF Q8_0, native word timestamps) and Qwen3-ASR (0.6B/1.7B GGUF, single file, no mmproj needed), replacing asr-runtime and asr-parakeet above (both stay live until phase A5). Implements AsrBackend for both models; not yet orchestrator-wired (phase A4)." "Rust crate: crates/asr-transcribe-cpp"
+                asrTranscribeCpp = component "asr-transcribe-cpp" "Production transcribe-cpp binding hosting Parakeet TDT v3 (GGUF Q8_0, native word timestamps) and Qwen3-ASR (0.6B/1.7B GGUF, single file). Implements AsrBackend for both models; orchestrator resolves model selection, language routing, availability, and placement." "Rust crate: crates/asr-transcribe-cpp"
 
                 diarizer = component "diarizer" "sherpa-onnx integration. Offline SherpaDiarizer (implements Diarizer) is the authoritative post-hoc pass on buffered audio after stop. Additive live OnlineDiarizer labels VAD segments during recording via embedding + a pure online clusterer (orchestrator-wired in Phase B, best-effort, overwritten by the on-stop pass)." "Rust crate: crates/diarizer"
 
                 summariser = component "summariser" "llama-cpp-2 (text) for summary generation. Implements Summariser. Owns the text-LLM model lifecycle; also exposes the optional external-LLM dispatcher." "Rust crate: crates/summariser"
 
-                embedder = component "embedder" "BGE-M3 text embedder: the common::Embedder impl over a held llama.cpp model (CLS-pooled, 1024-dim, L2-normalised). Model-loading leaf, the embedding peer of summariser/asr-runtime. (RAG Phase B)" "Rust crate: crates/embedder"
+                embedder = component "embedder" "BGE-M3 text embedder: the common::Embedder impl over a held llama.cpp model (CLS-pooled, 1024-dim, L2-normalised). Model-loading leaf and embedding peer of summariser. (RAG Phase B)" "Rust crate: crates/embedder"
 
                 ragRetrieval = component "rag-retrieval" "Pure retrieval logic: char/turn chunking + cosine ranking + RRF fusion. Depends only on common; the concrete embedder is injected via the common::Embedder seam. (RAG Phase A/B)" "Rust crate: crates/rag-retrieval"
 
@@ -115,7 +115,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
 
                 persistence = component "persistence" "Per-meeting folder layout, libsql index, Opus audio encoding, Tiptap-JSON storage. Owns disk and database; delegates the notes-CRDT primitives to notes-crdt and re-exports them." "Rust crate: crates/persistence"
 
-                orchestrator = component "meeting-orchestrator" "The live recording state machine. Wires audio-capture → vad-chunker → asr-runtime → persistence, emits typed events for the UI. The only crate that depends on multiple other components." "Rust crate: crates/orchestrator"
+                orchestrator = component "meeting-orchestrator" "The live recording state machine. Wires audio-capture → vad-chunker → asr-transcribe-cpp → persistence, resolves ASR selection and placement, and emits typed events for the UI." "Rust crate: crates/orchestrator"
 
                 agentTools = component "agent-tools" "Shared tool layer. One Tool trait + ToolRegistry; the single place a tool is defined; driven by both the chat agent and (Phase 10) the MCP server." "Rust crate: crates/agent-tools"
 
@@ -140,7 +140,11 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
                 appMain = component "app-main" "Tauri main binary. Wires components, owns process lifetime, handles tray icon and window management." "Rust crate: src-tauri (bin)"
             }
 
-            llamaNative = container "llama.cpp" "Bundled native library compiled with Vulkan / Metal / CPU backends. Used by both ASR and summary LLMs via llama-cpp-2." "C++ / Vulkan / Metal" {
+            llamaNative = container "llama.cpp" "Bundled native library compiled with Vulkan / Metal / CPU backends. Used by summary, chat, and embedding LLMs via llama-cpp-2." "C++ / Vulkan / Metal" {
+                tags "Container" "Native"
+            }
+
+            transcribeCppNative = container "transcribe.cpp" "Bundled native library hosting the production Parakeet and Qwen ASR GGUF models with CPU and GPU backends." "C++ / Vulkan / Metal / CUDA / ROCm" {
                 tags "Container" "Native"
             }
 
@@ -186,8 +190,9 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         user -> minutist.webview "Interacts with editor + controls"
         minutist.webview -> minutist.core "Tauri commands + events (typed via tauri-specta)"
         minutist.core -> microphone "Captures audio frames"
-        minutist.core -> minutist.llamaNative "ASR + LLM inference" "FFI via llama-cpp-2"
-        minutist.core -> minutist.sherpaNative "Diarization + Parakeet ASR" "FFI via sherpa-rs"
+        minutist.core -> minutist.llamaNative "LLM inference" "FFI via llama-cpp-2"
+        minutist.core -> minutist.transcribeCppNative "ASR inference" "FFI via transcribe-cpp"
+        minutist.core -> minutist.sherpaNative "Diarization" "FFI via sherpa-rs"
         minutist.core -> minutist.sqliteDb "Reads/writes meeting index" "libsql"
         minutist.core -> minutist.meetingFs "Reads/writes per-meeting files" "std::fs"
         minutist.core -> modelHost "Reads / downloads model files"
@@ -223,16 +228,14 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         minutist.core.audioCapture -> microphone "Captures audio" "cpal"
         minutist.core.orchestrator -> minutist.core.audioCapture "Starts/stops capture; consumes frames"
         minutist.core.orchestrator -> minutist.core.vadChunker "Feeds frames; consumes AudioChunks"
-        minutist.core.orchestrator -> minutist.core.asrRuntime "Dispatches chunks via AsrBackend trait (Qwen tiers; non-Parakeet languages)"
-        minutist.core.orchestrator -> minutist.core.asrParakeet "Dispatches chunks via AsrBackend trait (Parakeet languages; primary)"
+        minutist.core.orchestrator -> minutist.core.asrTranscribeCpp "Dispatches chunks via AsrBackend trait (Parakeet and Qwen)"
         minutist.core.orchestrator -> minutist.core.persistence "Streams audio + segments to disk"
         minutist.core.orchestrator -> minutist.core.diarizer "On stop: assigns speakers via Diarizer trait (authoritative); during recording: live per-segment labels via OnlineDiarizer (additive)"
         minutist.core.orchestrator -> minutist.core.ipcBridge "Emits transcript / meter / state events"
 
-        // Model lifecycle. asr-runtime / asr-parakeet depend only on common; all
-        // model-registry resolution lives in the orchestrator (runner::build_diarizer
-        // / init_asr_runtime), which hands the resolved model path to the ASR/diarizer
-        // backend rather than either resolving its own model.
+        // Model lifecycle. ASR and diarizer implementations depend only on
+        // common; the orchestrator resolves model-registry paths and supplies
+        // them to the selected backend.
         minutist.core.orchestrator -> minutist.core.modelRegistry "Resolves model dirs (ensure/list) for ASR + diarizer"
         minutist.core.modelRegistry -> modelHost "Reads / downloads model files"
 
@@ -241,6 +244,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         minutist.core.summariser  -> minutist.llamaNative "Inference" "llama-cpp-2 FFI"
         minutist.core.embedder    -> minutist.llamaNative "Embedding inference" "llama-cpp-2 FFI"
         minutist.core.diarizer    -> minutist.sherpaNative "Inference" "sherpa-rs FFI"
+        minutist.core.asrTranscribeCpp -> minutist.transcribeCppNative "Inference" "transcribe-cpp FFI"
 
         // Persistence.
         minutist.core.persistence -> minutist.core.notesCrdt "Delegates the notes-CRDT primitives; re-exports them"

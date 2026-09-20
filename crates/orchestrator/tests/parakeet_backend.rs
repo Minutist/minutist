@@ -1,22 +1,22 @@
 //! Model-gated integration test: NVIDIA Parakeet TDT v3 via the production
-//! [`asr_parakeet::ParakeetBackend`] on a real recording.
+//! [`asr_transcribe_cpp::ParakeetBackend`] on a real recording.
 //!
-//! Validates the hybrid-ASR primary engine end-to-end: it loads through the
-//! sherpa-onnx binding, transcribes our 16 kHz mono audio, populates per-word
-//! timestamps (the gap the Qwen mtmd path has), and runs near real-time on CPU.
+//! Validates the transcribe.cpp production backend end to end: it loads the
+//! pinned Q8 GGUF, transcribes 16 kHz mono audio, and provides native word
+//! timestamps.
 //!
 //! Gated on env (skips otherwise):
-//!   MINUTIST_PARAKEET_DIR   = extracted sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/
-//!   MINUTIST_RECORDINGS_DIR = the app meetings/ dir
+//!   MINUTIST_TC_PARAKEET_PATH = parakeet-tdt-0.6b-v3-Q8_0.gguf
+//!   MINUTIST_RECORDINGS_DIR   = the app meetings/ dir
 //! Optional: MINUTIST_SPIKE_MEETING_ID (defaults to the known test recording).
 //!
-//! Run: source tests-local.env, set MINUTIST_PARAKEET_DIR, then
+//! Run:
 //!   cargo test -p orchestrator --test parakeet_backend -- --include-ignored --nocapture
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use asr_parakeet::{ParakeetBackend, ParakeetConfig};
+use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig};
 use minutist_common::{AsrBackend, AudioChunk};
 
 const DEFAULT_MEETING: &str = "f63ed109-f492-476a-ad71-fed93ae64669";
@@ -24,19 +24,25 @@ const DEFAULT_MEETING: &str = "f63ed109-f492-476a-ad71-fed93ae64669";
 fn is_cjk(s: &str) -> bool {
     s.chars().any(|c| {
         let u = c as u32;
-        (0x4E00..=0x9FFF).contains(&u) || (0x3040..=0x30FF).contains(&u) || (0xAC00..=0xD7AF).contains(&u)
+        (0x4E00..=0x9FFF).contains(&u)
+            || (0x3040..=0x30FF).contains(&u)
+            || (0xAC00..=0xD7AF).contains(&u)
     })
 }
 
 #[test]
-#[ignore = "model-gated: set MINUTIST_PARAKEET_DIR + MINUTIST_RECORDINGS_DIR"]
+#[ignore = "model-gated: set MINUTIST_TC_PARAKEET_PATH + MINUTIST_RECORDINGS_DIR"]
 fn parakeet_backend_transcribes_real_recording_with_timestamps() {
-    let Some(model_dir) = std::env::var("MINUTIST_PARAKEET_DIR").ok().filter(|s| !s.is_empty())
+    let Some(model_path) = std::env::var("MINUTIST_TC_PARAKEET_PATH")
+        .ok()
+        .filter(|path| !path.is_empty())
     else {
-        eprintln!("skip: set MINUTIST_PARAKEET_DIR to the extracted parakeet-tdt-0.6b-v3 dir");
+        eprintln!("skip: set MINUTIST_TC_PARAKEET_PATH to the pinned Parakeet Q8 GGUF");
         return;
     };
-    let Some(recordings) = std::env::var("MINUTIST_RECORDINGS_DIR").ok().filter(|s| !s.is_empty())
+    let Some(recordings) = std::env::var("MINUTIST_RECORDINGS_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
     else {
         eprintln!("skip: set MINUTIST_RECORDINGS_DIR");
         return;
@@ -78,26 +84,49 @@ fn parakeet_backend_transcribes_real_recording_with_timestamps() {
         end_ms: (secs * 1000.0) as u64,
     };
 
-    let mut backend =
-        ParakeetBackend::new(ParakeetConfig::new(PathBuf::from(model_dir))).expect("ParakeetBackend::new");
+    let mut config = ParakeetConfig::new(PathBuf::from(model_path));
+    config.backend = Backend::Cpu;
+    let mut backend = ParakeetBackend::new(config).expect("ParakeetBackend::new");
 
     let t0 = Instant::now();
     let segments = backend.transcribe_chunk(&chunk).expect("transcribe_chunk");
     let rtf = t0.elapsed().as_secs_f32() / secs.max(0.001);
 
-    assert_eq!(segments.len(), 1, "one segment per chunk (mirrors asr-runtime)");
-    let seg = &segments[0];
-    eprintln!("RTF {rtf:.3}, {} words, any_cjk={}", seg.words.len(), is_cjk(&seg.text));
-    eprintln!("--- text ---\n{}", seg.text);
-    for w in seg.words.iter().take(15) {
-        eprintln!("  [{:6.2}-{:6.2}s] {}", w.start_ms as f32 / 1000.0, w.end_ms as f32 / 1000.0, w.text);
+    assert!(
+        !segments.is_empty(),
+        "Parakeet must return at least one segment"
+    );
+    let text = segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let words = segments
+        .iter()
+        .flat_map(|segment| segment.words.iter())
+        .collect::<Vec<_>>();
+    eprintln!(
+        "RTF {rtf:.3}, {} words, any_cjk={}",
+        words.len(),
+        is_cjk(&text)
+    );
+    eprintln!("--- text ---\n{text}");
+    for word in words.iter().take(15) {
+        eprintln!(
+            "  [{:6.2}-{:6.2}s] {}",
+            word.start_ms as f32 / 1000.0,
+            word.end_ms as f32 / 1000.0,
+            word.text
+        );
     }
 
-    assert!(!seg.text.trim().is_empty(), "non-empty transcript");
-    assert!(!seg.words.is_empty(), "per-word timestamps must be populated");
-    assert!(!is_cjk(&seg.text), "English recording must produce no CJK");
-    assert!(rtf < 1.5, "expected near real-time on CPU, got RTF {rtf:.3}");
-    // Words are ordered and bounded by the chunk.
-    assert!(seg.words.first().unwrap().start_ms <= seg.words.last().unwrap().end_ms);
-    assert!(seg.words.last().unwrap().end_ms <= chunk.end_ms);
+    assert!(!text.trim().is_empty(), "non-empty transcript");
+    assert!(!words.is_empty(), "per-word timestamps must be populated");
+    assert!(!is_cjk(&text), "English recording must produce no CJK");
+    assert!(
+        rtf < 1.5,
+        "expected near real-time on CPU, got RTF {rtf:.3}"
+    );
+    assert!(words.first().unwrap().start_ms <= words.last().unwrap().end_ms);
+    assert!(words.last().unwrap().end_ms <= chunk.end_ms);
 }

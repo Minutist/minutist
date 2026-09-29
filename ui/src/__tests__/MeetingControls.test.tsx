@@ -73,8 +73,19 @@ describe("MeetingControls", () => {
         preparing: false,
         settings: null,
       });
-      // Phase 2: ASR model is ready by default so Start is enabled in idle.
-      useModelsStore.setState({ isAsrModelReady: true });
+      // The selected Auto English route is ready by default so Start is enabled.
+      useModelsStore.setState({
+        models: [
+          {
+            id: "parakeet-tdt-0.6b-v3-q8_0",
+            kind: "asr",
+            display_name: "Parakeet TDT 0.6B v3 (Q8_0)",
+            status: { state: "available", local_dir: "/path/to/model" },
+            license: "cc-by-4.0",
+          },
+        ],
+        isAsrModelReady: true,
+      });
       // No meeting open by default — the plain "New meeting" idle case.
       useMeetingsStore.setState({ openMeetingId: null, openMeetingState: null });
     });
@@ -100,7 +111,7 @@ describe("MeetingControls", () => {
 
   it("'New meeting' stays enabled even when the ASR model is not ready — creating a draft touches no model", () => {
     act(() => {
-      useModelsStore.setState({ isAsrModelReady: false });
+      useModelsStore.setState({ models: [] });
     });
     setRecordingState({ kind: "idle" });
     render(<MeetingControls />);
@@ -123,7 +134,7 @@ describe("MeetingControls", () => {
     expect(getButton("Start")).not.toBeDisabled();
 
     act(() => {
-      useModelsStore.setState({ isAsrModelReady: false });
+      useModelsStore.setState({ models: [] });
     });
     expect(getButton("Start")).toBeDisabled();
   });

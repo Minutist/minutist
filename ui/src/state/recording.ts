@@ -21,7 +21,10 @@ import type { AppEvent } from "../ipc/app-event";
 import { useModelsStore } from "./models";
 import { withDiarizationEnabled } from "./diarization-settings";
 import { withGpuAcceleration } from "./gpu-acceleration-settings";
-import { withAsrModelSelection } from "./asr-model-selection-settings";
+import {
+  hasAvailableAsrModel,
+  withAsrModelSelection,
+} from "./asr-model-selection-settings";
 import { withLiveAgentMode } from "./live-agent-settings";
 import { withPreloadSummariser } from "./preload-summariser-settings";
 import { withCaptureSystemAudio } from "./system-audio-settings";
@@ -385,9 +388,14 @@ export const useRecordingStore = create<RecordingStore>((set, get) => ({
     if (get().state.kind !== "idle" || get().preparing) {
       return;
     }
-    // Guard: ASR model must be ready before recording can start.
-    if (!useModelsStore.getState().isAsrModelReady) {
-      set({ lastError: "ASR model not yet downloaded" });
+    // Guard: the current selection needs an available permitted ASR model.
+    if (
+      !hasAvailableAsrModel(
+        useModelsStore.getState().models,
+        get().settings,
+      )
+    ) {
+      set({ lastError: "Selected transcription model not yet downloaded" });
       return;
     }
     // Optimistic transient (T1a/T1c): disable the control immediately and show
@@ -419,11 +427,16 @@ export const useRecordingStore = create<RecordingStore>((set, get) => ({
     if (get().state.kind !== "idle" || get().preparing) {
       return;
     }
-    // Checked here too (not just in `promote`) so a not-ready model leaves
-    // this genuinely a no-op — no draft is created at all — rather than
-    // creating an orphaned draft that then fails to promote.
-    if (!useModelsStore.getState().isAsrModelReady) {
-      set({ lastError: "ASR model not yet downloaded" });
+    // Checked here too (not just in `promote`) so a missing selected model leaves
+    // this genuinely a no-op — no draft is created at all — rather than creating
+    // an orphaned draft that then fails to promote.
+    if (
+      !hasAvailableAsrModel(
+        useModelsStore.getState().models,
+        get().settings,
+      )
+    ) {
+      set({ lastError: "Selected transcription model not yet downloaded" });
       return;
     }
     const meetingId = await get().createMeeting();

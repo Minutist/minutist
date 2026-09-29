@@ -2,6 +2,7 @@ import { useRecordingStore } from "../state/recording";
 import { useModelsStore } from "../state/models";
 import { useMeetingsStore } from "../state/meetings";
 import { readAutoStartRecordingOnNewMeeting } from "../state/auto-start-recording-settings";
+import { hasAvailableAsrModel } from "../state/asr-model-selection-settings";
 import type { RecordingState } from "../ipc/bindings";
 
 /**
@@ -89,10 +90,11 @@ export function MeetingControls() {
   const pause = useRecordingStore((s) => s.pause);
   const resume = useRecordingStore((s) => s.resume);
   const preparing = useRecordingStore((s) => s.preparing);
+  const settings = useRecordingStore((s) => s.settings);
   const autoStartOnNewMeeting = useRecordingStore((s) =>
     readAutoStartRecordingOnNewMeeting(s.settings),
   );
-  const isAsrModelReady = useModelsStore((s) => s.isAsrModelReady);
+  const models = useModelsStore((s) => s.models);
   const openMeetingId = useMeetingsStore((s) => s.openMeetingId);
   const openMeetingState = useMeetingsStore((s) => s.openMeetingState);
   const openMeeting = useMeetingsStore((s) => s.open);
@@ -113,7 +115,7 @@ export function MeetingControls() {
   const { recordAction, recordEnabled, pauseAction, pauseEnabled } =
     deriveButtonStates(
       state,
-      isAsrModelReady,
+      hasAvailableAsrModel(models, settings),
       preparing,
       hasOpenDraft,
       autoStartOnNewMeeting,

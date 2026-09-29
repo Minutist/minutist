@@ -2,7 +2,7 @@
  * Phase 2 unit tests for the recording Zustand store.
  *
  * Verifies:
- * - `start` is a no-op that sets `lastError` when `isAsrModelReady` is false.
+ * - `start` is a no-op that sets `lastError` when no permitted ASR model is available.
  * - `transcript_segment` events append segments.
  * - `state_changed → recording` clears the transcript.
  */
@@ -46,10 +46,22 @@ vi.mock("../ipc/bindings", () => {
 import { commands } from "../ipc/bindings";
 import { useRecordingStore } from "../state/recording";
 import { useModelsStore } from "../state/models";
-import type { AppEvent, Segment } from "../ipc/bindings";
+import type { AppEvent, ModelStatus, Segment, Settings } from "../ipc/bindings";
 
 function makeSegment(start_ms: number, text: string): Segment {
   return { start_ms, end_ms: start_ms + 500, text, words: [], shared_speakers: [] };
+}
+
+const PARAKEET_MODEL_ID = "parakeet-tdt-0.6b-v3-q8_0";
+
+function availableParakeet(): ModelStatus {
+  return {
+    id: PARAKEET_MODEL_ID,
+    kind: "asr",
+    display_name: "Parakeet TDT 0.6B v3 (Q8_0)",
+    status: { state: "available", local_dir: "/path/to/model" },
+    license: "cc-by-4.0",
+  };
 }
 
 describe("recording store — Phase 2 extensions", () => {
@@ -66,26 +78,38 @@ describe("recording store — Phase 2 extensions", () => {
       transcript: [],
     });
     useModelsStore.setState({
-      models: [],
-      isAsrModelReady: false,
+      models: [availableParakeet()],
+      isAsrModelReady: true,
       downloadInProgress: {},
     });
   });
 
-  it("start is a no-op and sets lastError when isAsrModelReady is false", async () => {
-    useModelsStore.setState({ isAsrModelReady: false });
+  it("start is a no-op when no permitted ASR model is available", async () => {
+    useModelsStore.setState({ models: [] });
 
     await useRecordingStore.getState().start();
 
     expect(commands.createMeeting).not.toHaveBeenCalled();
     expect(commands.startRecording).not.toHaveBeenCalled();
     expect(useRecordingStore.getState().lastError).toBe(
-      "ASR model not yet downloaded",
+      "Selected transcription model not yet downloaded",
     );
   });
 
-  it("start creates a draft then calls startRecording when isAsrModelReady is true", async () => {
-    useModelsStore.setState({ isAsrModelReady: true });
+  it("does not treat another ASR model as ready for a forced selection", async () => {
+    useRecordingStore.setState({
+      settings: { asr_model_selection: "qwen_17b" } as Settings,
+    });
+
+    await useRecordingStore.getState().start();
+
+    expect(commands.createMeeting).not.toHaveBeenCalled();
+    expect(useRecordingStore.getState().lastError).toBe(
+      "Selected transcription model not yet downloaded",
+    );
+  });
+
+  it("start creates a draft then calls startRecording with a permitted model", async () => {
     vi.mocked(commands.createMeeting).mockResolvedValueOnce({
       status: "ok",
       data: "meeting-uuid",

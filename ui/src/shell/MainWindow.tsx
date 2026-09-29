@@ -384,7 +384,7 @@ export function MainWindow() {
       */}
       <div className="main-window__chrome">
         <UpdateBanner />
-        <ModelDownloadStatus />
+        <ModelDownloadStatus settings={settings} />
         {lastError && (
           <div className="main-window__error" role="alert">
             <span className="main-window__error-text">{lastError}</span>

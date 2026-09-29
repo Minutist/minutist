@@ -1,4 +1,11 @@
 import { useModelsStore } from "../state/models";
+import {
+  asrModelCandidates,
+  hasAvailableAsrModel,
+  PARAKEET_MODEL_ID,
+  QWEN_06B_MODEL_ID,
+} from "../state/asr-model-selection-settings";
+import type { Settings } from "../ipc/bindings";
 
 /**
  * Per-model download surface.
@@ -16,10 +23,10 @@ import { useModelsStore } from "../state/models";
 
 // Primary speech model — Parakeet TDT v3 (English + 24 EU languages, with word
 // timings). The default English experience routes here.
-export const PARAKEET_MODEL_ID = "parakeet-tdt-0.6b-v3-int8";
+export { PARAKEET_MODEL_ID };
 // Broad-language speech model — Qwen3-ASR 0.6B (52 languages/dialects, incl.
 // Chinese/Japanese/Korean/Arabic). Used for languages Parakeet doesn't cover.
-export const ASR_MODEL_ID = "qwen3-asr-0.6b-q8_0";
+export const ASR_MODEL_ID = QWEN_06B_MODEL_ID;
 export const LLM_MODEL_ID = "gemma-4-e4b-it-q4_k_m";
 
 // Role-first labels for the known models, keyed by id. The backend's
@@ -140,11 +147,21 @@ export function ModelDownloadCard({
 }
 
 /**
- * First-run ASR download prompt for the main window. Disappears once
- * `isAsrModelReady` is true.
+ * First-run ASR download prompt for the current selection. It disappears once
+ * an installed model is permitted by the resolved Auto fallback policy.
  */
-export function ModelDownloadStatus() {
-  const isAsrModelReady = useModelsStore((s) => s.isAsrModelReady);
-  if (isAsrModelReady) return null;
-  return <ModelDownloadCard modelId={ASR_MODEL_ID} />;
+export function ModelDownloadStatus({
+  settings = null,
+}: {
+  settings?: Settings | null;
+}) {
+  const models = useModelsStore((s) => s.models);
+  const modelId =
+    settings === null ? ASR_MODEL_ID : asrModelCandidates(settings)[0];
+  const ready =
+    settings === null
+      ? useModelsStore.getState().isAsrModelReady
+      : hasAvailableAsrModel(models, settings);
+  if (ready) return null;
+  return <ModelDownloadCard modelId={modelId} />;
 }

@@ -27,7 +27,7 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
 
 import { ModelDownloadStatus } from "../shell/ModelDownloadStatus";
 import { useModelsStore } from "../state/models";
-import type { ModelStatus } from "../ipc/bindings";
+import type { ModelStatus, Settings } from "../ipc/bindings";
 
 const ASR_MODEL_ID = "qwen3-asr-0.6b-q8_0";
 
@@ -169,5 +169,26 @@ describe("ModelDownloadStatus", () => {
 
     render(<ModelDownloadStatus />);
     expect(screen.getByText("Qwen3-ASR 0.6B")).toBeInTheDocument();
+  });
+
+  it("keeps the selected model download visible when another ASR model is available", () => {
+    act(() => {
+      useModelsStore.setState({
+        models: [makeAvailableModel()],
+        isAsrModelReady: true,
+        downloadInProgress: {},
+      });
+    });
+
+    render(
+      <ModelDownloadStatus
+        settings={{ asr_model_selection: "parakeet_tdt_v3" } as Settings}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Download" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Speech (Parakeet)")).toBeInTheDocument();
   });
 });

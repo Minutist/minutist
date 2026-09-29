@@ -114,6 +114,11 @@ pub(super) fn run_asr_worker(
     // chosen by `engine`) wrapped in an Option.
     // Test path: the prebuilt backend is used directly.
     let mut lazy_runtime: Option<Box<dyn AsrBackend + Send>> = None;
+    // A selected model may be removed or finish downloading after recording
+    // starts. Keep retrying lazy initialisation for the latter case, but emit the
+    // missing-model error only once rather than once per flush.
+    let mut unavailable_error_emitted = false;
+
 
     // Determine which backend to use: either the prebuilt one (test) or a lazy
     // production one. We use a closure-style dispatch below to avoid lifetimes
@@ -204,7 +209,22 @@ pub(super) fn run_asr_worker(
                             lazy_runtime = Some(runtime);
                         }
                         Ok(None) => {
-                            // Model not available; skip this flush, keep draining.
+                            if !unavailable_error_emitted {
+                                let error = AppError::ModelLoad {
+                                    model_id: engine_model_id(asr_config.engine).into(),
+                                    context: if asr_config.allow_fallback {
+                                        "no permitted Auto ASR model is downloaded".into()
+                                    } else {
+                                        "selected ASR model is not downloaded".into()
+                                    },
+                                };
+                                tracing::warn!(
+                                    target: "orchestrator",
+                                    "{error}; skipping flush until a permitted model is available"
+                                );
+                                let _ = event_tx.send(AppEvent::ErrorOccurred { error });
+                                unavailable_error_emitted = true;
+                            }
                             continue;
                         }
                         Err(e) => {

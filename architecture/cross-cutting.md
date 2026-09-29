@@ -437,12 +437,15 @@ In `Auto`, Qwen requests GPU only when `GpuPlan::asr_gpu` permits it, while
 Parakeet requests it whenever the shared probe found a GPU. GPU availability
 never changes a supported-language Auto route from Parakeet to Qwen.
 
-Model availability is separate again. An explicit selection with no downloaded
-model returns no backend and relies on the existing Models download surface;
-it never crosses to another model. Only Auto keeps the historical available
-model fallback order: Qwen 0.6B, Parakeet, then Qwen 1.7B, skipping its routed
-engine. The automatic Qwen-1.7B prewarm is retained only when Auto resolves to
-that tier; explicit selections are downloaded through Models.
+Model availability is separate again. The UI computes the current selection's
+permitted model IDs before enabling Start and shows a download card for its
+first compatible candidate when none is available. An explicit selection permits
+only that model. Only Auto keeps the historical available-model fallback order:
+Qwen 0.6B, Parakeet, then Qwen 1.7B, skipping its routed engine. If all permitted
+models disappear after a recording starts, the worker emits one
+`AppError::ModelLoad` and retries later flushes so a completed download can
+recover transcription. The automatic Qwen-1.7B prewarm is retained only when
+Auto resolves to that tier; explicit selections are downloaded through Models.
 
 ## FFI null-safety at C-API boundaries
 

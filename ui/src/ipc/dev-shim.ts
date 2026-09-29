@@ -74,10 +74,10 @@ const DEV_MODELS: ModelStatus[] = [
     license: "apache-2.0",
   },
   {
-    id: "parakeet-tdt-0.6b-v3-int8",
+    id: "parakeet-tdt-0.6b-v3-q8_0",
     kind: "asr",
-    display_name: "Parakeet TDT 0.6B v3 (int8)",
-    status: { state: "available", local_dir: "/dev/models/asr/parakeet-tdt-0.6b-v3" },
+    display_name: "Parakeet TDT 0.6B v3 (Q8_0)",
+    status: { state: "available", local_dir: "/dev/models/asr/parakeet-tdt-0.6b-v3-q8_0" },
     license: "cc-by-4.0",
   },
   {

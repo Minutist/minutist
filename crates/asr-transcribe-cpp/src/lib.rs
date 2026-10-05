@@ -1,5 +1,5 @@
-//! `asr-transcribe-cpp`: NVIDIA Parakeet TDT v3 via [`transcribe_cpp`],
-//! implementing [`minutist_common::AsrBackend`].
+//! `asr-transcribe-cpp`: NVIDIA Parakeet TDT v3 and Qwen3-ASR via
+//! [`transcribe_cpp`], implementing [`minutist_common::AsrBackend`].
 //!
 //! # Session lifetime
 //!
@@ -53,11 +53,9 @@ const SAMPLE_RATE: u32 = 16_000;
 /// handing it to `transcribe_cpp::Model::load_with`.
 ///
 /// `transcribe_cpp`'s own errors (`ModelFileNotFound`, `ModelLoad`) already
-/// cover a missing/corrupt file without the FFI-abort risk `asr-parakeet` and
-/// `asr-runtime` guard against (this crate has no direct `unsafe` FFI calls of
-/// its own); this preflight exists only to attach the manifest `model_id` to
-/// the error before the crate's own generic message, matching this
-/// workspace's `AppError::ModelLoad` shape.
+/// cover a missing/corrupt file without a direct FFI boundary in this crate;
+/// this preflight attaches the manifest `model_id` to the generic error,
+/// matching this workspace's `AppError::ModelLoad` shape.
 fn require_model_file(path: &Path, model_id: &str) -> AppResult<()> {
     let meta = std::fs::metadata(path).map_err(|e| AppError::ModelLoad {
         model_id: model_id.into(),
@@ -357,7 +355,7 @@ fn is_degenerate_repetition(text: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Parakeet
+// Model backends
 // ---------------------------------------------------------------------------
 
 /// Manifest id, used only in error context.
@@ -450,6 +448,90 @@ impl AsrBackend for ParakeetBackend {
             ..Default::default()
         };
         run_chunk(PARAKEET_MODEL_ID, &mut self.session, chunk, &options)
+    }
+}
+
+/// Construction inputs for [`QwenBackend`].
+#[derive(Debug, Clone)]
+pub struct QwenConfig {
+    /// Path to the transcribe.cpp-compatible Qwen3-ASR GGUF.
+    pub model_path: PathBuf,
+    /// Manifest id, used in model-load errors and runtime telemetry.
+    pub model_id: String,
+    /// Which compute backend to request.
+    pub backend: Backend,
+    /// CPU threads for operations that stay on CPU; 0 = library default.
+    pub n_threads: i32,
+}
+
+impl QwenConfig {
+    pub fn new(model_path: impl Into<PathBuf>, model_id: impl Into<String>) -> Self {
+        Self {
+            model_path: model_path.into(),
+            model_id: model_id.into(),
+            backend: Backend::Auto,
+            n_threads: 0,
+        }
+    }
+}
+
+/// Qwen3-ASR backend for the broad-language ASR tiers. It loads one model and
+/// holds one `transcribe_cpp` session for its lifetime.
+pub struct QwenBackend {
+    session: Session,
+    model_id: String,
+}
+
+impl QwenBackend {
+    pub fn new(config: QwenConfig) -> AppResult<Self> {
+        require_model_file(&config.model_path, &config.model_id)?;
+
+        let model = Model::load_with(
+            &config.model_path,
+            &ModelOptions {
+                backend: config.backend,
+                device: None,
+            },
+        )
+        .map_err(|error| map_load_error(&config.model_id, error))?;
+
+        tracing::info!(
+            target: "asr-transcribe-cpp",
+            model = %config.model_path.display(),
+            backend = %model.backend(),
+            "Qwen ASR model loaded"
+        );
+
+        let session = model
+            .session_with(&transcribe_cpp::SessionOptions {
+                n_threads: config.n_threads,
+                ..Default::default()
+            })
+            .map_err(|error| map_load_error(&config.model_id, error))?;
+
+        Ok(Self {
+            session,
+            model_id: config.model_id,
+        })
+    }
+}
+
+impl AsrBackend for QwenBackend {
+    fn transcribe_chunk(&mut self, chunk: &AudioChunk) -> AppResult<Vec<Segment>> {
+        if chunk.samples.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // Qwen3-ASR's transcribe.cpp model supports auto-detection only.
+        run_chunk(
+            &self.model_id,
+            &mut self.session,
+            chunk,
+            &RunOptions {
+                timestamps: TimestampKind::None,
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -841,8 +923,8 @@ mod tests {
         }
     }
 
-    /// Same normalisation/edit-distance WER as `asr-runtime`'s gated tests, so
-    /// results are comparable across both old and new backends.
+    /// Same normalisation/edit-distance WER used by both ASR backends' gated
+    /// tests, so their model regressions are comparable.
     fn word_error_rate(reference: &str, hypothesis: &str) -> f64 {
         let normalise = |s: &str| -> Vec<String> {
             s.chars()
@@ -893,6 +975,14 @@ mod tests {
         Some(
             ParakeetBackend::new(ParakeetConfig::new(model_path))
                 .expect("parakeet model load must succeed with a valid path"),
+        )
+    }
+
+    fn gated_qwen() -> Option<QwenBackend> {
+        let model_path = std::env::var("MINUTIST_TC_QWEN_PATH").ok()?;
+        Some(
+            QwenBackend::new(QwenConfig::new(model_path, "qwen3-asr-0.6b-q8_0"))
+                .expect("Qwen model must load from MINUTIST_TC_QWEN_PATH"),
         )
     }
 
@@ -962,6 +1052,39 @@ mod tests {
         assert!(
             dup8_score < 0.05,
             "dup8 {dup8_score:.3} on a clean single-sentence clip indicates a decode regression"
+        );
+    }
+
+    /// (gated) the transcribe.cpp Qwen conversion transcribes the standard
+    /// fixture without word timestamps or a decode repetition runaway.
+    #[test]
+    #[ignore = "requires MINUTIST_TC_QWEN_PATH"]
+    fn qwen_transcribes_librispeech_0() {
+        let mut backend = match gated_qwen() {
+            Some(backend) => backend,
+            None => return,
+        };
+        let segments = backend
+            .transcribe_chunk(&load_librispeech_0())
+            .expect("Qwen transcription must succeed");
+        assert!(!segments.is_empty(), "Qwen must emit a transcript");
+        assert!(
+            segments.iter().all(|segment| segment.words.is_empty()),
+            "Qwen does not emit word timestamps"
+        );
+
+        let text = segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            word_error_rate(LIBRISPEECH_0_REFERENCE, &text) <= 0.15,
+            "Qwen WER exceeds 15%: {text:?}"
+        );
+        assert!(
+            dup8(&text) < 0.05,
+            "Qwen repetition score is too high: {text:?}"
         );
     }
 

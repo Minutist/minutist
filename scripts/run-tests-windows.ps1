@@ -1,8 +1,8 @@
 # scripts/run-tests-windows.ps1
 #
-# Build and run cargo tests on native Windows (MSVC), with the ASR model
-# env vars pointed at the staged Qwen3-ASR Q8_0 GGUFs so the #[ignore]'d
-# gated tests run. Companion to run-spike-windows.ps1.
+# Build and run cargo tests on native Windows (MSVC), with
+# `MINUTIST_TC_QWEN_PATH` pointed at the staged transcribe.cpp Qwen3-ASR Q8_0
+# GGUF so the #[ignore]'d gated tests run.
 #
 # Source is robocopy-mirrored from the WSL repo to the Windows build directory
 # so cargo doesn't fight UNC + target/ lockfile races.
@@ -10,7 +10,7 @@
 # Usage (from WSL):
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass `
 #     -File "$(wslpath -w scripts/run-tests-windows.ps1)" `
-#     -Package asr-runtime -Ignored
+#     -Package asr-transcribe-cpp -Ignored
 #
 #   powershell.exe ... -Package orchestrator -Features test-source -Ignored
 #
@@ -39,11 +39,8 @@ param(
     # Windows-side mirror directory; cargo builds here.
     [string]$BuildDir = 'C:\Users\anl\meeting-app',
 
-    # Windows path to the Qwen3-ASR model GGUF.
-    [string]$AsrModelPath  = 'C:\Users\anl\qwen3-asr-gguf\Qwen3-ASR-0.6B-Q8_0-ggml-org.gguf',
-
-    # Windows path to the Qwen3-ASR mmproj GGUF.
-    [string]$AsrMmprojPath = 'C:\Users\anl\qwen3-asr-gguf\Qwen3-ASR-0.6B.mmproj-Q8_0.gguf'
+    # Windows path to the transcribe.cpp-compatible Qwen3-ASR model GGUF.
+    [string]$AsrModelPath  = 'C:\Users\anl\qwen3-asr-gguf\Qwen3-ASR-0.6B-Q8_0.gguf'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,12 +51,11 @@ $ErrorActionPreference = 'Stop'
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 . "$PSScriptRoot\lib\vulkan-env.ps1"
 
-# Staged Qwen3-ASR Q8_0 model files.
-$env:MINUTIST_ASR_MODEL_PATH  = $AsrModelPath
-$env:MINUTIST_ASR_MMPROJ_PATH = $AsrMmprojPath
+# Staged transcribe.cpp Qwen3-ASR Q8_0 model file.
+$env:MINUTIST_TC_QWEN_PATH = $AsrModelPath
 
-foreach ($p in @($env:MINUTIST_ASR_MODEL_PATH, $env:MINUTIST_ASR_MMPROJ_PATH)) {
-    if (-not (Test-Path $p)) { throw "Model file not found: $p" }
+if (-not (Test-Path $env:MINUTIST_TC_QWEN_PATH)) {
+    throw "Model file not found: $env:MINUTIST_TC_QWEN_PATH"
 }
 
 # ---------------------------------------------------------------------------
@@ -127,14 +123,13 @@ if ($Release) { $cargoArgs += '--release' }
 if ($Features) { $cargoArgs += @('--features', $Features) }
 $cargoArgs += '--'
 if ($Ignored) { $cargoArgs += '--ignored' }
-# Gated model tests each load a full ~805 MB GGUF + ~448 MB KV + ~324 MB
-# compute buffer. Cargo's default parallel test execution makes two of them
-# co-reside and OOM the CPU backend's buffer allocator. Force serial.
+# Gated model tests each load a full Qwen GGUF and a compute buffer. Cargo's
+# default parallel test execution can co-reside model tests and exhaust the CPU
+# backend's allocator. Force serial.
 $cargoArgs += @('--nocapture', '--test-threads=1')
 
 Write-Host ("==> cargo " + ($cargoArgs -join ' '))
-Write-Host "==> MODEL  = $env:MINUTIST_ASR_MODEL_PATH"
-Write-Host "==> MMPROJ = $env:MINUTIST_ASR_MMPROJ_PATH"
+Write-Host "==> QWEN  = $env:MINUTIST_TC_QWEN_PATH"
 # cargo writes progress to stderr; with ErrorActionPreference=Stop PowerShell
 # treats the first stderr line as a terminating NativeCommandError and aborts
 # the build. Drop to Continue for the cargo invocation and gate on the exit

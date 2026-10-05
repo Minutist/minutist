@@ -37,7 +37,7 @@ If any of these is missing, do not fan out. Run serial.
 |---|---|---|
 | architecture-owner | (main session, human-in-loop) | `crates/common`, `architecture/**` |
 | audio-engineer | `software:scrum-developer` | `crates/audio-capture`, `crates/vad-chunker` |
-| ml-runtime-engineer | `software:scrum-developer` | `crates/asr-runtime`, `crates/diarizer`, `crates/summariser`, `crates/model-registry` |
+| ml-runtime-engineer | `software:scrum-developer` | `crates/asr-transcribe-cpp`, `crates/diarizer`, `crates/summariser`, `crates/model-registry` |
 | data-engineer | `software:scrum-developer` | `crates/persistence`, `crates/settings` |
 | systems-engineer | `software:scrum-developer` | `crates/orchestrator`, `crates/ipc-bridge`, `src-tauri/**` |
 | frontend-engineer | `software:scrum-developer` | `ui/src/**` |

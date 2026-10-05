@@ -16,19 +16,17 @@ publish.workspace = true
 # writing) — test_support's load_fixture_wav/build_meeting need them, and they
 # have no reason to link into a production build otherwise.
 test-source = ["audio-capture/test-source", "dep:hound", "dep:serde_json"]
-# GPU acceleration backends. Parakeet uses transcribe.cpp and Qwen uses
-# llama.cpp's mtmd runtime; diarizer remains CUDA-only.
-vulkan = ["asr-transcribe-cpp/vulkan", "asr-runtime/vulkan"]
-metal = ["asr-transcribe-cpp/metal", "asr-runtime/metal"]
-rocm = ["asr-transcribe-cpp/rocm", "asr-runtime/rocm"]
-cuda = ["asr-transcribe-cpp/cuda", "asr-runtime/cuda", "diarizer/cuda"]
+# GPU acceleration backends for transcribe.cpp. Diarizer remains CUDA-only.
+vulkan = ["asr-transcribe-cpp/vulkan"]
+metal = ["asr-transcribe-cpp/metal"]
+rocm = ["asr-transcribe-cpp/rocm"]
+cuda = ["asr-transcribe-cpp/cuda", "diarizer/cuda"]
 
 [dependencies]
 minutist-common = { path = "../common" }
 audio-capture = { path = "../audio-capture" }
 vad-chunker = { path = "../vad-chunker" }
 asr-transcribe-cpp = { path = "../asr-transcribe-cpp" }
-asr-runtime = { path = "../asr-runtime" }
 diarizer = { path = "../diarizer" }
 model-registry = { path = "../model-registry" }
 persistence = { path = "../persistence" }

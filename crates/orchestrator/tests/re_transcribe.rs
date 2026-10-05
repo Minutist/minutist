@@ -8,9 +8,9 @@
 //!    is dropped, and `persistence::read_meeting_state` (the `open_meeting`
 //!    backing) returns a `MeetingState` matching what was written.
 //! 2. **`re_transcribe` over the LibriSpeech fixture** (GATED on
-//!    `MINUTIST_ASR_MODEL_PATH` + `MINUTIST_ASR_MMPROJ_PATH`). Records a
-//!    real-speech meeting through the live pipeline so `audio.opus` exists, then
-//!    re-runs transcription offline and asserts `transcript.json` is rewritten
+//!    `MINUTIST_TC_QWEN_PATH`). Records a real-speech meeting through the live
+//!    pipeline so `audio.opus` exists, then re-runs transcription offline and
+//!    asserts `transcript.json` is rewritten
 //!    and at least one `AppEvent::TranscriptSegment` is emitted. Synthetic tones
 //!    fail the real Silero VAD, so real speech is required — hence the gate.
 //! 3. **`re_transcribe` refuses during a live recording** (DEFAULT suite, no
@@ -52,15 +52,10 @@ use tokio::sync::{broadcast, mpsc};
 // Env-var gate
 // ---------------------------------------------------------------------------
 
-fn model_env_vars() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+fn model_env_vars() -> Option<std::path::PathBuf> {
     // Treat an EMPTY value as unset (skip) so `VAR=""` does not stage an empty
     // path and panic; only a non-empty path counts as "set".
-    let model = non_empty_env("MINUTIST_ASR_MODEL_PATH")?;
-    let mmproj = non_empty_env("MINUTIST_ASR_MMPROJ_PATH")?;
-    Some((
-        std::path::PathBuf::from(model),
-        std::path::PathBuf::from(mmproj),
-    ))
+    non_empty_env("MINUTIST_TC_QWEN_PATH").map(std::path::PathBuf::from)
 }
 
 /// Read `name` from the environment, returning `None` when it is unset OR set
@@ -224,44 +219,28 @@ fn sha256_of_file(path: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn build_manifest_entry(model_path: &Path, mmproj_path: &Path) -> ModelManifestEntry {
-    let model_filename = "Qwen3-ASR-0.6B-Q8_0.gguf";
-    let mmproj_filename = "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf";
-
+fn build_manifest_entry(model_path: &Path) -> ModelManifestEntry {
     let model_size = std::fs::metadata(model_path).expect("stat model").len();
-    let mmproj_size = std::fs::metadata(mmproj_path).expect("stat mmproj").len();
 
     ModelManifestEntry {
         id: ModelId::from("qwen3-asr-0.6b-q8_0"),
         kind: ModelKind::Asr,
         display_name: "Qwen3-ASR 0.6B (Q8_0)".to_string(),
         license: "apache-2.0".to_string(),
-        total_size_bytes: model_size + mmproj_size,
-        files: vec![
-            ModelFileEntry {
-                filename: model_filename.to_string(),
-                url: "file:///unused-in-test".to_string(),
-                size: model_size,
-                sha256: sha256_of_file(model_path),
-            },
-            ModelFileEntry {
-                filename: mmproj_filename.to_string(),
-                url: "file:///unused-in-test".to_string(),
-                size: mmproj_size,
-                sha256: sha256_of_file(mmproj_path),
-            },
-        ],
+        total_size_bytes: model_size,
+        files: vec![ModelFileEntry {
+            filename: "Qwen3-ASR-0.6B-Q8_0.gguf".to_string(),
+            url: "file:///unused-in-test".to_string(),
+            size: model_size,
+            sha256: sha256_of_file(model_path),
+        }],
     }
 }
 
-fn symlink_model_files(cache_dir: &Path, model_path: &Path, mmproj_path: &Path) {
+fn symlink_model_files(cache_dir: &Path, model_path: &Path) {
     let model_cache = cache_dir.join("asr").join("qwen3-asr-0.6b-q8_0");
     std::fs::create_dir_all(&model_cache).expect("create model cache dir");
     link_or_copy(model_path, &model_cache.join("Qwen3-ASR-0.6B-Q8_0.gguf"));
-    link_or_copy(
-        mmproj_path,
-        &model_cache.join("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"),
-    );
 }
 
 fn link_or_copy(src: &Path, dst: &Path) {
@@ -343,32 +322,30 @@ fn e2e_orchestrator(
 /// `AppEvent::TranscriptSegment`. Gated on the ASR model env vars; the no-op
 /// skip path is what CI runs.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "model-gated: set MINUTIST_ASR_MODEL_PATH + MINUTIST_ASR_MMPROJ_PATH"]
+#[ignore = "model-gated: set MINUTIST_TC_QWEN_PATH"]
 async fn re_transcribe_rewrites_transcript_over_fixture() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let (model_path, mmproj_path) = match model_env_vars() {
-        Some(paths) => paths,
+    let model_path = match model_env_vars() {
+        Some(path) => path,
         None => {
             eprintln!(
-                "skipping re_transcribe_rewrites_transcript_over_fixture; ASR model env vars not set \
-                 (MINUTIST_ASR_MODEL_PATH and MINUTIST_ASR_MMPROJ_PATH)"
+                "skipping re_transcribe_rewrites_transcript_over_fixture; \
+                 MINUTIST_TC_QWEN_PATH is not set"
             );
             return;
         }
     };
-
     assert!(model_path.exists(), "model path missing: {model_path:?}");
-    assert!(mmproj_path.exists(), "mmproj path missing: {mmproj_path:?}");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let persistence_root = dir.path().join("meetings");
     std::fs::create_dir_all(&persistence_root).expect("create persistence root");
     let model_cache = dir.path().join("models");
 
-    eprintln!("computing SHA-256 of model files (this takes a few seconds)…");
-    let manifest_entry = build_manifest_entry(&model_path, &mmproj_path);
-    symlink_model_files(&model_cache, &model_path, &mmproj_path);
+    eprintln!("computing SHA-256 of Qwen model (this takes a few seconds)…");
+    let manifest_entry = build_manifest_entry(&model_path);
+    symlink_model_files(&model_cache, &model_path);
 
     let (orch, mut event_rx) =
         e2e_orchestrator(persistence_root.clone(), model_cache, manifest_entry);

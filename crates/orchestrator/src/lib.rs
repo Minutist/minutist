@@ -1948,7 +1948,7 @@ impl Orchestrator {
         meeting_id: MeetingId,
         start_ms: u64,
         end_ms: u64,
-        language: Option<String>,
+        _language: Option<String>,
     ) -> AppResult<Vec<Segment>> {
         if end_ms <= start_ms {
             return Err(AppError::InvalidInput {
@@ -1978,12 +1978,9 @@ impl Orchestrator {
         }
 
         // Resolve the same model and placement policy as live recording before
-        // entering the blocking closure. A caller may override Qwen's language
-        // hint without changing the selected engine.
-        let mut asr_config = self.asr_config();
-        if let Some(language) = language {
-            asr_config.language = runner::resolve_qwen_language(&language);
-        }
+        // entering the blocking closure. Qwen3-ASR through transcribe.cpp
+        // auto-detects language, so relisten has no model-level hint override.
+        let asr_config = self.asr_config();
         let missing_model_id = runner::engine_model_id(asr_config.engine);
         let registry = Arc::clone(&self.model_registry);
 
@@ -3783,8 +3780,8 @@ impl Orchestrator {
     /// `runner::re_transcribe_buffer` machinery the production
     /// [`Self::re_transcribe`] uses (real Silero VAD + the batched-VAD
     /// accumulator + `transcribe_one_flush`), but with the injected `backend`
-    /// instead of a real `AsrRuntime`. It then rewrites `transcript.json` and
-    /// refreshes the index row exactly as the production path does
+    /// instead of a production model backend. It then rewrites `transcript.json`
+    /// and refreshes the index row exactly as the production path does
     /// ([`Self::finalise_retranscribe`]).
     ///
     /// This lets a DEFAULT-suite test exercise the whole offline path —

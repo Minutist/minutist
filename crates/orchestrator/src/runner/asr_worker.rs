@@ -3,8 +3,7 @@
 use super::drain_loop::*;
 use super::*;
 
-use asr_runtime::{AsrRuntime, AsrRuntimeConfig};
-use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig};
+use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig, QwenBackend, QwenConfig};
 
 /// Fully resolved ASR configuration shared by every live and offline entry
 /// point. `Auto` alone may fall back to another available model.
@@ -13,7 +12,6 @@ pub(crate) struct ResolvedAsrConfig {
     pub(crate) engine: AsrEngine,
     qwen_backend: Backend,
     parakeet_backend: Backend,
-    pub(crate) language: Option<String>,
     pub(crate) allow_fallback: bool,
 }
 
@@ -26,9 +24,9 @@ impl ResolvedAsrConfig {
     }
 }
 
-/// Resolve model selection, execution placement, and Qwen's full-language prompt
-/// hint. GPU availability changes placement only; in `Auto`, it never changes
-/// a supported-language route from Parakeet to Qwen.
+/// Resolve model selection and execution placement. GPU availability changes
+/// placement only; in `Auto`, it never changes a supported-language route from
+/// Parakeet to Qwen.
 pub(crate) fn resolve_asr_config(
     transcription_language: &str,
     model_selection: AsrModelSelection,
@@ -58,7 +56,6 @@ pub(crate) fn resolve_asr_config(
         engine,
         qwen_backend,
         parakeet_backend,
-        language: resolve_qwen_language(transcription_language),
         allow_fallback: model_selection == AsrModelSelection::Auto,
     }
 }
@@ -72,9 +69,8 @@ pub(crate) fn resolve_asr_config(
 /// (test injection path). When `None`, the production backend is lazily
 /// initialised on the first flush from the `model_registry`.
 ///
-/// `asr_config`: the start-resolved model, CPU/GPU placement, Qwen ISO language
-/// hint, and Auto-only availability-fallback policy. Passed by value into the
-/// one-shot initialiser.
+/// `asr_config`: the start-resolved model, CPU/GPU placement, and Auto-only
+/// availability-fallback policy. Passed by value into the one-shot initialiser.
 ///
 /// One flush is in-flight at a time: the worker pops one payload, processes
 /// it fully, then waits for the next notification.
@@ -296,46 +292,6 @@ pub(super) fn run_asr_worker(
     }
 }
 
-/// Map the transcription-language setting to the full English language name
-/// Qwen3-ASR's mtmd prompt expects. The UI persists full English names; ISO
-/// inputs are accepted for API callers. `auto`, empty, and unknown values retain
-/// the backend's auto-detect behaviour.
-pub(crate) fn resolve_qwen_language(setting: &str) -> Option<String> {
-    let language = setting.trim().to_ascii_lowercase();
-    let name = match language.as_str() {
-        "ar" | "arabic" => "Arabic",
-        "bg" | "bulgarian" => "Bulgarian",
-        "zh" | "chinese" => "Chinese",
-        "hr" | "croatian" => "Croatian",
-        "cs" | "czech" => "Czech",
-        "da" | "danish" => "Danish",
-        "nl" | "dutch" => "Dutch",
-        "en" | "english" => "English",
-        "et" | "estonian" => "Estonian",
-        "fi" | "finnish" => "Finnish",
-        "fr" | "french" => "French",
-        "de" | "german" => "German",
-        "el" | "greek" => "Greek",
-        "hu" | "hungarian" => "Hungarian",
-        "it" | "italian" => "Italian",
-        "ja" | "japanese" => "Japanese",
-        "ko" | "korean" => "Korean",
-        "lv" | "latvian" => "Latvian",
-        "lt" | "lithuanian" => "Lithuanian",
-        "mt" | "maltese" => "Maltese",
-        "pl" | "polish" => "Polish",
-        "pt" | "portuguese" => "Portuguese",
-        "ro" | "romanian" => "Romanian",
-        "ru" | "russian" => "Russian",
-        "sk" | "slovak" => "Slovak",
-        "sl" | "slovenian" => "Slovenian",
-        "es" | "spanish" => "Spanish",
-        "sv" | "swedish" => "Swedish",
-        "uk" | "ukrainian" => "Ukrainian",
-        _ => return None,
-    };
-    Some(name.to_string())
-}
 
 /// Map the resolved [`AsrEngine`] to its `resources/models.json` model id.
 pub(crate) fn engine_model_id(engine: AsrEngine) -> &'static str {
@@ -437,24 +393,13 @@ pub(super) async fn init_asr_backend(
             Ok(Some(Box::new(backend)))
         }
         AsrEngine::Qwen06B | AsrEngine::Qwen17B => {
-            let model_path = find_file_in_dir(&model_dir, |name| {
-                name.ends_with(".gguf") && !name.contains("mmproj")
-            })?;
-            let mmproj_path =
-                find_file_in_dir(&model_dir, |name| name.ends_with(".gguf") && name.contains("mmproj"))?;
-            let config = AsrRuntimeConfig {
-                n_gpu_layers: if matches!(backend, Backend::Cpu | Backend::CpuAccel) {
-                    0
-                } else {
-                    u32::MAX
-                },
-                language: asr_config.language,
-                ..AsrRuntimeConfig::default()
-            };
-            let backend = AsrRuntime::new(&model_path, &mmproj_path, config)?;
+            let model_path = find_file_in_dir(&model_dir, |name| name.ends_with(".gguf"))?;
+            let mut config = QwenConfig::new(model_path, model_id.0.clone());
+            config.backend = backend;
+            let backend = QwenBackend::new(config)?;
             tracing::info!(
                 target: "orchestrator",
-                "Qwen ASR mtmd runtime initialised from {}",
+                "Qwen ASR initialised through transcribe.cpp from {}",
                 model_dir.display()
             );
             Ok(Some(Box::new(backend)))

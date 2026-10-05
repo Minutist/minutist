@@ -17,7 +17,6 @@ role when work is parallel.
 | `common` | architecture-owner | `crates/common/**` | This file too. Adding a type / trait is an architectural change. | Nothing — it's the leaf. |
 | `audio-capture` | audio-engineer | `crates/audio-capture/**` | This file too if changing the capture contract. | `common` |
 | `vad-chunker` | audio-engineer | `crates/vad-chunker/**` | Same | `common` |
-| `asr-runtime` | ml-runtime-engineer | `crates/asr-runtime/**` | Same | `common` |
 | `asr-parakeet` | ml-runtime-engineer | `crates/asr-parakeet/**` | Same | `common` |
 | `asr-transcribe-cpp` | ml-runtime-engineer | `crates/asr-transcribe-cpp/**` | Same | `common` |
 | `diarizer` | ml-runtime-engineer | `crates/diarizer/**` | Same | `common` |
@@ -105,11 +104,11 @@ back-pressure model for the live pipeline.
 ### `ml-runtime-engineer`
 
 Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp` for Parakeet
-and `asr-runtime` for Qwen), the legacy A5 deletion target (`asr-parakeet`),
-diarization (`diarizer`), summarisation (`summariser`), model registry, RAG
-retrieval (`rag-retrieval`, `embedder`), and the chat-agent turn engine
-(`chat-agent`) — see the domain table above for the authoritative list.
-Knowledge expected: `transcribe-cpp`, `llama-cpp-2` text and mtmd APIs,
+and Qwen), the legacy A5 deletion target (`asr-parakeet`), diarization
+(`diarizer`), summarisation (`summariser`), model registry, RAG retrieval
+(`rag-retrieval`, `embedder`), and the chat-agent turn engine (`chat-agent`) —
+see the domain table above for the authoritative list.
+Knowledge expected: `transcribe-cpp`, `llama-cpp-2` text and vision APIs,
 `sherpa-onnx`, model file formats, and ONNX vs GGUF tradeoffs.
 
 A single agent can hold this role across these crates *if* changes are
@@ -227,7 +226,7 @@ These rules let multiple agents work concurrently without coordination:
 |---|---|
 | "Add a new field to Segment" | architecture-owner |
 | "Tune the VAD threshold default" | audio-engineer + data-engineer (defaults live in `settings`) |
-| "Swap the ASR model to Qwen3-ASR-0.6B" | ml-runtime-engineer (model-registry manifest + `asr-runtime` prompt) |
+| "Swap the ASR model to Qwen3-ASR-0.6B" | ml-runtime-engineer (model-registry manifest + `asr-transcribe-cpp`) |
 | "Improve summarisation prompt" | ml-runtime-engineer + data-engineer (prompt source: settings) |
 | "Index meeting titles for full-text search" | data-engineer (`persistence`) + systems-engineer (`ipc-bridge` surface) |
 | "Add a new keyboard shortcut" | frontend-engineer |

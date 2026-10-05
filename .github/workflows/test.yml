@@ -379,8 +379,8 @@ jobs:
 
   # GPU feature-graph gate. The CPU `test` job above never enables a GPU
   # feature, and build.yml only builds vulkan/metal (and only on push to main),
-  # so a broken feature-forward (e.g. a renamed/typo'd asr-runtime/vulkan edge,
-  # or a cuda/rocm fan-out that no longer resolves) could merge green.
+  # so a broken feature-forward (e.g. a renamed/typo'd transcribe.cpp Vulkan
+  # edge, or a cuda/rocm fan-out that no longer resolves) could merge green.
   #
   # This job validates the FULL GPU feature graph on every PR. For each backend
   # we resolve `cargo tree -e features`, which expands every inter-crate

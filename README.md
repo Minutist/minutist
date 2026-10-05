@@ -39,8 +39,8 @@ crates/
   common/         shared types + trait definitions (the architectural contract)
   audio-capture/  cpal capture + device enumeration
   vad-chunker/    Silero VAD + batched-VAD chunking
-  asr-runtime/    llama-cpp-2 mtmd ASR (Qwen3-ASR)
-  asr-parakeet/   sherpa-onnx Parakeet TDT ASR (English + 24 EU locales, timestamps)
+  asr-transcribe-cpp/  transcribe.cpp Parakeet TDT + Qwen3-ASR
+  asr-parakeet/   legacy sherpa-onnx Parakeet TDT migration target
   diarizer/       sherpa-onnx speaker diarization (opt-in, on by default)
   summariser/     llama-cpp-2 text-LLM summarisation
   notes-crdt/     Yjs (yrs) notes CRDT + meeting-folder layout (the mobile-cross-compilable leaf)

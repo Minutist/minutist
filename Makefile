@@ -26,7 +26,7 @@ UI_DIR := ui
 # copy tests-local.env.example to create it. Crates whose #[ignore]/env-gated
 # tests exercise real models.
 TEST_ENV  ?= tests-local.env
-INTEG_PKGS := -p summariser -p asr-runtime -p diarizer -p orchestrator -p ipc-bridge
+INTEG_PKGS := -p summariser -p asr-transcribe-cpp -p diarizer -p orchestrator -p ipc-bridge
 
 help: ## List the available targets
 	@grep -hE '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -62,10 +62,10 @@ test-integration-summary: ## Gated summariser test (real Gemma LLM)
 	set -a; . ./$(TEST_ENV); set +a; \
 		$(CARGO) test -p summariser $(ARGS) -- --include-ignored
 
-test-integration-asr: ## Gated ASR test (real Qwen3-ASR model)
+test-integration-asr: ## Gated ASR tests (real transcribe.cpp models)
 	@test -f $(TEST_ENV) || { echo "Missing $(TEST_ENV)"; exit 1; }
 	set -a; . ./$(TEST_ENV); set +a; \
-		$(CARGO) test -p asr-runtime $(ARGS) -- --include-ignored
+		$(CARGO) test -p asr-transcribe-cpp $(ARGS) -- --include-ignored
 
 test-integration-diarize: ## Gated diarization tests (real ONNX models)
 	@test -f $(TEST_ENV) || { echo "Missing $(TEST_ENV)"; exit 1; }

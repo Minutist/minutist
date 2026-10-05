@@ -1,24 +1,21 @@
 //! End-to-end integration test for the live transcription pipeline.
 //!
 //! Exercises the full path:
-//!   DummyAudioSource → orchestrator → VadChunker → batched-VAD accumulator
-//!   → AsrRuntime → transcript events → persistence::transcript.json
+//!   → `asr-transcribe-cpp` → transcript events → persistence::transcript.json
 //!
 //! # Gate
 //!
-//! The test is gated on the env vars `MINUTIST_ASR_MODEL_PATH` and
-//! `MINUTIST_ASR_MMPROJ_PATH`. When those are absent (e.g. CI without the
-//! ~1 GB model) the test emits an `eprintln!` and returns immediately so the
+//! The test is gated on `MINUTIST_TC_QWEN_PATH`. When absent (e.g. CI without
+//! the model) the test emits an `eprintln!` and returns immediately so the
 //! no-op path compiles and passes.
 //!
 //! # Registry setup
 //!
 //! The `ModelRegistry` is pointed at a tempdir with a custom manifest. The
-//! manifest entries carry the real SHA-256 values for the model files
-//! (loaded from `resources/models.json` at the workspace root). The actual
-//! GGUF and mmproj files are symlinked into the expected per-kind cache
-//! subdirectory under the tempdir so `registry.ensure()` finds them already
-//! present and hash-verified, bypassing any download.
+//! manifest entry carries the real SHA-256 value for the model file. The GGUF is
+//! symlinked into the expected per-kind cache subdirectory under the tempdir so
+//! `registry.ensure()` finds it already present and hash-verified, bypassing
+//! any download.
 //!
 //! Implements the Phase 2 Stream H design contract.
 
@@ -38,14 +35,10 @@ use tokio::sync::{broadcast, mpsc};
 // Env-var gate helpers
 // ---------------------------------------------------------------------------
 
-/// Returns `(model_path, mmproj_path)` from env vars, or `None` if either is
-/// absent OR set to an empty string. When `None` is returned the test skips.
-fn model_env_vars() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    // Treat an EMPTY value as unset (skip) so `VAR=""` does not stage an empty
-    // path and panic; only a non-empty path counts as "set".
-    let model = non_empty_env("MINUTIST_ASR_MODEL_PATH")?;
-    let mmproj = non_empty_env("MINUTIST_ASR_MMPROJ_PATH")?;
-    Some((std::path::PathBuf::from(model), std::path::PathBuf::from(mmproj)))
+/// Returns the Qwen GGUF path from `MINUTIST_TC_QWEN_PATH`, or `None` if it is
+/// absent or empty. When `None` is returned the test skips.
+fn model_env_vars() -> Option<std::path::PathBuf> {
+    non_empty_env("MINUTIST_TC_QWEN_PATH").map(std::path::PathBuf::from)
 }
 
 /// Read `name` from the environment, returning `None` when it is unset OR set
@@ -60,9 +53,8 @@ fn non_empty_env(name: &str) -> Option<String> {
 
 /// Compute the SHA-256 hex digest of a file at `path`.
 ///
-/// Called once per model file at test setup time; the files are ~800 MB and
-/// ~220 MB respectively, so this takes 2-4 seconds on a typical SSD. The
-/// cost is acceptable for a gated integration test.
+/// Called once for the ~850 MB Qwen model. The cost is acceptable for a
+/// gated integration test.
 fn sha256_of_file(path: &Path) -> String {
     use sha2::{Digest, Sha256};
     let bytes = std::fs::read(path).unwrap_or_else(|e| {
@@ -73,80 +65,35 @@ fn sha256_of_file(path: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Build a `ModelManifestEntry` for `qwen3-asr-0.6b-q8_0` backed by real
-/// files at `model_path` and `mmproj_path`.
-///
-/// The manifest entry uses the **actual** filenames from `resources/models.json`
-/// so the registry's path layout matches what the orchestrator runner expects
-/// (`cache_root/asr/qwen3-asr-0.6b-q8_0/{filename}`).
-///
-/// The SHA-256 values are computed from the actual files so
-/// `registry.ensure()` passes verification without downloading.
-fn build_manifest_entry(
-    model_path: &Path,
-    mmproj_path: &Path,
-) -> ModelManifestEntry {
-    // These filenames must match resources/models.json exactly so the
-    // registry's path composition (`model_dir.join(&file.filename)`)
-    // resolves to the symlinks we create below.
-    let model_filename = "Qwen3-ASR-0.6B-Q8_0.gguf";
-    let mmproj_filename = "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf";
-
+/// Build a `ModelManifestEntry` for `qwen3-asr-0.6b-q8_0` backed by the real
+/// file at `model_path`.
+fn build_manifest_entry(model_path: &Path) -> ModelManifestEntry {
     let model_size = std::fs::metadata(model_path)
-        .unwrap_or_else(|e| panic!("stat model file: {e}"))
+        .unwrap_or_else(|error| panic!("stat model file: {error}"))
         .len();
-    let mmproj_size = std::fs::metadata(mmproj_path)
-        .unwrap_or_else(|e| panic!("stat mmproj file: {e}"))
-        .len();
-
-    let model_sha = sha256_of_file(model_path);
-    let mmproj_sha = sha256_of_file(mmproj_path);
 
     ModelManifestEntry {
         id: ModelId::from("qwen3-asr-0.6b-q8_0"),
         kind: ModelKind::Asr,
         display_name: "Qwen3-ASR 0.6B (Q8_0)".to_string(),
         license: "apache-2.0".to_string(),
-        total_size_bytes: model_size + mmproj_size,
-        files: vec![
-            ModelFileEntry {
-                filename: model_filename.to_string(),
-                url: "file:///unused-in-test".to_string(),
-                size: model_size,
-                sha256: model_sha,
-            },
-            ModelFileEntry {
-                filename: mmproj_filename.to_string(),
-                url: "file:///unused-in-test".to_string(),
-                size: mmproj_size,
-                sha256: mmproj_sha,
-            },
-        ],
+        total_size_bytes: model_size,
+        files: vec![ModelFileEntry {
+            filename: "Qwen3-ASR-0.6B-Q8_0.gguf".to_string(),
+            url: "file:///unused-in-test".to_string(),
+            size: model_size,
+            sha256: sha256_of_file(model_path),
+        }],
     }
 }
 
-/// Populate `cache_dir/asr/qwen3-asr-0.6b-q8_0/` with symlinks to the
-/// real model files so `registry.ensure()` finds them present and
-/// hash-verified without downloading.
-fn symlink_model_files(
-    cache_dir: &Path,
-    model_path: &Path,
-    mmproj_path: &Path,
-) {
+/// Populate the Qwen cache entry with a link to the real model file.
+fn symlink_model_files(cache_dir: &Path, model_path: &Path) {
     let model_cache = cache_dir
         .join("asr")
         .join("qwen3-asr-0.6b-q8_0");
-    std::fs::create_dir_all(&model_cache)
-        .expect("create model cache dir");
-
-    let model_link = model_cache.join("Qwen3-ASR-0.6B-Q8_0.gguf");
-    let mmproj_link = model_cache.join("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf");
-
-    // Materialise the model files into the cache dir without copying ~1 GB
-    // when avoidable. Cross-platform ladder: hard link (fast, no privilege,
-    // same-volume) → platform symlink → full copy (cross-filesystem fallback).
-    link_or_copy(model_path, &model_link);
-    link_or_copy(mmproj_path, &mmproj_link);
+    std::fs::create_dir_all(&model_cache).expect("create model cache dir");
+    link_or_copy(model_path, &model_cache.join("Qwen3-ASR-0.6B-Q8_0.gguf"));
 }
 
 /// Make `dst` resolve to the same bytes as `src`, preferring zero-copy.
@@ -258,9 +205,8 @@ fn e2e_orchestrator(
 
 /// Full pipeline: DummyAudioSource → orchestrator → VAD → ASR → transcript.
 ///
-/// Gated on `MINUTIST_ASR_MODEL_PATH` + `MINUTIST_ASR_MMPROJ_PATH`.
-/// When those are absent the test emits a diagnostic and returns immediately
-/// — the no-op path is what CI runs.
+/// Gated on `MINUTIST_TC_QWEN_PATH`. When it is absent the test emits a
+/// diagnostic and returns immediately — the no-op path is what CI runs.
 ///
 /// With models present the test verifies:
 /// 1. At least one `AppEvent::TranscriptSegment` is emitted within 30 s.
@@ -269,47 +215,30 @@ fn e2e_orchestrator(
 /// 3. `transcript.json` parses as `Vec<Segment>`, has ≥1 segment, with
 ///    monotonically-increasing `start_ms` values.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "model-gated: set MINUTIST_ASR_MODEL_PATH + MINUTIST_ASR_MMPROJ_PATH"]
+#[ignore = "model-gated: set MINUTIST_TC_QWEN_PATH"]
 async fn live_pipeline_emits_transcript_segment_and_writes_transcript_json() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    // -- Gate: skip when model env vars are absent. --
-    let (model_path, mmproj_path) = match model_env_vars() {
-        Some(paths) => paths,
+    let model_path = match model_env_vars() {
+        Some(path) => path,
         None => {
-            eprintln!(
-                "skipping transcription_e2e; ASR model env vars not set \
-                 (MINUTIST_ASR_MODEL_PATH and MINUTIST_ASR_MMPROJ_PATH)"
-            );
+            eprintln!("skipping transcription_e2e; MINUTIST_TC_QWEN_PATH is not set");
             return;
         }
     };
-
-    // -- Validate paths before the expensive SHA-256 pass. --
     assert!(
         model_path.exists(),
-        "MINUTIST_ASR_MODEL_PATH does not exist: {:?}",
-        model_path
-    );
-    assert!(
-        mmproj_path.exists(),
-        "MINUTIST_ASR_MMPROJ_PATH does not exist: {:?}",
-        mmproj_path
+        "MINUTIST_TC_QWEN_PATH does not exist: {model_path:?}"
     );
 
-    // -- Tempdir setup --
     let dir = tempfile::tempdir().expect("tempdir");
     let persistence_root = dir.path().join("meetings");
     std::fs::create_dir_all(&persistence_root).expect("create persistence root");
     let model_cache = dir.path().join("models");
 
-    // -- Build manifest entry with real SHA-256 hashes (reads the files). --
-    //    This is the expensive step: ~2-4 s for a 1 GB model on a fast SSD.
-    eprintln!("computing SHA-256 of model files (this takes a few seconds)…");
-    let manifest_entry = build_manifest_entry(&model_path, &mmproj_path);
-
-    // -- Symlink model files into the cache directory. --
-    symlink_model_files(&model_cache, &model_path, &mmproj_path);
+    eprintln!("computing SHA-256 of Qwen model (this takes a few seconds)…");
+    let manifest_entry = build_manifest_entry(&model_path);
+    symlink_model_files(&model_cache, &model_path);
 
     // -- Construct orchestrator with the populated registry. --
     let (orch, mut event_rx) = e2e_orchestrator(

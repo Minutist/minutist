@@ -8,8 +8,8 @@
 |---|---|---|---|
 | **Webview UI** | React 19 + TypeScript + Tiptap, inside a Tauri webview | Per-window | Notes editor, transcript pane, meeting controls, audio meter, meeting-list view. No business logic. |
 | **Rust core** | Tauri 2 main process | Per app instance | All native subsystems — audio, ASR, diarization, summarisation, persistence, settings. Exposes a typed command + event surface to the webview, and (Phase 10, settings-gated/off-by-default) an in-process **Streamable HTTP MCP server** on loopback (`127.0.0.1:{mcp_port}/mcp`, bearer + Host/Origin) projecting the `agent-tools` registry to external agents. |
-| **llama.cpp** | Bundled native lib, Vulkan / Metal / CPU | Loaded per model | ASR (Qwen3-ASR via the mtmd module) and summary-LLM inference. |
-| **sherpa-onnx** | Bundled native lib, ONNX Runtime | Loaded on demand | Diarization (pyannote/segmentation-3.0 segmentation + 3D-Speaker CAM++ speaker embeddings + clustering) and the primary ASR engine for English + 24 EU languages (Parakeet TDT, offline transducer). |
+| **llama.cpp** | Bundled native lib, Vulkan / Metal / CPU | Loaded per model | Summary-LLM inference and vision OCR. |
+| **transcribe.cpp** | Bundled native lib, Vulkan / Metal / CPU | Loaded per ASR model | Parakeet TDT and Qwen3-ASR inference. |
 | **libsql index** | SQLite file at `{app-data}/index.db` | Per app instance, persistent | Fast list / search over per-meeting metadata. |
 | **Meeting filesystem** | Per-meeting directories under `{app-data}/meetings/{uuid}/` | Persistent | Authoritative store for audio, transcript, notes, summary, metadata. |
 | **Minutist Server** | Rust headless binary (`minutist-hub`), tokio multi-threaded; systemd unit / OCI container | Always-on, user-installed (optional) | The user's own always-on node: a sync hub other devices converge through, and (post-launch) a GPU processing node. Pairs into the device mesh like a desktop; holds meeting plaintext in its OWN data root. The user owns the hardware, so it sits in the same trust boundary as the desktop — distinct from the hosted relay, which only ever brokers ciphertext. |

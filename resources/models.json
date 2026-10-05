@@ -6,19 +6,13 @@
       "kind": "asr",
       "display_name": "Qwen3-ASR 0.6B (Q8_0)",
       "license": "apache-2.0",
-      "total_size_bytes": 1019141728,
+      "total_size_bytes": 850423456,
       "files": [
         {
           "filename": "Qwen3-ASR-0.6B-Q8_0.gguf",
-          "url": "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/928ab958557df9aa2ef1c93e0e83c7ad0933fae2/Qwen3-ASR-0.6B-Q8_0.gguf",
-          "size": 804749248,
-          "sha256": "bca259818b50ca7c4c05e9bdb35a5dc04fa039653a6d6f3f0f331f96f6aa1971"
-        },
-        {
-          "filename": "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
-          "url": "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/928ab958557df9aa2ef1c93e0e83c7ad0933fae2/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
-          "size": 214392480,
-          "sha256": "41a342b5e4c514e968cb756de6cd1b7be39eff43c44c57a2ef5fc6522e36603d"
+          "url": "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/c9a6d2d538318cb7c035c50c72b3c26b892873dd/Qwen3-ASR-0.6B-Q8_0.gguf",
+          "size": 850423456,
+          "sha256": "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8"
         }
       ]
     },
@@ -75,19 +69,13 @@
       "kind": "asr",
       "display_name": "Qwen3-ASR 1.7B (Q8_0)",
       "license": "apache-2.0",
-      "total_size_bytes": 2520744288,
+      "total_size_bytes": 2185030624,
       "files": [
         {
           "filename": "Qwen3-ASR-1.7B-Q8_0.gguf",
-          "url": "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/36a678687ba7d07a74ca70ccb0e36902e005fb80/Qwen3-ASR-1.7B-Q8_0.gguf",
-          "size": 2165034944,
-          "sha256": "58e22d0532d4eacaf034cfac17a6fed159f37c41390c710186783be439d1fc57"
-        },
-        {
-          "filename": "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
-          "url": "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF/resolve/36a678687ba7d07a74ca70ccb0e36902e005fb80/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
-          "size": 355709344,
-          "sha256": "46c1d533af3f354ceb37ce855dbceff7da7fa7cf1e6a523df3b13440bd164c0d"
+          "url": "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/25e6f7ee38455789332ff6636679d833174e0bd3/Qwen3-ASR-1.7B-Q8_0.gguf",
+          "size": 2185030624,
+          "sha256": "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7"
         }
       ]
     },

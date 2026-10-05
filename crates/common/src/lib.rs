@@ -6,10 +6,10 @@
 //! app — a trait defined here (`AsrBackend`, `Summariser`, `DocVlm`,
 //! `Embedder`) lets a consumer crate (e.g. `doc-convert`, `rag-retrieval`)
 //! call into model-backed inference without acquiring a workspace edge to
-//! the crate that implements it (`asr-runtime`, `summariser`, `ipc-bridge`,
-//! `embedder`); the concrete impl is injected by whichever crate is allowed
-//! to hold both edges. The same pattern applies to identifiers that would
-//! otherwise pull a heavyweight or cross-cutting dependency into a leaf
+//! the crate that implements it (`summariser`, `ipc-bridge`, `embedder`);
+//! the concrete impl is injected by whichever crate is allowed to hold both
+//! edges. The same pattern applies to identifiers that would otherwise pull a
+//! heavyweight or cross-cutting dependency into a leaf
 //! crate: [`HostRef`] is an opaque `String` newtype specifically so `sync`'s
 //! `iroh::EndpointId` never has to appear here, and timestamps are RFC 3339
 //! `String`s throughout so no time crate needs to enter `common`.
@@ -64,10 +64,9 @@
 //! - [`fs`] — the shared atomic-write primitive ([`fs::write_atomic`])
 //!   every crate that persists JSON/binary blobs to disk writes through.
 //! - [`llama_backend`] (feature `llama-backend`) — the single process-wide
-//!   `LlamaBackend` cell shared by `asr-runtime`, `summariser`, and
-//!   `embedder`, since `LlamaBackend::init()` is a global, once-per-process
-//!   call and a private `OnceLock` per crate would make whichever
-//!   initialises second fail.
+//!   `LlamaBackend` cell shared by `summariser` and `embedder`, since
+//!   `LlamaBackend::init()` is a global, once-per-process call and a private
+//!   `OnceLock` per crate would make whichever initialises second fail.
 //! - [`SUPPORTED_AUDIO_EXTS`] / [`resolve_audio_path`] — the shared
 //!   audio-container-discovery contract (see their docs for the consumers).
 //!
@@ -102,8 +101,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// The process-wide shared `LlamaBackend` (feature-gated; enabled by the
-/// llama.cpp-using crates — `asr-runtime`, `summariser`, `embedder` — so they
-/// share one global backend init). See the module docs.
+/// llama.cpp-using crates — `summariser` and `embedder` — so they share one
+/// global backend init). See the module docs.
 #[cfg(feature = "llama-backend")]
 pub mod llama_backend;
 

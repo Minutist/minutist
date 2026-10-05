@@ -283,7 +283,7 @@ this reason.
 
 Each component uses a static `target` matching the crate name, set with
 the macro's `target:` directive (colon):
-`tracing::info!(target: "asr-runtime", ...)`. Note the colon — `target =`
+`tracing::info!(target: "asr-transcribe-cpp", ...)`. Note the colon — `target =`
 (equals) is field syntax: it records a *field* named `target` on the event
 and leaves the event's actual target as the module path, silently defeating
 `RUST_LOG` target filtering. The reviewer is expected to flag both forms —
@@ -322,9 +322,9 @@ redaction pass (`crash::redact`, mirroring the webview's `redactMeetingPaths`).
 No meeting *content* (transcript / notes / title /
 speaker text) is logged at any level, so the ring never holds it; the UUID strip
 is the defensive boundary for paths. This invariant is enforced at the source:
-the ASR backends (`asr-runtime`, `asr-parakeet`) log `text_chars`/`words`
-counts, never the transcribed text, and `persistence` logs meeting ids, never
-titles. Re-introducing a content-bearing log field would breach this guarantee. The file is read by
+the ASR backend (`asr-transcribe-cpp`) logs `text_chars`/`words` counts, never
+the transcribed text, and `persistence` logs meeting ids, never titles.
+Re-introducing a content-bearing log field would breach this guarantee. The file
 `ipc-bridge::get_diagnostic_report` for the "Report a problem" flow — nothing is
 sent off the machine; the user reviews + submits from their own browser. This is
 NOT telemetry (see "Telemetry" below): there is no automatic transmission and no
@@ -381,17 +381,12 @@ rate, n=260). The accumulator therefore suppresses the size-triggered flush
 while `continues` was set, yielding at `MAX_FLUSH_SECS` so an unbroken monologue
 cannot defer indefinitely.
 
-**Previously believed and now measured false.** This section used to state that
-mtmd's audio encoder has a fixed 30 s window, silence-pads shorter input and
-hallucinates into the pad, and that a ~26 s chunk drives Qwen3-ASR into a
-greedy-decode repetition loop — which is why the bound was ~13 s. Measured on
-the shipping configuration (890M under Vulkan, `llama-cpp-2 =0.1.154`, the app's
-own `asr-runtime` path): no repetition at 10/13/20/26/30/40/60 s, a constant
-word rate throughout, and correct text at 60 s verified against the 30 s output.
-The encoder slices at **7.5 s / 104 tokens**, not 30 s, and the final partial
-slice emits tokens proportional to the audio it holds, so there is no large
-padded region. The `</asr_text>` early-stop and silence-preservation sub-rules
-below are unaffected and remain mandatory.
+The chunking rules are independent of the ASR runtime. A prior llama.cpp mtmd
+investigation showed that Qwen3-ASR accepts much longer input, however the live
+pipeline keeps bounded batches for transcript latency and predictable memory.
+`transcribe.cpp` validates input length at decode time; an over-long direct
+caller receives `AppError::InvalidInput` rather than a truncated transcript.
+Silence preservation below remains mandatory.
 
 Residual: very short / low-content segments (breaths, single fillers) can still
 misfire — e.g. a spurious language switch (Qwen3-ASR auto-detects language per
@@ -412,11 +407,11 @@ profile is unacceptable.
 ## ASR engine routing
 
 There are two ASR engines behind `common::AsrBackend`: NVIDIA Parakeet TDT v3
-(English + 24 European languages, native word timestamps), implemented by
-`asr-transcribe-cpp`; and Qwen3-ASR (0.6B and 1.7B, broad-language, no word
-timestamps), implemented by `asr-runtime` through llama-cpp-2's mtmd API. Qwen
-requires its model GGUF and audio `mmproj` sidecar. `asr-parakeet` remains only
-as a legacy workspace crate pending A5 deletion.
+(English + 24 European languages, native word timestamps) and Qwen3-ASR (0.6B
+and 1.7B, broad-language auto-detect, no word timestamps). Both are implemented
+by `asr-transcribe-cpp` through `transcribe.cpp` and use one self-contained,
+single-file GGUF per model tier. `asr-parakeet` remains only as a legacy
+workspace crate pending A5 deletion.
 
 `settings.asr_model_selection: AsrModelSelection` is the persistent model
 contract. It is resolved once at recording start and for every offline ASR
@@ -601,8 +596,7 @@ Binding on `summariser`: long transcript + notes prompts will exceed
 easily reach 8000+ tokens). The summariser MUST implement
 chunked-prefill.
 
-`asr-runtime` is not affected: `mtmd_helper_eval_chunks` performs the
-chunking internally for audio-bearing prompts.
+`transcribe.cpp` owns Qwen3-ASR's audio batching internally.
 
 ## Summarisation decoding policy
 
@@ -642,9 +636,8 @@ smaller file size, and on the E2B variant QAT `q4_0` beat `Q6_K` outright.
 
 ## llama.cpp build + version policy
 
-Both `asr-runtime` (mtmd audio) and `summariser` (text) drive llama.cpp
-through `llama-cpp-2` (workspace pin `=0.1.154`, `features = ["mtmd",
-"common"]`).
+`summariser` and `embedder` drive llama.cpp through `llama-cpp-2` (workspace
+pin `=0.1.154`, `features = ["mtmd", "common"]`).
 The native library is **built from source** by `llama-cpp-sys-2` from its
 vendored llama.cpp submodule (hence `LIBCLANG_PATH` is required for bindgen
 on every clean build, on every platform) — there is no system-lib link.
@@ -740,9 +733,9 @@ Owned by `model-registry`. The contract:
   appending) both read the file in fixed-size chunks through a `BufReader`
   rather than loading it whole into a `Vec`, so hashing a multi-gigabyte model
   file has bounded memory use regardless of file size.
-- Loaded models are owned by the consuming crate (`asr-runtime`,
-  `summariser`, `diarizer`). The registry hands out paths, not loaded
-  models — we don't want a model cache that two crates can hold
+- Loaded models are owned by the consuming crate (`asr-transcribe-cpp`,
+  `summariser`, `diarizer`). The registry hands out paths, not loaded models —
+  we don't want a model cache that two crates can hold references into.
   references into.
 - The registry is also an **event source**: it holds the orchestrator's
   shared `broadcast::Sender<AppEvent>` and emits
@@ -2330,9 +2323,9 @@ The OCR VLM is the **already-held Gemma-4**, not a second model. `LlamaSummarise
 owns a `LlamaModel` (already `unsafe impl Send + Sync`). A vision `MtmdContext` —
 the multimodal projector that maps image tokens into the LM's embedding space —
 can be bound to that same loaded model via
-`MtmdContext::init_from_file(mmproj_path, &model, …)`, exactly as
-`asr-runtime` binds its audio `MtmdContext` to the Qwen3-ASR model. So there is
-**no second GGUF**: the OCR VLM reuses the `~5 GiB` Gemma-4 LM weights already
+`MtmdContext::init_from_file(mmproj_path, &model, …)` binds the vision
+projector to the already-loaded Gemma-4 model. So there is **no second GGUF**:
+the OCR VLM reuses the `~5 GiB` Gemma-4 LM weights already
 held by the summariser, and the mmproj/encoder (~560 MB) is co-resident only
 while an OCR job is active.
 
@@ -2453,8 +2446,8 @@ demonstrated.
   hardware.** `cargo test --workspace` and `npm test` (the `ui/`
   package's `vitest run` script) must pass on a machine with no model
   files, GPU, or microphone. Tests that need a real
-  model, GPU, or native build are **gated behind env vars** (the
-  `MINUTIST_ASR_MODEL_PATH` pattern) with a no-op skip path. They are run on
+  model, GPU, or native build are **gated behind env vars** (for example
+  `MINUTIST_TC_QWEN_PATH`) with a no-op skip path. They are run on
   demand either via `scripts/run-tests-windows.ps1` OR directly with
   `make test-integration` (and `-summary`/`-asr`/`-diarize`), which sources a
   git-excluded `tests-local.env` (copied from `tests-local.env.example`) holding
@@ -2487,7 +2480,7 @@ hardware:
   do not assert on VAD output.
 - **Event-collection deadlines must tolerate a saturated scheduler.** Cargo
   runs test *binaries* in parallel. When a model-loading test (gated on
-  `MINUTIST_ASR_MODEL_PATH`) runs alongside a timing-sensitive one, CPU
+  `MINUTIST_TC_QWEN_PATH`) runs alongside a timing-sensitive one, CPU
   saturation can starve a tight broadcast-drain loop. Size such deadlines in
   seconds, not hundreds of milliseconds.
 - **Wall-clock duration assertions compare against the *measured* elapsed, not
@@ -2624,7 +2617,7 @@ a CPU-only machine because the backend resolves to CPU when no device exists.
 
 The features fan out through a single chain so the app binary is the only place
 a backend is chosen: `minutist` (src-tauri) → `ipc-bridge` → {`summariser`,
-`chat-agent`, `orchestrator` → {`asr-transcribe-cpp`, `asr-runtime`, `diarizer`}}.
+`chat-agent`, `orchestrator` → {`asr-transcribe-cpp`, `diarizer`}}.
 `ipc-bridge` is the fan-out point because it sits above `summariser` (direct
 dependency), `chat-agent` (which forwards `vulkan`/`metal`/`cuda`/`rocm` to its
 own `llama-cpp-2`), and `orchestrator`. The orchestrator does not depend on

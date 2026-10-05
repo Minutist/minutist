@@ -1,12 +1,8 @@
 //! The process-wide shared `LlamaBackend` singleton.
 //!
 //! `LlamaBackend::init()` is GLOBAL — llama.cpp permits it once per process;
-//! a second call returns an error. `asr-runtime`, `summariser`, and `embedder`
-//! all load GGUF models, and in the assembled app they run in the SAME process
-//! (record, then summarise + embed for retrieval). If each crate owned its own
-//! `OnceLock<LlamaBackend>`, the
-//! second crate to initialise would hit the global already-init error while its
-//! own cell stayed empty, and fail — silently breaking record-then-summarise.
+//! `summariser` and `embedder` both load GGUF models in the assembled app. If
+//! each crate owned its own `OnceLock`, the second initialisation would fail.
 //! They MUST funnel through this single cell.
 
 use std::sync::{Mutex, OnceLock};
@@ -46,10 +42,10 @@ pub fn shared_llama_backend() -> AppResult<&'static LlamaBackend> {
 /// Serialise the FIRST model load in this process, then run every later one
 /// unguarded.
 ///
-/// `asr-runtime` and `summariser` each load their own GGUF model, and the app
-/// spawns their prewarm/preload independently at startup
-/// (`src-tauri/src/main.rs`'s `setup()`), so two loads can race on a fresh
-/// process. On the Vulkan backend that race is live, not theoretical:
+/// `summariser` and `embedder` each load their own GGUF model, and the app may
+/// prewarm them independently at startup (`src-tauri/src/main.rs`'s `setup()`),
+/// so two loads can race on a fresh process. On the Vulkan backend that race
+/// is live, not theoretical:
 /// `ggml_vk_get_device()` (vendored `llama.cpp/ggml/src/ggml-vulkan/
 /// ggml-vulkan.cpp`) publishes a device's `shared_ptr` into the shared
 /// `vk_instance.devices[idx]` slot *before* the object's fields (buffer-type

@@ -8,8 +8,8 @@ publish.workspace = true
 
 [features]
 # GPU acceleration backends. All OFF by default -> the default build is
-# CPU-only and needs no GPU SDK, mirroring asr-runtime's pattern. Each
-# forwards to the matching transcribe-cpp backend feature.
+# CPU-only and needs no GPU SDK. Each forwards to the matching transcribe-cpp
+# backend feature.
 vulkan = ["transcribe-cpp/vulkan"]
 metal = ["transcribe-cpp/metal"]
 cuda = ["transcribe-cpp/cuda"]

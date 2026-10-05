@@ -105,16 +105,6 @@ fn asr_model_availability_falls_back_only_in_auto_mode() {
     );
 }
 
-#[test]
-fn resolve_qwen_language_maps_full_names_and_iso_codes() {
-    assert_eq!(resolve_qwen_language("English"), Some("English".into()));
-    assert_eq!(resolve_qwen_language("Arabic"), Some("Arabic".into()));
-    assert_eq!(resolve_qwen_language("  Spanish "), Some("Spanish".into()));
-    assert_eq!(resolve_qwen_language("EN"), Some("English".into()));
-    assert_eq!(resolve_qwen_language("auto"), None);
-    assert_eq!(resolve_qwen_language(""), None);
-    assert_eq!(resolve_qwen_language("unknown"), None);
-}
 
 // -----------------------------------------------------------------------
 // re_transcribe_fraction — the determinate progress mapping (pure, T4(a))

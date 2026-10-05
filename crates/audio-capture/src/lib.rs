@@ -12,8 +12,8 @@
 //!
 //! # Sample rate
 //!
-//! All output is 16 kHz mono — the rate mtmd's audio encoder expects — so
-//! downstream consumers (`vad-chunker`, `asr-runtime`, `asr-parakeet`) never
+//! All output is 16 kHz mono, the ASR pipeline's standard rate, so downstream
+//! consumers (`vad-chunker`, `asr-transcribe-cpp`, `asr-parakeet`) never
 //! resample.
 //!
 //! # Back-pressure

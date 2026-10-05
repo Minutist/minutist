@@ -8,7 +8,6 @@ members = [
     "crates/notes-crdt",
     "crates/persistence",
     "crates/model-registry",
-    "crates/asr-runtime",
     "crates/asr-parakeet",
     "crates/asr-transcribe-cpp",
     "crates/summariser",
@@ -99,8 +98,7 @@ tauri-specta = { version = "=2.0.0-rc.21", features = ["derive", "typescript"] }
 
 # Phase 2 additions
 
-# llama.cpp text + audio (mtmd) — Phase 0 Spike 1 verified pin. Used by
-# `asr-runtime` (Phase 2) and `summariser` (Phase 5). `common` is needed for
+# llama.cpp text and vision inference. `common` is needed for
 # `LlamaSampler::grammar_lazy` (gated behind this feature; `grammar_lazy_patterns`
 # is available either way, `common` only swaps it to the exception-catching C++
 # shim) and the OpenAI-compat chat-template wrapper `chat-agent` depends on

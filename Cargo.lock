@@ -341,21 +341,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "asr-runtime"
-version = "0.1.0"
-dependencies = [
- "encoding_rs",
- "hound",
- "llama-cpp-2",
- "minutist-common",
- "num_cpus",
- "tempfile",
- "thiserror 1.0.69",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "asr-transcribe-cpp"
 version = "0.1.0"
 dependencies = [
@@ -5870,7 +5855,6 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "orchestrator"
 version = "0.1.0"
 dependencies = [
- "asr-runtime",
  "asr-transcribe-cpp",
  "audio-capture",
  "audiopus",

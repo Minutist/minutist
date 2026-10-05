@@ -106,17 +106,14 @@ fn asr_model_availability_falls_back_only_in_auto_mode() {
 }
 
 #[test]
-fn resolve_transcription_language_maps_full_names_to_iso_codes() {
-    assert_eq!(resolve_transcription_language("English"), Some("en".into()));
-    assert_eq!(resolve_transcription_language("Arabic"), Some("ar".into()));
-    assert_eq!(
-        resolve_transcription_language("  Spanish "),
-        Some("es".into())
-    );
-    assert_eq!(resolve_transcription_language("EN"), Some("en".into()));
-    assert_eq!(resolve_transcription_language("auto"), None);
-    assert_eq!(resolve_transcription_language(""), None);
-    assert_eq!(resolve_transcription_language("unknown"), None);
+fn resolve_qwen_language_maps_full_names_and_iso_codes() {
+    assert_eq!(resolve_qwen_language("English"), Some("English".into()));
+    assert_eq!(resolve_qwen_language("Arabic"), Some("Arabic".into()));
+    assert_eq!(resolve_qwen_language("  Spanish "), Some("Spanish".into()));
+    assert_eq!(resolve_qwen_language("EN"), Some("English".into()));
+    assert_eq!(resolve_qwen_language("auto"), None);
+    assert_eq!(resolve_qwen_language(""), None);
+    assert_eq!(resolve_qwen_language("unknown"), None);
 }
 
 // -----------------------------------------------------------------------

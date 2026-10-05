@@ -95,11 +95,11 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
 
                 vadChunker = component "vad-chunker" "Silero VAD via vad-rs, plus the smoothing wrapper. Converts a frame stream into silence-bounded AudioChunks with start_ms / end_ms." "Rust crate: crates/vad-chunker"
 
-                asrRuntime = component "asr-runtime" "Legacy llama-cpp-2 mtmd Qwen3-ASR implementation, retained until migration phase A5 deletes it. No production orchestrator dependency." "Rust crate: crates/asr-runtime"
+                asrRuntime = component "asr-runtime" "Production llama-cpp-2 mtmd Qwen3-ASR implementation for the 0.6B and 1.7B GGUF + mmproj model pairs. Owns Qwen prompting and output guards." "Rust crate: crates/asr-runtime"
 
                 asrParakeet = component "asr-parakeet" "Legacy sherpa-onnx Parakeet TDT v3 implementation, retained until migration phase A5 deletes it. No production orchestrator dependency." "Rust crate: crates/asr-parakeet"
 
-                asrTranscribeCpp = component "asr-transcribe-cpp" "Production transcribe-cpp binding hosting Parakeet TDT v3 (GGUF Q8_0, native word timestamps) and Qwen3-ASR (0.6B/1.7B GGUF, single file). Implements AsrBackend for both models; orchestrator resolves model selection, language routing, availability, and placement." "Rust crate: crates/asr-transcribe-cpp"
+                asrTranscribeCpp = component "asr-transcribe-cpp" "Production transcribe-cpp binding hosting Parakeet TDT v3 (GGUF Q8_0, native word timestamps). Implements AsrBackend; orchestrator resolves model selection, language routing, availability, and placement." "Rust crate: crates/asr-transcribe-cpp"
 
                 diarizer = component "diarizer" "sherpa-onnx integration. Offline SherpaDiarizer (implements Diarizer) is the authoritative post-hoc pass on buffered audio after stop. Additive live OnlineDiarizer labels VAD segments during recording via embedding + a pure online clusterer (orchestrator-wired in Phase B, best-effort, overwritten by the on-stop pass)." "Rust crate: crates/diarizer"
 
@@ -115,7 +115,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
 
                 persistence = component "persistence" "Per-meeting folder layout, libsql index, Opus audio encoding, Tiptap-JSON storage. Owns disk and database; delegates the notes-CRDT primitives to notes-crdt and re-exports them." "Rust crate: crates/persistence"
 
-                orchestrator = component "meeting-orchestrator" "The live recording state machine. Wires audio-capture → vad-chunker → asr-transcribe-cpp → persistence, resolves ASR selection and placement, and emits typed events for the UI." "Rust crate: crates/orchestrator"
+                orchestrator = component "meeting-orchestrator" "The live recording state machine. Wires audio-capture → vad-chunker → Parakeet (asr-transcribe-cpp) or Qwen (asr-runtime) → persistence, resolves ASR selection and placement, and emits typed events for the UI." "Rust crate: crates/orchestrator"
 
                 agentTools = component "agent-tools" "Shared tool layer. One Tool trait + ToolRegistry; the single place a tool is defined; driven by both the chat agent and (Phase 10) the MCP server." "Rust crate: crates/agent-tools"
 

@@ -104,13 +104,13 @@ back-pressure model for the live pipeline.
 
 ### `ml-runtime-engineer`
 
-Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp`), legacy A5
-deletion targets (`asr-runtime`, `asr-parakeet`), diarization (`diarizer`),
-summarisation (`summariser`), model registry, RAG retrieval
-(`rag-retrieval`, `embedder`), and the chat-agent turn engine (`chat-agent`) —
-see the domain table above for the authoritative list. Knowledge expected:
-`transcribe-cpp`, `llama-cpp-2` text APIs, `sherpa-onnx`, model file formats,
-and ONNX vs GGUF tradeoffs.
+Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp` for Parakeet
+and `asr-runtime` for Qwen), the legacy A5 deletion target (`asr-parakeet`),
+diarization (`diarizer`), summarisation (`summariser`), model registry, RAG
+retrieval (`rag-retrieval`, `embedder`), and the chat-agent turn engine
+(`chat-agent`) — see the domain table above for the authoritative list.
+Knowledge expected: `transcribe-cpp`, `llama-cpp-2` text and mtmd APIs,
+`sherpa-onnx`, model file formats, and ONNX vs GGUF tradeoffs.
 
 A single agent can hold this role across these crates *if* changes are
 sequential. Parallelising within the role requires splitting the crates

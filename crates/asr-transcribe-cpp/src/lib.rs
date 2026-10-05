@@ -1,21 +1,9 @@
-//! `asr-transcribe-cpp`: NVIDIA Parakeet TDT v3 and Qwen3-ASR via
-//! [`transcribe_cpp`], implementing [`minutist_common::AsrBackend`] for both.
-//!
-//! # Why one crate for two models
-//!
-//! `asr-parakeet` (sherpa-onnx) and `asr-runtime` (llama-cpp-2/mtmd) used to be
-//! separate crates because those two runtimes shared nothing. `transcribe.cpp`
-//! hosts both model families behind one C API, so the single-domain rationale
-//! that justified the split no longer applies, so this crate replaces both. Two
-//! backends, [`ParakeetBackend`] and [`QwenBackend`], both wrapping
-//! [`transcribe_cpp::Model`]/[`transcribe_cpp::Session`] rather than one
-//! generic struct: the two models have real behavioural differences (Parakeet
-//! gets native word timestamps and no language hint; Qwen gets a language hint
-//! and no timestamps) that a too-generic abstraction would hide.
+//! `asr-transcribe-cpp`: NVIDIA Parakeet TDT v3 via [`transcribe_cpp`],
+//! implementing [`minutist_common::AsrBackend`].
 //!
 //! # Session lifetime
 //!
-//! Each backend loads its [`transcribe_cpp::Model`] once in `new` and holds one
+//! The backend loads its [`transcribe_cpp::Model`] once in `new` and holds one
 //! [`transcribe_cpp::Session`] for the backend's lifetime, calling
 //! [`transcribe_cpp::Session::run`] repeatedly: this is the crate's own
 //! documented usage pattern (its quickstart example shows exactly this), not a
@@ -33,38 +21,15 @@
 //! Parakeet segment always spans the full requested chunk (there were none
 //! inside this crate) should not carry that assumption forward.
 //!
-//! # What did not carry over from `asr-runtime`
+//! # Output guard
 //!
-//! - **The `</asr_text>` wrapper strip**: `transcribe_cpp`'s `Transcript.text`
-//!   is already the model's family-post-processed output with the wrapper
-//!   removed (verified directly: `raw_text` carries the
-//!   `language English<asr_text>…` wrapper, `text` does not).
-//! - **The auto-language spurious-CJK retry guard**: it depended on comparing
-//!   mean per-token log-probability between an auto-detect run and a
-//!   forced-English retry. `transcribe_cpp::Transcript`/`Timings` expose no
-//!   per-token logprob (only `load_ms`/`mel_ms`/`encode_ms`/`decode_ms`), so
-//!   there is no equivalent signal to compare candidate runs by, so the guard's
-//!   mechanism cannot be ported as designed, not merely "not yet needed".
+//! The degenerate-repetition output guard ([`is_degenerate_repetition`]) is
+//! pure post-processing on the decoded text. `dup8` was measured low
+//! (0.000-0.015) but non-zero across this investigation's conditions; the guard
+//! is retained as a safety net against discontinuous/starved-audio decode loops,
+//! not because Parakeet emits gibberish here.
 //!
-//! # What did carry over
-//!
-//! - **The degenerate-repetition output guard** ([`is_degenerate_repetition`]):
-//!   pure post-processing on the decoded text, independent of which engine
-//!   produced it, and cheap. `dup8` was measured low (0.000-0.015) but
-//!   non-zero across this investigation's conditions; the guard is retained
-//!   as a safety net against discontinuous/starved-audio decode loops, not
-//!   because either engine emits gibberish here.
-//!
-//! # Language hint
-//!
-//! Both configs take `language: Option<String>` as an **ISO 639-1 code**
-//! (what `transcribe_cpp::RunOptions::language` wants), not the full English
-//! name `AsrRuntimeConfig` used. Mapping the `transcription_language` setting
-//! (a full English name, e.g. `"Spanish"`) to a code is the caller's job (A4;
-//! orchestrator wiring is out of scope here). `None` means auto-detect.
-//!
-//! License: the Parakeet model is CC-BY-4.0, distinct from the Apache-2.0
-//! Qwen models; attribution is shipped in the About dialog.
+//! License: the Parakeet model is CC-BY-4.0.
 
 use std::path::{Path, PathBuf};
 
@@ -485,101 +450,6 @@ impl AsrBackend for ParakeetBackend {
             ..Default::default()
         };
         run_chunk(PARAKEET_MODEL_ID, &mut self.session, chunk, &options)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Qwen
-// ---------------------------------------------------------------------------
-
-/// Construction inputs for [`QwenBackend`]. Unlike the old mtmd path, a
-/// single GGUF is sufficient, no separate mmproj file (verified directly:
-/// `Model::load_with` on the Qwen3-ASR GGUF alone transcribes real audio).
-#[derive(Debug, Clone)]
-pub struct QwenConfig {
-    /// Path to the Qwen3-ASR GGUF (0.6B or 1.7B tier).
-    pub model_path: PathBuf,
-    /// Manifest id, used only in error context (distinguishes the 0.6B/1.7B
-    /// tier in logs/errors; the caller picks which tier to load).
-    pub model_id: String,
-    pub backend: Backend,
-    pub n_threads: i32,
-    /// Source language hint as an ISO 639-1 code (e.g. `Some("es")`), or
-    /// `None` to auto-detect. See the module docs: this is NOT the full
-    /// English name `AsrRuntimeConfig` used; the caller maps it.
-    pub language: Option<String>,
-}
-
-impl QwenConfig {
-    pub fn new(model_path: impl Into<PathBuf>, model_id: impl Into<String>) -> Self {
-        Self {
-            model_path: model_path.into(),
-            model_id: model_id.into(),
-            backend: Backend::Auto,
-            n_threads: 0,
-            language: None,
-        }
-    }
-}
-
-/// Qwen3-ASR backend (broad-language fallback; no timestamps). Loads the
-/// model and opens one session once.
-pub struct QwenBackend {
-    session: Session,
-    model_id: String,
-    language: Option<String>,
-}
-
-impl QwenBackend {
-    pub fn new(config: QwenConfig) -> AppResult<Self> {
-        require_model_file(&config.model_path, &config.model_id)?;
-
-        let model = Model::load_with(
-            &config.model_path,
-            &ModelOptions {
-                backend: config.backend,
-                device: None,
-            },
-        )
-        .map_err(|e| map_load_error(&config.model_id, e))?;
-
-        tracing::info!(
-            target: "asr-transcribe-cpp",
-            model = %config.model_path.display(),
-            backend = %model.backend(),
-            "qwen model loaded"
-        );
-
-        let session = model
-            .session_with(&transcribe_cpp::SessionOptions {
-                n_threads: config.n_threads,
-                ..Default::default()
-            })
-            .map_err(|e| map_load_error(&config.model_id, e))?;
-
-        Ok(Self {
-            session,
-            model_id: config.model_id,
-            language: config.language,
-        })
-    }
-}
-
-impl AsrBackend for QwenBackend {
-    fn transcribe_chunk(&mut self, chunk: &AudioChunk) -> AppResult<Vec<Segment>> {
-        if chunk.samples.is_empty() {
-            return Ok(vec![]);
-        }
-        // Qwen has no timestamps at any granularity (verified: max_ts=None).
-        // TimestampKind::None is explicit rather than relying on Auto to
-        // resolve there, for the same "don't trust the default" reason
-        // Parakeet requests Word explicitly.
-        let options = RunOptions {
-            timestamps: TimestampKind::None,
-            language: self.language.clone(),
-            ..Default::default()
-        };
-        run_chunk(&self.model_id, &mut self.session, chunk, &options)
     }
 }
 
@@ -1026,13 +896,7 @@ mod tests {
         )
     }
 
-    fn gated_qwen() -> Option<QwenBackend> {
-        let model_path = std::env::var("MINUTIST_TC_QWEN_PATH").ok()?;
-        Some(
-            QwenBackend::new(QwenConfig::new(model_path, "qwen3-asr-0.6b-q8_0"))
-                .expect("qwen model load must succeed with a valid path"),
-        )
-    }
+
 
     /// (gated) Parakeet transcribes librispeech_0.wav within 5% WER, with
     /// non-empty, monotonically-increasing-start-time word timestamps, and a
@@ -1101,42 +965,5 @@ mod tests {
         );
     }
 
-    /// (gated) Qwen transcribes librispeech_0.wav within a looser WER bound
-    /// (broad-language model, no timestamps expected) and a low `dup8`.
-    #[test]
-    #[ignore = "requires MINUTIST_TC_QWEN_PATH"]
-    fn qwen_transcribes_librispeech_0() {
-        let mut backend = match gated_qwen() {
-            Some(b) => b,
-            None => return,
-        };
-        let chunk = load_librispeech_0();
-        let segments = backend
-            .transcribe_chunk(&chunk)
-            .expect("transcription must succeed");
 
-        assert!(!segments.is_empty(), "must return at least one segment");
-        assert!(
-            segments.iter().all(|s| s.words.is_empty()),
-            "Qwen has no timestamps at any granularity"
-        );
-
-        let text = segments
-            .iter()
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let wer = word_error_rate(LIBRISPEECH_0_REFERENCE, &text);
-        assert!(
-            wer <= 0.15,
-            "WER {:.2}% exceeds 15% threshold; transcript: {text:?}",
-            wer * 100.0
-        );
-
-        let dup8_score = dup8(&text);
-        assert!(
-            dup8_score < 0.05,
-            "dup8 {dup8_score:.3} on a clean single-sentence clip indicates a decode regression"
-        );
-    }
 }

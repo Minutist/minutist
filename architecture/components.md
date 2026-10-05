@@ -33,7 +33,7 @@ appears in:
 | `persistence` | 1 (minimal) → 4 (full) | `common`, `notes-crdt` |
 | `model-registry` | 2 | `common` |
 | `settings` | 1 | `common` |
-| `orchestrator` | 1 (minimal) → 2 (live pipeline) | `common`, `audio-capture`, `vad-chunker`, `asr-transcribe-cpp`, `diarizer`, `persistence`, `model-registry`, `settings` |
+| `orchestrator` | 1 (minimal) → 2 (live pipeline) | `common`, `audio-capture`, `vad-chunker`, `asr-transcribe-cpp`, `asr-runtime`, `diarizer`, `persistence`, `model-registry`, `settings` |
 | `agent-tools` | 9 | `common`, `persistence`, `notes-crdt`, `rag-retrieval` |
 | `chat-agent` | 9 | `common`, `summariser`, `agent-tools` |
 | `mcp-server` | 10 | `common`, `agent-tools` |
@@ -194,8 +194,9 @@ See `crates/vad-chunker/src/lib.rs` for implementation detail.
 ### `asr-runtime`
 **Crate:** `crates/asr-runtime`
 
-Legacy llama-cpp-2 mtmd Qwen3-ASR implementation. It remains in the workspace
-only until A5 deletes it; production orchestrator code no longer depends on it.
+Qwen3-ASR's production llama-cpp-2 mtmd implementation. It owns the model GGUF
++ mmproj pairing, Qwen full-language prompt, and the CJK retry guard. The
+orchestrator uses it for Qwen 0.6B and 1.7B; it is not an A5 deletion target.
 
 **Dependency shape:** `common`-only leaf.
 
@@ -210,30 +211,24 @@ only until A5 deletes it; production orchestrator code no longer depends on it.
 ### `asr-transcribe-cpp`
 **Crate:** `crates/asr-transcribe-cpp`
 
-`transcribe-cpp` binding hosting NVIDIA Parakeet TDT 0.6B v3 (GGUF Q8_0, the
-European-language engine with native word-level timestamps) and Qwen3-ASR
-(0.6B and 1.7B GGUF, the broad-language engine; one GGUF is sufficient, unlike
-the former mtmd path's mmproj file). It provides the production
-`ParakeetBackend` and `QwenBackend` implementations of `AsrBackend`.
+`transcribe-cpp` binding hosting only NVIDIA Parakeet TDT 0.6B v3 (GGUF Q8_0,
+the European-language engine with native word-level timestamps). It provides the
+production `ParakeetBackend` implementation of `AsrBackend`.
 
-**Owns:** both model/session lifecycles, mapping
+**Owns:** the Parakeet model/session lifecycle, mapping
 `transcribe_cpp::result::{Transcript, Segment, Word}` to
-`common::{Segment, WordTimestamp}`, native Parakeet word timestamps, Qwen
-language hints, and the output repetition guard. Each backend holds one
-`transcribe_cpp::Session` for its lifetime rather than reconstructing one per
-call.
+`common::{Segment, WordTimestamp}`, and native Parakeet word timestamps. The
+backend holds one `transcribe_cpp::Session` for its lifetime rather than
+reconstructing one per call.
 
-**Boundary:** the orchestrator resolves language routing, model availability,
-and `Backend` placement before constructing either config. The crate receives a
-resolved GGUF path, model identifier, language hint, and CPU or automatic backend
-request; it does not inspect settings, probe hardware, or choose a fallback
-model.
+**Boundary:** the orchestrator resolves model availability and `Backend` placement
+before constructing the config. The crate receives a resolved GGUF path and CPU
+or automatic backend request; it does not inspect settings, probe hardware, or
+choose a fallback model.
 
 **Dependency shape:** `common`-only leaf.
 
-See `crates/asr-transcribe-cpp/src/lib.rs` for implementation detail,
-including the legacy behavior that did not carry over (the `</asr_text>` wrapper
-strip and CJK retry guard).
+See `crates/asr-transcribe-cpp/src/lib.rs` for implementation detail.
 
 ### `diarizer`
 **Crate:** `crates/diarizer`
@@ -461,10 +456,11 @@ nothing yet garbage-collects one.
 ### `orchestrator`
 **Crate:** `crates/orchestrator`
 **Owns:** the live recording state machine (start/pause/resume/stop), the
-level meter, and the live pipeline: `audio-capture → vad-chunker →
-asr-transcribe-cpp → persistence`, with an additive live-diarizer hint layered
-on top. Resolves the persistent ASR model selection, language route, model
-availability fallback, and CPU/GPU placement for live and offline entry points.
+level meter, and the live pipeline: `audio-capture → vad-chunker → {Parakeet:
+asr-transcribe-cpp, Qwen: asr-runtime} → persistence`, with an additive
+live-diarizer hint layered on top. Resolves the persistent ASR model selection,
+language route, model availability fallback, and CPU/GPU placement for live and
+offline entry points.
 Kicks off `diarizer`'s on-stop pass, and offers offline companion operations
 (re-transcribe, re-diarize, reprocess, read-only relisten/window extraction,
 voiceprint enrolment) over a finished meeting. Fans out `AppEvent` (transcript
@@ -472,14 +468,14 @@ segments, meter level, state changes, recording clock, diarization complete,
 …) on a shared broadcast channel that `ipc-bridge` forwards to the webview.
 
 **Thorniest crate.** It is the one place `audio-capture`, `vad-chunker`,
-`asr-transcribe-cpp`, `diarizer`, `model-registry`, `persistence`, and
-`settings` are wired together into one state machine. A change to the live
+`asr-transcribe-cpp`, `asr-runtime`, `diarizer`, `model-registry`, `persistence`,
+and `settings` are wired together into one state machine. A change to the live
 pipeline's shape (buffering, flush cadence, event ordering) is an
 orchestration-owner decision here — parallel changes to an upstream crate alone
 cannot settle it without an architecture-doc update.
 
 **Dependency shape:** `orchestrator → { audio-capture, vad-chunker,
-asr-transcribe-cpp, diarizer, model-registry, persistence, settings }`. It is
+asr-transcribe-cpp, asr-runtime, diarizer, model-registry, persistence, settings }`. It is
 the only crate below `ipc-bridge` allowed to depend on `model-registry`,
 `diarizer`, and `persistence` simultaneously — the live pipeline needs model
 resolution, audio persistence, and diarization clustering together, which keeps

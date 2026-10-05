@@ -411,12 +411,12 @@ profile is unacceptable.
 
 ## ASR engine routing
 
-There are two ASR engines behind `common::AsrBackend`, both implemented by
-`asr-transcribe-cpp`: NVIDIA Parakeet TDT v3 (English + 24 European languages,
-native word timestamps) and Qwen3-ASR (0.6B and 1.7B, broad-language, no word
-timestamps). `asr-runtime` and `asr-parakeet` remain only as legacy workspace
-crates pending A5 deletion; the orchestrator has no production dependency on
-either.
+There are two ASR engines behind `common::AsrBackend`: NVIDIA Parakeet TDT v3
+(English + 24 European languages, native word timestamps), implemented by
+`asr-transcribe-cpp`; and Qwen3-ASR (0.6B and 1.7B, broad-language, no word
+timestamps), implemented by `asr-runtime` through llama-cpp-2's mtmd API. Qwen
+requires its model GGUF and audio `mmproj` sidecar. `asr-parakeet` remains only
+as a legacy workspace crate pending A5 deletion.
 
 `settings.asr_model_selection: AsrModelSelection` is the persistent model
 contract. It is resolved once at recording start and for every offline ASR
@@ -431,11 +431,12 @@ entry point by `runner::resolve_asr_config`; its pure language route is
   Forced Parakeet outside its language set remains selected and the UI warns;
   it is not silently replaced.
 
-Selection and placement are separate. `GpuAcceleration::Off` sends every
-engine to transcribe.cpp's CPU backend. `On` requests its automatic GPU backend.
-In `Auto`, Qwen requests GPU only when `GpuPlan::asr_gpu` permits it, while
-Parakeet requests it whenever the shared probe found a GPU. GPU availability
-never changes a supported-language Auto route from Parakeet to Qwen.
+Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet to
+transcribe.cpp's CPU backend and gives Qwen zero llama.cpp GPU layers. `On`
+requests Parakeet's automatic GPU backend and offloads all Qwen layers. In
+`Auto`, Qwen uses GPU only when `GpuPlan::asr_gpu` permits it, while Parakeet
+requests it whenever the shared probe found a GPU. GPU availability never changes
+a supported-language Auto route from Parakeet to Qwen.
 
 Model availability is separate again. The UI computes the current selection's
 permitted model IDs before enabling Start and shows a download card for its
@@ -2548,9 +2549,9 @@ GPU acceleration is selected at **build time** via Cargo features, all **OFF by
 default** so the default `cargo build --workspace` is CPU-only and needs no GPU
 SDK installed. Feature names match the backend they enable:
 
-- `vulkan` / `metal` / `cuda` / `rocm` forward to both
-  `llama-cpp-2/<backend>` (summariser and chat) and
-  `asr-transcribe-cpp/<backend>` (both ASR engines).
+- `vulkan` / `metal` / `cuda` / `rocm` forward to
+  `llama-cpp-2/<backend>` (summariser, chat, and Qwen ASR), plus
+  `asr-transcribe-cpp/<backend>` (Parakeet ASR).
 - `cuda` also forwards to `diarizer/cuda`. There is no Vulkan/Metal
   diarization backend, so diarization stays on the ONNX Runtime CPU EP on those
   platforms. No `directml` feature is exposed until diarizer provider selection
@@ -2623,7 +2624,7 @@ a CPU-only machine because the backend resolves to CPU when no device exists.
 
 The features fan out through a single chain so the app binary is the only place
 a backend is chosen: `minutist` (src-tauri) → `ipc-bridge` → {`summariser`,
-`chat-agent`, `orchestrator` → {`asr-transcribe-cpp`, `diarizer`}}.
+`chat-agent`, `orchestrator` → {`asr-transcribe-cpp`, `asr-runtime`, `diarizer`}}.
 `ipc-bridge` is the fan-out point because it sits above `summariser` (direct
 dependency), `chat-agent` (which forwards `vulkan`/`metal`/`cuda`/`rocm` to its
 own `llama-cpp-2`), and `orchestrator`. The orchestrator does not depend on

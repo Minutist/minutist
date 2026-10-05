@@ -3,7 +3,8 @@
 use super::drain_loop::*;
 use super::*;
 
-use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig, QwenBackend, QwenConfig};
+use asr_runtime::{AsrRuntime, AsrRuntimeConfig};
+use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig};
 
 /// Fully resolved ASR configuration shared by every live and offline entry
 /// point. `Auto` alone may fall back to another available model.
@@ -25,7 +26,7 @@ impl ResolvedAsrConfig {
     }
 }
 
-/// Resolve model selection, execution placement, and the Qwen ISO language
+/// Resolve model selection, execution placement, and Qwen's full-language prompt
 /// hint. GPU availability changes placement only; in `Auto`, it never changes
 /// a supported-language route from Parakeet to Qwen.
 pub(crate) fn resolve_asr_config(
@@ -57,7 +58,7 @@ pub(crate) fn resolve_asr_config(
         engine,
         qwen_backend,
         parakeet_backend,
-        language: resolve_transcription_language(transcription_language),
+        language: resolve_qwen_language(transcription_language),
         allow_fallback: model_selection == AsrModelSelection::Auto,
     }
 }
@@ -295,47 +296,45 @@ pub(super) fn run_asr_worker(
     }
 }
 
-/// Map the transcription-language setting to the ISO 639-1 value transcribe.cpp
-/// expects. The UI persists full English names; `auto`, empty, and unknown
-/// values retain the backend's auto-detect behaviour.
-pub(crate) fn resolve_transcription_language(setting: &str) -> Option<String> {
+/// Map the transcription-language setting to the full English language name
+/// Qwen3-ASR's mtmd prompt expects. The UI persists full English names; ISO
+/// inputs are accepted for API callers. `auto`, empty, and unknown values retain
+/// the backend's auto-detect behaviour.
+pub(crate) fn resolve_qwen_language(setting: &str) -> Option<String> {
     let language = setting.trim().to_ascii_lowercase();
-    if language.len() == 2 && language.bytes().all(|byte| byte.is_ascii_lowercase()) {
-        return Some(language);
-    }
-    let code = match language.as_str() {
-        "arabic" => "ar",
-        "bulgarian" => "bg",
-        "chinese" => "zh",
-        "croatian" => "hr",
-        "czech" => "cs",
-        "danish" => "da",
-        "dutch" => "nl",
-        "english" => "en",
-        "estonian" => "et",
-        "finnish" => "fi",
-        "french" => "fr",
-        "german" => "de",
-        "greek" => "el",
-        "hungarian" => "hu",
-        "italian" => "it",
-        "japanese" => "ja",
-        "korean" => "ko",
-        "latvian" => "lv",
-        "lithuanian" => "lt",
-        "maltese" => "mt",
-        "polish" => "pl",
-        "portuguese" => "pt",
-        "romanian" => "ro",
-        "russian" => "ru",
-        "slovak" => "sk",
-        "slovenian" => "sl",
-        "spanish" => "es",
-        "swedish" => "sv",
-        "ukrainian" => "uk",
+    let name = match language.as_str() {
+        "ar" | "arabic" => "Arabic",
+        "bg" | "bulgarian" => "Bulgarian",
+        "zh" | "chinese" => "Chinese",
+        "hr" | "croatian" => "Croatian",
+        "cs" | "czech" => "Czech",
+        "da" | "danish" => "Danish",
+        "nl" | "dutch" => "Dutch",
+        "en" | "english" => "English",
+        "et" | "estonian" => "Estonian",
+        "fi" | "finnish" => "Finnish",
+        "fr" | "french" => "French",
+        "de" | "german" => "German",
+        "el" | "greek" => "Greek",
+        "hu" | "hungarian" => "Hungarian",
+        "it" | "italian" => "Italian",
+        "ja" | "japanese" => "Japanese",
+        "ko" | "korean" => "Korean",
+        "lv" | "latvian" => "Latvian",
+        "lt" | "lithuanian" => "Lithuanian",
+        "mt" | "maltese" => "Maltese",
+        "pl" | "polish" => "Polish",
+        "pt" | "portuguese" => "Portuguese",
+        "ro" | "romanian" => "Romanian",
+        "ru" | "russian" => "Russian",
+        "sk" | "slovak" => "Slovak",
+        "sl" | "slovenian" => "Slovenian",
+        "es" | "spanish" => "Spanish",
+        "sv" | "swedish" => "Swedish",
+        "uk" | "ukrainian" => "Ukrainian",
         _ => return None,
     };
-    Some(code.to_string())
+    Some(name.to_string())
 }
 
 /// Map the resolved [`AsrEngine`] to its `resources/models.json` model id.
@@ -441,13 +440,21 @@ pub(super) async fn init_asr_backend(
             let model_path = find_file_in_dir(&model_dir, |name| {
                 name.ends_with(".gguf") && !name.contains("mmproj")
             })?;
-            let mut config = QwenConfig::new(model_path, model_id.0.clone());
-            config.backend = backend;
-            config.language = asr_config.language;
-            let backend = QwenBackend::new(config)?;
+            let mmproj_path =
+                find_file_in_dir(&model_dir, |name| name.ends_with(".gguf") && name.contains("mmproj"))?;
+            let config = AsrRuntimeConfig {
+                n_gpu_layers: if matches!(backend, Backend::Cpu | Backend::CpuAccel) {
+                    0
+                } else {
+                    u32::MAX
+                },
+                language: asr_config.language,
+                ..AsrRuntimeConfig::default()
+            };
+            let backend = AsrRuntime::new(&model_path, &mmproj_path, config)?;
             tracing::info!(
                 target: "orchestrator",
-                "Qwen ASR runtime initialised from {}",
+                "Qwen ASR mtmd runtime initialised from {}",
                 model_dir.display()
             );
             Ok(Some(Box::new(backend)))

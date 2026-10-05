@@ -1982,7 +1982,7 @@ impl Orchestrator {
         // hint without changing the selected engine.
         let mut asr_config = self.asr_config();
         if let Some(language) = language {
-            asr_config.language = runner::resolve_transcription_language(&language);
+            asr_config.language = runner::resolve_qwen_language(&language);
         }
         let missing_model_id = runner::engine_model_id(asr_config.engine);
         let registry = Arc::clone(&self.model_registry);

@@ -53,6 +53,11 @@ trait, or invariant is owned by one role but implemented or consumed by
 another. Implementation history (which work unit added what, and why) lives
 in git log and `planning/journal.md`, not here.
 
+- **Shared model catalogue.** `common` owns the purpose/runtime schema and
+  declared-file resolution contract. `resources/models.json` is the single
+  model specification source used by Rust and the webview. `model-registry`
+  owns cache status, downloads and verification; consumers own inference, not
+  another copy of model IDs, formats, filenames or download links.
 - **`DocVlm` trait (image-attachment OCR).** Owned by `common`
   (architecture-owner) as the injection seam; the concrete `GemmaVlm`
   implementation lives in `ipc-bridge` (systems-engineer) — see `ipc-bridge`'s

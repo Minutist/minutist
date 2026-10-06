@@ -624,14 +624,14 @@ async reprocess(meetingId: MeetingId) : Promise<Result<null, AppError>> {
  * 
  * Pipeline:
  * 1. Resolve the LLM model id — `settings.llm_model_id` if set, else the
- * bundled default [`DEFAULT_LLM_MODEL_ID`].
+ * catalogue default (`ModelPurpose::DefaultLlm`).
  * 2. Resolve the model **directory** via `Orchestrator::ensure_model_path`
  * (downloads + verifies when absent). This keeps the `model-registry` edge
  * in the orchestrator — there is **no** `orchestrator → summariser` edge;
  * the summariser is loaded here, in `ipc-bridge` (the granted
  * `ipc-bridge → summariser` edge).
- * 3. Open a [`LlamaSummariser`] over the single `.gguf` in that directory
- * (skipping any `mmproj-*`), read the transcript + notes markdown, run the
+ * 3. Open a [`LlamaSummariser`] over the catalogue-declared weights, read the
+ * transcript + notes markdown, run the
  * summary, and write `summary.md` — **all on `spawn_blocking`** because the
  * summariser's `open` + `summarise` are heavy and synchronous (the
  * threading-model rule: inference on `spawn_blocking`, never in a handler).
@@ -852,7 +852,7 @@ async getTranslations(meetingId: MeetingId, targetLanguage: string) : Promise<Re
  * 
  * The `model_id` parameter identifies which embedding model the identity
  * belongs to (required to look up the gallery; use the active model id,
- * e.g. `runner::DIARIZE_EMB_MODEL_ID`). Passing the wrong `model_id`
+ * selected by the catalogue's `DiarizeEmbedding` purpose). Passing the wrong `model_id`
  * results in a no-op contribution drop (the gallery lookup returns no rows
  * for that model).
  */

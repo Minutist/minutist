@@ -2546,8 +2546,8 @@ default** so the default `cargo build --workspace` is CPU-only and needs no GPU
 SDK installed. Feature names match the backend they enable:
 
 - `vulkan` / `metal` / `cuda` / `rocm` forward to
-  `llama-cpp-2/<backend>` (summariser, chat, and Qwen ASR), plus
-  `asr-transcribe-cpp/<backend>` (Parakeet ASR).
+  `llama-cpp-2/<backend>` (summariser, chat, embeddings, and document VLM), plus
+  `asr-transcribe-cpp/<backend>` (Parakeet and Qwen ASR).
 - `cuda` also forwards to `diarizer/cuda`. There is no Vulkan/Metal
   diarization backend, so diarization stays on the ONNX Runtime CPU EP on those
   platforms. No `directml` feature is exposed until diarizer provider selection

@@ -32,6 +32,7 @@
 //! License: the Parakeet model is CC-BY-4.0.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use minutist_common::{AppError, AppResult, AsrBackend, AudioChunk, Segment, WordTimestamp};
 pub use transcribe_cpp::Backend;
@@ -44,6 +45,11 @@ use transcribe_cpp::{Model, ModelOptions, RunOptions, Session, TimestampKind, Tr
 /// speed and return plausible-looking, wrong output. Checked once, in
 /// [`run_chunk`], for both backends.
 const SAMPLE_RATE: u32 = 16_000;
+
+// GGML Vulkan publishes its device before finishing initialisation. Concurrent
+// model loads can observe an unset buffer interface or an invalid vk::Device.
+// Hold this through model/session construction, not through inference.
+static MODEL_LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // Shared: model-file preflight (both backends load a single GGUF)
@@ -405,6 +411,9 @@ pub struct ParakeetBackend {
 impl ParakeetBackend {
     pub fn new(config: ParakeetConfig) -> AppResult<Self> {
         require_model_file(&config.model_path, PARAKEET_MODEL_ID)?;
+        let _load_guard = MODEL_LOAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let model = Model::load_with(
             &config.model_path,
@@ -485,6 +494,9 @@ pub struct QwenBackend {
 impl QwenBackend {
     pub fn new(config: QwenConfig) -> AppResult<Self> {
         require_model_file(&config.model_path, &config.model_id)?;
+        let _load_guard = MODEL_LOAD_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let model = Model::load_with(
             &config.model_path,
@@ -986,7 +998,37 @@ mod tests {
         )
     }
 
-
+    #[test]
+    #[ignore = "requires MINUTIST_TC_PARAKEET_PATH"]
+    fn concurrent_parakeet_loads_transcribe_independently() {
+        let Ok(model_path) = std::env::var("MINUTIST_TC_PARAKEET_PATH") else {
+            return;
+        };
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let mut backend = ParakeetBackend::new(ParakeetConfig::new(&model_path))
+                            .expect("concurrent Parakeet load");
+                        let segments = backend
+                            .transcribe_chunk(&load_librispeech_0())
+                            .expect("independent Vulkan session inference");
+                        let text = segments
+                            .iter()
+                            .map(|segment| segment.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        assert!(word_error_rate(LIBRISPEECH_0_REFERENCE, &text) <= 0.05);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().expect("concurrent transcription worker");
+            }
+        });
+    }
 
     /// (gated) Parakeet transcribes librispeech_0.wav within 5% WER, with
     /// non-empty, monotonically-increasing-start-time word timestamps, and a

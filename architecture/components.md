@@ -217,6 +217,13 @@ before constructing the config. The crate receives a resolved GGUF path and CPU
 or automatic backend request; it does not inspect settings, probe hardware, or
 choose a fallback model.
 
+**Native runtime:** Windows builds link transcribe.cpp/GGML as shared DLLs,
+separate from the statically linked llama.cpp text-inference runtime. Portable
+packages must include the transcribe and GGML DLLs beside the executable.
+Both ASR constructors share a model-load mutex through model/session creation:
+GGML Vulkan publishes its cached device before initialisation finishes, so
+concurrent loads must not observe it. The mutex does not cover inference.
+
 **Dependency shape:** `common`-only leaf.
 
 See `crates/asr-transcribe-cpp/src/lib.rs` for implementation detail.

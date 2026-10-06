@@ -23,6 +23,58 @@ fn make_orchestrator() -> (crate::Orchestrator, TempDir) {
     (orch, dir)
 }
 
+#[test]
+fn relisten_language_override_controls_routing_and_detection() {
+    let (orch, _dir) = make_orchestrator();
+    let defaults = orch.asr_config_for_language(None);
+    assert_eq!(defaults.language.as_deref(), Some("en"));
+    let english_code = orch.asr_config_for_language(Some("EN"));
+    assert_eq!(english_code.engine, defaults.engine);
+    let japanese = orch.asr_config_for_language(Some("Japanese"));
+    assert_eq!(japanese.engine, minutist_common::AsrEngine::Qwen06B);
+    assert_eq!(japanese.language.as_deref(), Some("ja"));
+    for detection in ["auto", ""] {
+        let config = orch.asr_config_for_language(Some(detection));
+        assert_eq!(config.language, None);
+        assert_eq!(config.engine, minutist_common::AsrEngine::Qwen06B);
+    }
+}
+
+#[test]
+fn prewarmed_backend_is_not_reused_after_language_or_model_changes() {
+    struct UnusedBackend;
+    impl minutist_common::AsrBackend for UnusedBackend {
+        fn transcribe_chunk(
+            &mut self,
+            _: &minutist_common::AudioChunk,
+        ) -> minutist_common::AppResult<Vec<minutist_common::Segment>> {
+            panic!("cache test must not invoke inference")
+        }
+    }
+    let (orch, _dir) = make_orchestrator();
+    let mut original = orch.asr_config();
+    original.engine = minutist_common::AsrEngine::Qwen17B;
+    original.language = Some("en".into());
+    for language in [Some("ja"), None] {
+        *orch.prewarmed_asr.lock() = Some((original.clone(), Box::new(UnusedBackend)));
+        let mut changed = original.clone();
+        changed.language = language.map(str::to_owned);
+        assert!(orch.take_prewarmed_asr(&changed).is_none());
+        assert!(
+            orch.take_prewarmed_asr(&original).is_none(),
+            "stale backend must be evicted"
+        );
+    }
+    *orch.prewarmed_asr.lock() = Some((original.clone(), Box::new(UnusedBackend)));
+    let mut changed = original.clone();
+    changed.engine = minutist_common::AsrEngine::Qwen06B;
+    assert!(orch.take_prewarmed_asr(&changed).is_none());
+    assert!(orch.take_prewarmed_asr(&original).is_none());
+    *orch.prewarmed_asr.lock() = Some((original.clone(), Box::new(UnusedBackend)));
+    assert!(orch.take_prewarmed_asr(&original).is_some());
+    assert!(orch.take_prewarmed_asr(&original).is_none());
+}
+
 /// Return a `DummyAudioSource` that generates enough audio to trigger meter
 /// events and produce some sample data.
 ///
@@ -170,8 +222,14 @@ fn timeout_helpers_clamp_to_documented_bounds() {
     // stored `duration_ms` of `0` into that `None`.
     assert_eq!(crate::recording_duration_for_budget(0), None);
     assert_eq!(crate::recording_duration_for_budget(300_000), Some(300_000));
-    assert_eq!(crate::retranscribe_timeout(None), Duration::from_secs(21_600));
-    assert_eq!(crate::retranscribe_timeout(Some(300_000)), Duration::from_secs(900));
+    assert_eq!(
+        crate::retranscribe_timeout(None),
+        Duration::from_secs(21_600)
+    );
+    assert_eq!(
+        crate::retranscribe_timeout(Some(300_000)),
+        Duration::from_secs(900)
+    );
     // 3 h recording × 3 → 9 h, clamped to the 6 h cap.
     assert_eq!(
         crate::retranscribe_timeout(Some(10_800_000)),
@@ -540,7 +598,8 @@ mod diarization {
             bitrate_kbps: Some(32),
         };
 
-        let mut writer = MeetingWriter::open(root, meeting_id, format.clone()).expect("open writer");
+        let mut writer =
+            MeetingWriter::open(root, meeting_id, format.clone()).expect("open writer");
         writer.push_samples(samples).expect("push samples");
 
         let meta = MeetingMeta {
@@ -629,9 +688,21 @@ mod diarization {
         // Turns: speaker 7 → seg0 + seg2, speaker 3 → seg1. Each segment overlaps
         // exactly one cluster, so none is mixed; first-seen order 7→A, 3→B.
         let turns = vec![
-            SpeakerTurn { start_ms: 0, end_ms: 900, cluster: 7 },
-            SpeakerTurn { start_ms: 1_000, end_ms: 1_900, cluster: 3 },
-            SpeakerTurn { start_ms: 2_000, end_ms: 2_900, cluster: 7 },
+            SpeakerTurn {
+                start_ms: 0,
+                end_ms: 900,
+                cluster: 7,
+            },
+            SpeakerTurn {
+                start_ms: 1_000,
+                end_ms: 1_900,
+                cluster: 3,
+            },
+            SpeakerTurn {
+                start_ms: 2_000,
+                end_ms: 2_900,
+                cluster: 7,
+            },
         ];
 
         // Seed a user-set speaker_names map (mapping the OLD letters). A
@@ -639,7 +710,8 @@ mod diarization {
         // the rediarize metadata write (Phase 9 §4.4).
         {
             let mut meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
-            meta.speaker_names.insert("A".to_string(), "Alice".to_string());
+            meta.speaker_names
+                .insert("A".to_string(), "Alice".to_string());
             notes_crdt::write_metadata(&meeting_dir, &meta).expect("seed speaker_names");
         }
 
@@ -647,16 +719,12 @@ mod diarization {
         index.rebuild_from_disk(&root).await.expect("seed index");
 
         let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend { chunks: chunks.clone() });
-        orch.rediarize_with_split_inputs(
-            &index,
-            meeting_id,
-            turns,
-            Some(backend),
-            split_config(),
-        )
-        .await
-        .expect("rediarize_with_split_inputs must succeed");
+        let backend = Box::new(RecordingStubBackend {
+            chunks: chunks.clone(),
+        });
+        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
+            .await
+            .expect("rediarize_with_split_inputs must succeed");
 
         // No mixed Qwen segment → the re-ASR backend is never invoked.
         assert!(
@@ -676,7 +744,10 @@ mod diarization {
         //    invalidates the old map).
         let meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
         assert_eq!(meta.speaker_count, 2);
-        assert!(meta.diarizer.is_some(), "diarizer descriptor must be recorded");
+        assert!(
+            meta.diarizer.is_some(),
+            "diarizer descriptor must be recorded"
+        );
         assert!(
             meta.speaker_names.is_empty(),
             "rediarize must clear speaker_names (re-lettering invalidates the map)"
@@ -691,7 +762,10 @@ mod diarization {
         let mut got = false;
         loop {
             match event_rx.try_recv() {
-                Ok(AppEvent::DiarizationComplete { meeting_id: mid, speaker_count }) => {
+                Ok(AppEvent::DiarizationComplete {
+                    meeting_id: mid,
+                    speaker_count,
+                }) => {
                     assert_eq!(mid, meeting_id);
                     assert_eq!(speaker_count, 2);
                     got = true;
@@ -731,29 +805,37 @@ mod diarization {
         // segment overlaps both ≥ 30%, so `overlay_speakers` flags it mixed; the
         // interior cut is at 2000 ms. First-seen order 5→A, 9→B.
         let turns = vec![
-            SpeakerTurn { start_ms: 0, end_ms: 2_000, cluster: 5 },
-            SpeakerTurn { start_ms: 2_000, end_ms: 6_000, cluster: 9 },
+            SpeakerTurn {
+                start_ms: 0,
+                end_ms: 2_000,
+                cluster: 5,
+            },
+            SpeakerTurn {
+                start_ms: 2_000,
+                end_ms: 6_000,
+                cluster: 9,
+            },
         ];
 
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
         let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend { chunks: chunks.clone() });
-        orch.rediarize_with_split_inputs(
-            &index,
-            meeting_id,
-            turns,
-            Some(backend),
-            split_config(),
-        )
-        .await
-        .expect("split must succeed");
+        let backend = Box::new(RecordingStubBackend {
+            chunks: chunks.clone(),
+        });
+        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
+            .await
+            .expect("split must succeed");
 
         // The mixed segment splits into A then B; the trailing solo-B row stays
         // separate (gap > MERGE_GAP_MS) → three rows A, B, B.
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
-        assert_eq!(after.len(), 3, "mixed segment splits; trailing solo-B is kept");
+        assert_eq!(
+            after.len(),
+            3,
+            "mixed segment splits; trailing solo-B is kept"
+        );
         assert_eq!(after[0].speaker_id.as_deref(), Some("A"));
         assert_eq!(after[1].speaker_id.as_deref(), Some("B"));
         assert_eq!(after[2].speaker_id.as_deref(), Some("B"));
@@ -795,13 +877,24 @@ mod diarization {
         // otherwise the segment is never flagged mixed and never reaches the
         // keep-whole branch.
         let samples = two_speaker_pcm(2_000, 6_000);
-        let segs = vec![qwen_seg(0, 4_000, "alpha beta"), qwen_seg(5_600, 6_000, "tail")];
+        let segs = vec![
+            qwen_seg(0, 4_000, "alpha beta"),
+            qwen_seg(5_600, 6_000, "tail"),
+        ];
         let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
         let meeting_dir = root.join(meeting_id.0.to_string());
 
         let turns = vec![
-            SpeakerTurn { start_ms: 0, end_ms: 2_000, cluster: 5 },
-            SpeakerTurn { start_ms: 2_000, end_ms: 6_000, cluster: 9 },
+            SpeakerTurn {
+                start_ms: 0,
+                end_ms: 2_000,
+                cluster: 5,
+            },
+            SpeakerTurn {
+                start_ms: 2_000,
+                end_ms: 6_000,
+                cluster: 9,
+            },
         ];
 
         let index = MeetingIndex::open(":memory:").await.expect("open index");
@@ -837,29 +930,36 @@ mod diarization {
         // genuinely flagged mixed and reaches the split branch (where snap then
         // abandons it).
         let samples = vec![0.5f32; 16_000 * 6];
-        let segs = vec![qwen_seg(0, 4_000, "alpha beta"), qwen_seg(5_600, 6_000, "tail")];
+        let segs = vec![
+            qwen_seg(0, 4_000, "alpha beta"),
+            qwen_seg(5_600, 6_000, "tail"),
+        ];
         let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
         let meeting_dir = root.join(meeting_id.0.to_string());
 
         let turns = vec![
-            SpeakerTurn { start_ms: 0, end_ms: 2_000, cluster: 5 },
-            SpeakerTurn { start_ms: 2_000, end_ms: 6_000, cluster: 9 },
+            SpeakerTurn {
+                start_ms: 0,
+                end_ms: 2_000,
+                cluster: 5,
+            },
+            SpeakerTurn {
+                start_ms: 2_000,
+                end_ms: 6_000,
+                cluster: 9,
+            },
         ];
 
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
         let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend { chunks: chunks.clone() });
-        orch.rediarize_with_split_inputs(
-            &index,
-            meeting_id,
-            turns,
-            Some(backend),
-            split_config(),
-        )
-        .await
-        .expect("keep-whole must succeed");
+        let backend = Box::new(RecordingStubBackend {
+            chunks: chunks.clone(),
+        });
+        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
+            .await
+            .expect("keep-whole must succeed");
 
         // snap None at the interior cut abandons the split BEFORE any re-ASR; the
         // mixed [0,4000) stays whole + flagged, the trailing solo-B is its own row.
@@ -904,24 +1004,28 @@ mod diarization {
 
         // Cluster 5 (→A) spans [0, 4000); cluster 9 (→B) spans [4000, 8000).
         let turns = vec![
-            SpeakerTurn { start_ms: 0, end_ms: 4_000, cluster: 5 },
-            SpeakerTurn { start_ms: 4_000, end_ms: 8_000, cluster: 9 },
+            SpeakerTurn {
+                start_ms: 0,
+                end_ms: 4_000,
+                cluster: 5,
+            },
+            SpeakerTurn {
+                start_ms: 4_000,
+                end_ms: 8_000,
+                cluster: 9,
+            },
         ];
 
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
         let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend { chunks: chunks.clone() });
-        orch.rediarize_with_split_inputs(
-            &index,
-            meeting_id,
-            turns,
-            Some(backend),
-            split_config(),
-        )
-        .await
-        .expect("split + merge must succeed");
+        let backend = Box::new(RecordingStubBackend {
+            chunks: chunks.clone(),
+        });
+        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
+            .await
+            .expect("split + merge must succeed");
 
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
         // Rows: A (leading A folded into the split's leading A) | B (split's
@@ -997,7 +1101,10 @@ mod diarization {
         let meta = orch.stop().await.expect("stop");
 
         // The toggle is surfaced for ipc, but stop() itself does not diarize.
-        assert!(orch.diarization_enabled(), "accessor reflects the enabled toggle");
+        assert!(
+            orch.diarization_enabled(),
+            "accessor reflects the enabled toggle"
+        );
         assert_eq!(
             meta.speaker_count, 0,
             "stop() returns un-diarized regardless of the toggle (diarization is decoupled)"
@@ -1167,7 +1274,10 @@ mod diarization {
 
         // Returned meta carries no speaker labels.
         assert_eq!(meta.speaker_count, 0, "toggle-OFF stop must not diarize");
-        assert!(meta.diarizer.is_none(), "toggle-OFF stop must not set diarizer");
+        assert!(
+            meta.diarizer.is_none(),
+            "toggle-OFF stop must not set diarizer"
+        );
 
         // On-disk transcript (if any) has no speaker_ids.
         let meeting_dir = dir.path().join(meeting_id.0.to_string());

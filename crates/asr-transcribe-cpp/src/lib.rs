@@ -474,6 +474,8 @@ pub struct QwenConfig {
     pub backend: Backend,
     /// CPU threads for operations that stay on CPU; 0 = library default.
     pub n_threads: i32,
+    /// Source language name or code; empty / "auto" keeps language detection.
+    pub language: Option<String>,
 }
 
 impl QwenConfig {
@@ -483,6 +485,7 @@ impl QwenConfig {
             model_id: model_id.into(),
             backend: Backend::Auto,
             n_threads: 0,
+            language: None,
         }
     }
 }
@@ -492,6 +495,7 @@ impl QwenConfig {
 pub struct QwenBackend {
     session: Session,
     model_id: String,
+    run_options: RunOptions,
 }
 
 impl QwenBackend {
@@ -527,6 +531,15 @@ impl QwenBackend {
         Ok(Self {
             session,
             model_id: config.model_id,
+            run_options: RunOptions {
+                language: config
+                    .language
+                    .as_deref()
+                    .and_then(minutist_common::asr_language_code)
+                    .map(str::to_owned),
+                timestamps: TimestampKind::None,
+                ..Default::default()
+            },
         })
     }
 }
@@ -537,16 +550,7 @@ impl AsrBackend for QwenBackend {
             return Ok(vec![]);
         }
 
-        // Qwen3-ASR's transcribe.cpp model supports auto-detection only.
-        run_chunk(
-            &self.model_id,
-            &mut self.session,
-            chunk,
-            &RunOptions {
-                timestamps: TimestampKind::None,
-                ..Default::default()
-            },
-        )
+        run_chunk(&self.model_id, &mut self.session, chunk, &self.run_options)
     }
 }
 
@@ -995,10 +999,11 @@ mod tests {
 
     fn gated_qwen() -> Option<QwenBackend> {
         let model_path = std::env::var("MINUTIST_TC_QWEN_PATH").ok()?;
-        Some(
-            QwenBackend::new(QwenConfig::new(model_path, "qwen3-asr-0.6b-q8_0"))
-                .expect("Qwen model must load from MINUTIST_TC_QWEN_PATH"),
-        )
+        Some({
+            let mut config = QwenConfig::new(model_path, "qwen-fixture");
+            config.language = Some("English".into());
+            QwenBackend::new(config).expect("Qwen model must load from MINUTIST_TC_QWEN_PATH")
+        })
     }
 
     #[test]

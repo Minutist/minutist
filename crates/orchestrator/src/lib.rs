@@ -253,17 +253,13 @@ pub struct Orchestrator {
     /// re-transcribe of the complete `audio.opus`.
     last_transcript_incomplete: Arc<AtomicBool>,
     /// Process-held prewarmed ASR backend (live-test UX T2). [`Self::prewarm_asr`]
-    /// resolves the routed engine and loads the backend on `spawn_blocking`,
-    /// storing the `(engine, backend)` pair here so the FIRST `start()` hands it
-    /// to the runner instead of paying the cold ~29 s model load at record time.
-    /// `start()` takes it (leaving `None`) only when the cached engine matches the
-    /// session's engine; a mismatch (the user changed the transcription language)
-    /// or an empty cache falls back to the existing lazy worker-init path, so the
-    /// lazy path is never regressed. A `std::sync::Mutex` because the held value
-    /// (`Box<dyn AsrBackend + Send>`) is `Send` but not `Sync`, and every access
-    /// is a brief, non-awaiting take/insert.
+    /// loads a backend on `spawn_blocking` and stores its inference configuration
+    /// alongside it. `start()` takes it only when model, language and placement
+    /// match, otherwise it uses the lazy worker-init path. The synchronous mutex
+    /// protects the `Send` but not `Sync` backend during brief take/insert access.
     #[allow(clippy::type_complexity)]
-    prewarmed_asr: Arc<StdMutex<Option<(AsrEngine, Box<dyn AsrBackend + Send>)>>>,
+    prewarmed_asr:
+        Arc<parking_lot::Mutex<Option<(runner::ResolvedAsrConfig, Box<dyn AsrBackend + Send>)>>>,
     /// Single-entry decoded-PCM cache for the transcript "play segment" /
     /// re-listen path ([`Self::extract_segment_wav`]). Holds the most-recently-
     /// played meeting's pause-INCLUDING f32 PCM **plus its pause-excluding
@@ -349,7 +345,7 @@ impl Orchestrator {
             }),
             event_tx,
             last_transcript_incomplete: Arc::new(AtomicBool::new(false)),
-            prewarmed_asr: Arc::new(StdMutex::new(None)),
+            prewarmed_asr: Arc::new(parking_lot::Mutex::new(None)),
             relisten_pcm_cache: StdMutex::new(None),
             relisten_decode_sem: Semaphore::new(RELISTEN_DECODE_CONCURRENCY),
         }
@@ -396,13 +392,11 @@ impl Orchestrator {
     /// Resolves the engine from `settings.transcription_language` (+ the GPU-model
     /// opt-in) exactly as `start()` does, then — when the routed (or a fallback)
     /// model is locally `Available` — builds the backend on `spawn_blocking` (the
-    /// heavy GGUF / sherpa load is synchronous) and stores the `(engine, backend)`
-    /// pair. `start()` consumes it when its engine matches; otherwise it falls
-    /// back to the existing lazy worker-init path, so the lazy path is never
-    /// regressed.
+    /// heavy GGUF load is synchronous) and stores its resolved configuration.
+    /// `start()` consumes it only when the inference configuration matches.
     ///
     /// **Idempotent + non-blocking-at-start.** Calling it again for an
-    /// already-cached engine is a no-op; if the model is not downloaded it warms
+    /// already-cached configuration is a no-op; if the model is not downloaded it warms
     /// nothing and returns `Ok(())` (no download, no block — the prewarm must
     /// never stall a fresh install). Wired from `app-main`'s `setup` after the
     /// event bus is up. A build failure is logged and swallowed (the lazy path
@@ -415,10 +409,14 @@ impl Orchestrator {
     /// Qwen's ISO language hint together so live and offline paths cannot apply
     /// different routing policy.
     fn asr_config(&self) -> runner::ResolvedAsrConfig {
+        self.asr_config_for_language(None)
+    }
+
+    fn asr_config_for_language(&self, language: Option<&str>) -> runner::ResolvedAsrConfig {
         let settings = self.settings.current();
         let (probe, plan) = minutist_common::probe_and_resolve_gpu_plan(settings.gpu_acceleration);
         runner::resolve_asr_config(
-            &settings.transcription_language,
+            language.unwrap_or(&settings.transcription_language),
             settings.asr_model_selection,
             settings.gpu_acceleration,
             probe.is_some(),
@@ -437,16 +435,18 @@ impl Orchestrator {
             self.spawn_asr_model_prefetch(engine);
         }
 
-        // Idempotent: skip if we already hold a backend for this engine.
+        // Reuse only when language, model selection and placement still match.
         {
-            let guard = self.prewarmed_asr.lock().expect("prewarm mutex poisoned");
+            let mut guard = self.prewarmed_asr.lock();
             if guard
                 .as_ref()
-                .map(|(cached, _)| *cached == engine)
+                .map(|(cached, _)| cached == &asr_config)
                 .unwrap_or(false)
             {
                 return;
             }
+            // Release stale model memory before loading the replacement.
+            guard.take();
         }
 
         let registry = Arc::clone(&self.model_registry);
@@ -455,7 +455,7 @@ impl Orchestrator {
         // Drive the async `init_asr_backend` on a current-thread runtime inside
         // the blocking closure, exactly as the re-transcribe path does.
         let built = tokio::task::spawn_blocking(
-            move || -> Option<(AsrEngine, Box<dyn AsrBackend + Send>)> {
+            move || -> Option<(runner::ResolvedAsrConfig, Box<dyn AsrBackend + Send>)> {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -467,9 +467,10 @@ impl Orchestrator {
                     }
                 };
                 match rt.block_on(runner::build_asr_backend_for_retranscribe(
-                    &registry, asr_config,
+                    &registry,
+                    asr_config.clone(),
                 )) {
-                    Ok(Some(backend)) => Some((engine, backend)),
+                    Ok(Some(backend)) => Some((asr_config, backend)),
                     Ok(None) => {
                         tracing::info!(
                             target: "orchestrator",
@@ -488,7 +489,7 @@ impl Orchestrator {
 
         match built {
             Ok(Some(pair)) => {
-                let mut guard = self.prewarmed_asr.lock().expect("prewarm mutex poisoned");
+                let mut guard = self.prewarmed_asr.lock();
                 *guard = Some(pair);
                 tracing::info!(target: "orchestrator", "ASR backend prewarmed");
             }
@@ -535,21 +536,16 @@ impl Orchestrator {
         });
     }
 
-    /// Take the prewarmed backend if it matches `engine` (live-test UX T2).
-    ///
-    /// Returns the held backend (leaving the cache empty) only on an engine
-    /// match; a mismatch leaves the cached backend in place for a later matching
-    /// `start()` and returns `None` so the caller uses the lazy path.
-    fn take_prewarmed_asr(&self, engine: AsrEngine) -> Option<Box<dyn AsrBackend + Send>> {
-        let mut guard = self.prewarmed_asr.lock().expect("prewarm mutex poisoned");
+    /// Take a backend only when the recording's full inference config matches.
+    /// A mismatch drops stale model memory before the lazy build path.
+    fn take_prewarmed_asr(
+        &self,
+        config: &runner::ResolvedAsrConfig,
+    ) -> Option<Box<dyn AsrBackend + Send>> {
+        let mut guard = self.prewarmed_asr.lock();
         match guard.take() {
-            Some((cached_engine, backend)) if cached_engine == engine => Some(backend),
-            // Mismatch: put it back; a later start() for that engine can use it.
-            Some(pair) => {
-                *guard = Some(pair);
-                None
-            }
-            None => None,
+            Some((cached_config, backend)) if &cached_config == config => Some(backend),
+            _ => None,
         }
     }
 
@@ -679,9 +675,9 @@ impl Orchestrator {
             .await;
 
         // Live-test UX T2: hand the runner the prewarmed backend if one was
-        // warmed for this session's engine; else `None` → the worker lazy-inits
+        // warmed for this session's inference config; else the worker lazy-inits
         // it on the first flush (the pre-existing path, never regressed).
-        let prewarmed_backend = self.take_prewarmed_asr(engine);
+        let prewarmed_backend = self.take_prewarmed_asr(&asr_config);
         if prewarmed_backend.is_some() {
             tracing::info!(
                 target: "orchestrator",
@@ -1957,7 +1953,7 @@ impl Orchestrator {
         meeting_id: MeetingId,
         start_ms: u64,
         end_ms: u64,
-        _language: Option<String>,
+        language: Option<String>,
     ) -> AppResult<Vec<Segment>> {
         if end_ms <= start_ms {
             return Err(AppError::InvalidInput {
@@ -1986,10 +1982,8 @@ impl Orchestrator {
             });
         }
 
-        // Resolve the same model and placement policy as live recording before
-        // entering the blocking closure. Qwen3-ASR through transcribe.cpp
-        // auto-detects language, so relisten has no model-level hint override.
-        let asr_config = self.asr_config();
+        // An explicit per-call language overrides Settings, including "auto".
+        let asr_config = self.asr_config_for_language(language.as_deref());
         let missing_model_id = runner::engine_model(asr_config.engine).id.0.as_str();
         let registry = Arc::clone(&self.model_registry);
 

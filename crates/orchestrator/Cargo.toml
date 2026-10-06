@@ -39,6 +39,7 @@ tracing = { workspace = true }
 # Both optional, enabled only by `test-source` (see [features]).
 hound = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+parking_lot = "0.12"
 
 [dev-dependencies]
 # Self-dependency with `test-source` on so `cargo test -p orchestrator` builds

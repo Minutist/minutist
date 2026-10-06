@@ -7,12 +7,13 @@ use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig, QwenBackend, 
 
 /// Fully resolved ASR configuration shared by every live and offline entry
 /// point. `Auto` alone may fall back to another available model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedAsrConfig {
     pub(crate) engine: AsrEngine,
     qwen_backend: Backend,
     parakeet_backend: Backend,
     pub(crate) allow_fallback: bool,
+    pub(crate) language: Option<String>,
 }
 
 impl ResolvedAsrConfig {
@@ -56,6 +57,7 @@ pub(crate) fn resolve_asr_config(
         engine,
         qwen_backend,
         parakeet_backend,
+        language: minutist_common::asr_language_code(transcription_language).map(str::to_owned),
         allow_fallback: model_selection == AsrModelSelection::Auto,
     }
 }
@@ -403,6 +405,7 @@ pub(super) async fn init_asr_backend(
         AsrEngine::Qwen06B | AsrEngine::Qwen17B => {
             let mut config = QwenConfig::new(model_path, model_id.0.clone());
             config.backend = backend;
+            config.language = asr_config.language;
             let backend = QwenBackend::new(config)?;
             tracing::info!(
                 target: "orchestrator",

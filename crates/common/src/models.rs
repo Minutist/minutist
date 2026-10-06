@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -9,10 +9,11 @@ use crate::{AppError, AppResult, ModelId, ModelManifestEntry, ModelPurpose};
 #[derive(Deserialize)]
 struct Catalogue {
     version: u32,
+    asr_languages: HashMap<String, String>,
     models: Vec<ModelManifestEntry>,
 }
 
-static BUNDLED_MODELS: LazyLock<Vec<ModelManifestEntry>> = LazyLock::new(|| {
+static BUNDLED_MODELS: LazyLock<Catalogue> = LazyLock::new(|| {
     let catalogue: Catalogue =
         serde_json::from_slice(include_bytes!("../../../resources/models.json"))
             .expect("bundled model catalogue must be valid JSON");
@@ -21,12 +22,29 @@ static BUNDLED_MODELS: LazyLock<Vec<ModelManifestEntry>> = LazyLock::new(|| {
         "unsupported bundled model catalogue version"
     );
     validate_model_manifest(&catalogue.models).expect("bundled model catalogue must be valid");
-    catalogue.models
+    catalogue
 });
 
 /// All bundled specifications, parsed once from the authoritative catalogue.
 pub fn bundled_models() -> &'static [ModelManifestEntry] {
-    &BUNDLED_MODELS
+    &BUNDLED_MODELS.models
+}
+
+/// Map a settings language name to its native code. Unknown explicit values are
+/// preserved so the runtime rejects them rather than silently auto-detecting.
+pub fn asr_language_code(language: &str) -> Option<&str> {
+    let language = language.trim();
+    if language.is_empty() || language.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    BUNDLED_MODELS
+        .asr_languages
+        .iter()
+        .find(|(name, code)| {
+            name.eq_ignore_ascii_case(language) || code.eq_ignore_ascii_case(language)
+        })
+        .map(|(_, code)| code.as_str())
+        .or(Some(language))
 }
 
 /// Resolve an application role to its bundled model specification.
@@ -128,5 +146,20 @@ impl ModelManifestEntry {
             model_id: self.id.0.clone(),
             context: message.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::asr_language_code;
+    #[test]
+    fn explicit_language_names_and_codes_are_normalised_without_losing_unknowns() {
+        assert_eq!(asr_language_code(" English "), Some("en"));
+        assert_eq!(asr_language_code("EN"), Some("en"));
+        assert_eq!(asr_language_code("japanese"), Some("ja"));
+        assert_eq!(asr_language_code("Cantonese"), Some("yue"));
+        assert_eq!(asr_language_code("unsupported"), Some("unsupported"));
+        assert_eq!(asr_language_code(" AUTO "), None);
+        assert_eq!(asr_language_code(" "), None);
     }
 }

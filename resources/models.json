@@ -1,5 +1,18 @@
 {
   "version": 1,
+  "asr_languages": {
+    "Chinese": "zh", "English": "en", "Cantonese": "yue",
+    "Arabic": "ar", "German": "de", "French": "fr", "Spanish": "es",
+    "Portuguese": "pt", "Indonesian": "id", "Italian": "it", "Korean": "ko",
+    "Russian": "ru", "Thai": "th", "Vietnamese": "vi", "Japanese": "ja",
+    "Turkish": "tr", "Hindi": "hi", "Malay": "ms", "Dutch": "nl",
+    "Swedish": "sv", "Danish": "da", "Finnish": "fi", "Polish": "pl",
+    "Czech": "cs", "Filipino": "fil", "Persian": "fa", "Greek": "el",
+    "Romanian": "ro", "Hungarian": "hu", "Macedonian": "mk",
+    "Bulgarian": "bg", "Croatian": "hr", "Estonian": "et", "Latvian": "lv",
+    "Lithuanian": "lt", "Maltese": "mt", "Slovak": "sk", "Slovenian": "sl",
+    "Ukrainian": "uk"
+  },
   "models": [
     {
       "id": "qwen3-asr-0.6b-q8_0",

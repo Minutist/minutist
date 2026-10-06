@@ -101,7 +101,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod models;
-pub use models::{bundled_model, bundled_models, model_for_purpose, validate_model_manifest};
+pub use models::{
+    asr_language_code, bundled_model, bundled_models, model_for_purpose, validate_model_manifest,
+};
 
 /// The process-wide shared `LlamaBackend` (feature-gated; enabled by the
 /// llama.cpp-using crates — `summariser` and `embedder` — so they share one
@@ -2093,7 +2095,7 @@ pub fn is_parakeet_language(transcription_language: &str) -> bool {
         && model_for_purpose(ModelPurpose::ParakeetTdtV3)
             .languages
             .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(lang))
+            .any(|candidate| asr_language_code(candidate) == asr_language_code(lang))
 }
 
 /// Synchronous summariser. Implementations live in `summariser`

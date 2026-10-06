@@ -388,10 +388,13 @@ pipeline keeps bounded batches for transcript latency and predictable memory.
 caller receives `AppError::InvalidInput` rather than a truncated transcript.
 Silence preservation below remains mandatory.
 
-Residual: very short / low-content segments (breaths, single fillers) can still
-misfire — e.g. a spurious language switch (Qwen3-ASR auto-detects language per
-call and has no hint). A prompt-level language hint is the planned mitigation
-(tracked separately), not a chunk-sizing concern.
+Very short / low-content segments (breaths, single fillers) can still misfire.
+For Qwen, an explicit transcription language forces the official assistant prefix
+`language {Name}<asr_text>` on every decode. The shared catalogue maps settings
+names to native BCP-47 codes (`English` → `en`); `auto` / empty leaves detection
+enabled. This applies to live transcription, offline reprocessing and re-listen /
+speaker-boundary re-ASR. Re-listen's explicit language overrides Settings, including
+`auto`. Unsupported explicit languages are not silently dropped.
 
 **Preserve original-timeline silences.** Concatenating VAD-trimmed utterances
 back-to-back can cause greedy-decode loops after the first few words.
@@ -800,11 +803,12 @@ the live transcript fall behind (forcing the post-stop re-transcribe). To remove
 that cold path the orchestrator exposes `prewarm_asr()`: it resolves the engine
 from `settings.transcription_language` (+ the GPU-model opt-in) exactly as
 `start()` does, builds the backend on `spawn_blocking`, and holds the
-`(engine, backend)` pair in a process cache (`Mutex<Option<(AsrEngine, Box<dyn
-AsrBackend + Send>)>>`). The first `start()` whose engine matches **takes** the
-cached backend and hands it to the runner as the prebuilt backend; a mismatch
-(the user changed the language) or an empty cache falls back to the existing lazy
-worker-init path, which is never regressed. Prewarm is **idempotent** and
+backend together with its resolved inference configuration in a process cache.
+The first `start()` whose model, language and placement match **takes** that
+backend and hands it to the runner; a mismatch or empty cache uses lazy worker
+initialisation, dropping stale model memory before loading a replacement. This
+prevents a language change from reusing the old Qwen hint even when the model tier
+is unchanged. Prewarm is **idempotent** and
 **non-blocking-at-start** (no download — a not-yet-downloaded model warms
 nothing) and **best-effort** (a build failure is logged and swallowed). It is
 triggered twice for redundancy: once from `app-main`'s `setup` (via

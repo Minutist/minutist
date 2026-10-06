@@ -510,7 +510,7 @@ impl Orchestrator {
     /// remains the safety net for the current call, and the next
     /// `prewarm_asr` retries the fetch.
     fn spawn_asr_model_prefetch(&self, engine: AsrEngine) {
-        let model_id = ModelId::from(runner::engine_model_id(engine));
+        let model_id = runner::engine_model(engine).id.clone();
         let already_available = {
             use minutist_common::ModelStatusState;
             self.model_registry
@@ -1206,7 +1206,7 @@ impl Orchestrator {
         // re-transcription uses the same model selection and placement policy as
         // live recording.
         let asr_config = self.asr_config();
-        let missing_model_id = runner::engine_model_id(asr_config.engine);
+        let missing_model_id = runner::engine_model(asr_config.engine).id.0.as_str();
 
         // Bound the (uninterruptible) offline ASR run with a length-relative
         // timeout sized for ASR (slower than diarization), mirroring the
@@ -1388,7 +1388,12 @@ impl Orchestrator {
         // Resolve the embedding model path synchronously (no download — must be
         // Available for the offline diarizer to have run at all). Mirrors the
         // `build_online_diarizer` local-only resolve.
-        let emb_id = minutist_common::ModelId::from(runner::DIARIZE_EMB_MODEL_ID);
+        let emb_id = minutist_common::ModelId::from(
+            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+                .id
+                .0
+                .as_str(),
+        );
         let emb_dir_opt = {
             use minutist_common::ModelStatusState;
             registry
@@ -1415,7 +1420,12 @@ impl Orchestrator {
 
         let label_clone = label.clone();
         let name_clone = name.clone();
-        let model_id_str = runner::DIARIZE_EMB_MODEL_ID.to_string();
+        let model_id_str =
+            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+                .id
+                .0
+                .as_str()
+                .to_string();
 
         // The heavy work (read PCM + transcript, extract embeddings) runs on
         // spawn_blocking. The store async operations are awaited afterwards.
@@ -1423,11 +1433,10 @@ impl Orchestrator {
         // as the contribution weight when refining an existing identity.
         let centroid_result = tokio::task::spawn_blocking(
             move || -> AppResult<Option<(diarizer::Voiceprint, u64)>> {
-                use runner::find_file_in_dir;
-
-                let emb_onnx = find_file_in_dir(std::path::Path::new(&emb_dir), |name| {
-                    name.ends_with(".onnx")
-                })?;
+                let emb_onnx = runner::diarizer_weights(
+                    registry.model_entry(&emb_id)?,
+                    std::path::Path::new(&emb_dir),
+                )?;
 
                 let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
 
@@ -1981,7 +1990,7 @@ impl Orchestrator {
         // entering the blocking closure. Qwen3-ASR through transcribe.cpp
         // auto-detects language, so relisten has no model-level hint override.
         let asr_config = self.asr_config();
-        let missing_model_id = runner::engine_model_id(asr_config.engine);
+        let missing_model_id = runner::engine_model(asr_config.engine).id.0.as_str();
         let registry = Arc::clone(&self.model_registry);
 
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
@@ -2336,9 +2345,11 @@ impl Orchestrator {
         meeting_id: MeetingId,
     ) -> Option<diarizer::VoiceprintExtractor> {
         use minutist_common::ModelStatusState;
-        use runner::{find_file_in_dir, DIARIZE_EMB_MODEL_ID};
 
-        let emb_id = minutist_common::ModelId::from(DIARIZE_EMB_MODEL_ID);
+        let emb_id =
+            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+                .id
+                .clone();
         let registry = Arc::clone(&self.model_registry);
 
         let emb_onnx_opt: Option<std::path::PathBuf> =
@@ -2352,9 +2363,10 @@ impl Orchestrator {
                         _ => None,
                     });
                 let local_dir = local_dir?;
-                find_file_in_dir(std::path::Path::new(&local_dir), |name| {
-                    name.ends_with(".onnx")
-                })
+                runner::diarizer_weights(
+                    registry.model_entry(&emb_id).ok()?,
+                    std::path::Path::new(&local_dir),
+                )
                 .ok()
             })
             .await
@@ -2774,7 +2786,12 @@ impl Orchestrator {
         store: &persistence::VoiceprintStore,
     ) -> AppResult<()> {
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-        let model_id = runner::DIARIZE_EMB_MODEL_ID.to_string();
+        let model_id =
+            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+                .id
+                .0
+                .as_str()
+                .to_string();
 
         // Read the fresh transcript to know which labels exist.
         let meeting_dir_r = meeting_dir.clone();
@@ -2890,7 +2907,12 @@ impl Orchestrator {
 
         // Resolve the embedding model path; skip if not locally available.
         let registry = Arc::clone(&self.model_registry);
-        let emb_id = minutist_common::ModelId::from(runner::DIARIZE_EMB_MODEL_ID);
+        let emb_id = minutist_common::ModelId::from(
+            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+                .id
+                .0
+                .as_str(),
+        );
         let emb_dir_opt = {
             use minutist_common::ModelStatusState;
             registry
@@ -2921,11 +2943,10 @@ impl Orchestrator {
         // Extract a centroid for every label on spawn_blocking.
         let query_clusters: Vec<QueryCluster> =
             tokio::task::spawn_blocking(move || -> AppResult<Vec<QueryCluster>> {
-                use runner::find_file_in_dir;
-
-                let emb_onnx = find_file_in_dir(std::path::Path::new(&emb_dir), |name| {
-                    name.ends_with(".onnx")
-                })?;
+                let emb_onnx = runner::diarizer_weights(
+                    registry.model_entry(&emb_id)?,
+                    std::path::Path::new(&emb_dir),
+                )?;
                 let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
                 let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?;
                 // ONE pause scan for the whole meeting (B2), shared across every label.
@@ -3226,7 +3247,12 @@ impl Orchestrator {
 
         // Resolve the embedding model path; skip gracefully if absent.
         let registry = Arc::clone(&self.model_registry);
-        let emb_id = minutist_common::ModelId::from(runner::DIARIZE_EMB_MODEL_ID);
+        let emb_id = minutist_common::ModelId::from(
+            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+                .id
+                .0
+                .as_str(),
+        );
         let emb_dir_opt = {
             use minutist_common::ModelStatusState;
             registry
@@ -3256,13 +3282,9 @@ impl Orchestrator {
         let new_segments_owned = new_segments.to_vec();
 
         let result = tokio::task::spawn_blocking(move || -> AppResult<std::collections::BTreeMap<String, String>> {
-            use runner::find_file_in_dir;
             use minutist_common::VoiceprintIdentityId;
 
-            let emb_onnx = find_file_in_dir(
-                std::path::Path::new(&emb_dir),
-                |name| name.ends_with(".onnx"),
-            )?;
+            let emb_onnx = runner::diarizer_weights(registry.model_entry(&emb_id)?, std::path::Path::new(&emb_dir))?;
             let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
             let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?;
             // ONE pause scan for the whole meeting (B2), shared across both loops
@@ -3297,7 +3319,7 @@ impl Orchestrator {
                             embedding: vp.vector,
                             dim,
                             sample_count: window_count,
-                            model_id: runner::DIARIZE_EMB_MODEL_ID.to_string(),
+                            model_id: minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding).id.0.as_str().to_string(),
                             condition_label: None,
                         });
                     }
@@ -3584,9 +3606,21 @@ fn relisten_timeout(window_ms: u64) -> Duration {
 /// `MeetingMeta.diarizer` field). The `version` mirrors the manifest id.
 fn diarizer_descriptor() -> ModelDescriptor {
     ModelDescriptor {
-        name: runner::DIARIZE_SEG_MODEL_ID.to_string(),
+        name: minutist_common::model_for_purpose(
+            minutist_common::ModelPurpose::DiarizeSegmentation,
+        )
+        .id
+        .0
+        .as_str()
+        .to_string(),
         quantisation: None,
-        version: runner::DIARIZE_SEG_MODEL_ID.to_string(),
+        version: minutist_common::model_for_purpose(
+            minutist_common::ModelPurpose::DiarizeSegmentation,
+        )
+        .id
+        .0
+        .as_str()
+        .to_string(),
     }
 }
 
@@ -3604,7 +3638,15 @@ async fn load_voiceprint_gallery(
     let Some(store) = store else {
         return Vec::new();
     };
-    match store.all(runner::DIARIZE_EMB_MODEL_ID).await {
+    match store
+        .all(
+            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+                .id
+                .0
+                .as_str(),
+        )
+        .await
+    {
         Ok(gallery) => gallery,
         Err(e) => {
             tracing::warn!(

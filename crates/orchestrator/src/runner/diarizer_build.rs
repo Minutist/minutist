@@ -1,22 +1,28 @@
 //! Construction of the offline (on-stop / re-diarize) and live (Phase B) diarizer instances from the model registry.
 
 use super::*;
-
-
-/// Manifest id of the bundled segmentation model (pyannote/segmentation-3.0,
-/// MIT). See `resources/models.json` and `architecture/components.md` —
-/// `diarizer`.
-pub(crate) const DIARIZE_SEG_MODEL_ID: &str = "pyannote-segmentation-3-0";
-/// Manifest id of the bundled speaker-embedding model (3D-Speaker CAM++ zh-cn
-/// 16k-common, Apache-2.0).
-pub(crate) const DIARIZE_EMB_MODEL_ID: &str = "3dspeaker-campplus-zh-en-advanced";
+/// Resolve only weights declared for the sherpa-onnx runtime.
+pub(crate) fn diarizer_weights(
+    entry: &minutist_common::ModelManifestEntry,
+    dir: &std::path::Path,
+) -> AppResult<std::path::PathBuf> {
+    if entry.runtime.as_ref().map(|runtime| runtime.format)
+        != Some(minutist_common::ModelFormat::SherpaOnnx)
+    {
+        return Err(AppError::ModelLoad {
+            model_id: entry.id.0.clone(),
+            context: "diarization requires declared sherpa_onnx runtime".into(),
+        });
+    }
+    entry.weights_path(dir)
+}
 
 /// Lazily build the production `SherpaDiarizer`, mirroring
 /// [`build_asr_backend_for_retranscribe`].
 ///
 /// Resolves both diarize model directories via `ModelRegistry::ensure`
-/// (downloading + hash-verifying when absent), locates the single `.onnx` file
-/// in each directory, and opens a `SherpaDiarizer` over the
+/// (downloading + hash-verifying when absent), resolves their declared weights,
+/// and opens a `SherpaDiarizer` over the
 /// `(segmentation, embedding)` pair with `DiarizerConfig::default()`.
 ///
 /// Unlike the ASR runtime, the model directories are *ensured* (not merely
@@ -28,14 +34,20 @@ pub(crate) const DIARIZE_EMB_MODEL_ID: &str = "3dspeaker-campplus-zh-en-advanced
 pub(crate) async fn build_diarizer(
     model_registry: &ModelRegistry,
 ) -> AppResult<diarizer::SherpaDiarizer> {
-    let seg_id = ModelId::from(DIARIZE_SEG_MODEL_ID);
-    let emb_id = ModelId::from(DIARIZE_EMB_MODEL_ID);
+    let seg_id =
+        minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeSegmentation)
+            .id
+            .clone();
+    let emb_id =
+        minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+            .id
+            .clone();
 
     let seg_dir = model_registry.ensure(&seg_id).await?;
     let emb_dir = model_registry.ensure(&emb_id).await?;
 
-    let seg_onnx = find_file_in_dir(&seg_dir, |name| name.ends_with(".onnx"))?;
-    let emb_onnx = find_file_in_dir(&emb_dir, |name| name.ends_with(".onnx"))?;
+    let seg_onnx = diarizer_weights(model_registry.model_entry(&seg_id)?, &seg_dir)?;
+    let emb_onnx = diarizer_weights(model_registry.model_entry(&emb_id)?, &emb_dir)?;
 
     let diarizer =
         diarizer::SherpaDiarizer::open(&seg_onnx, &emb_onnx, diarizer::DiarizerConfig::default())?;
@@ -72,10 +84,11 @@ pub(crate) async fn build_diarizer(
 /// `EmbeddingExtractor::new` load inside `open` is the caller's responsibility to
 /// run off the async executor (the start path drives it on `spawn_blocking`,
 /// mirroring the on-stop diarizer build).
-pub(crate) fn build_online_diarizer(
-    model_registry: &ModelRegistry,
-) -> Option<Arc<OnlineDiarizer>> {
-    let emb_id = ModelId::from(DIARIZE_EMB_MODEL_ID);
+pub(crate) fn build_online_diarizer(model_registry: &ModelRegistry) -> Option<Arc<OnlineDiarizer>> {
+    let emb_id =
+        minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
+            .id
+            .clone();
 
     // Local-only resolve: the embedding model must already be `Available`.
     let local_dir = model_registry
@@ -98,9 +111,10 @@ pub(crate) fn build_online_diarizer(
         }
     };
 
-    let emb_onnx = match find_file_in_dir(std::path::Path::new(&local_dir), |name| {
-        name.ends_with(".onnx")
-    }) {
+    let emb_onnx = match model_registry
+        .model_entry(&emb_id)
+        .and_then(|entry| diarizer_weights(entry, std::path::Path::new(&local_dir)))
+    {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(

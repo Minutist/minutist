@@ -56,13 +56,14 @@ pub(crate) async fn ensure_summariser(
             let settings = settings.current();
             let model_id = commands::resolve_llm_model_id(&settings);
             let model_dir = orchestrator.ensure_model_path(&model_id).await?;
+            let entry = minutist_common::bundled_model(&model_id)?;
             // VRAM-aware plan: the summariser's GPU decision is `plan.summariser_gpu`
             // (the summariser is budgeted FIRST). See `architecture/cross-cutting.md`
             // — "GPU portability".
             let plan = minutist_common::probe_and_resolve_gpu_plan(settings.gpu_acceleration).1;
             let n_gpu_layers = commands::resolve_summariser_gpu_layers(plan.summariser_gpu);
             let summariser = tokio::task::spawn_blocking(move || {
-                commands::open_summariser_in_dir(&model_dir, n_gpu_layers)
+                commands::open_summariser_in_dir(entry, &model_dir, n_gpu_layers)
             })
             .await
             .map_err(|e| minutist_common::AppError::Internal {
@@ -93,16 +94,18 @@ pub(crate) async fn ensure_embedder(
     let handle = cell
         .get_or_try_init(|| async {
             let settings = settings.current();
-            let model_id = minutist_common::ModelId::from(commands::DEFAULT_EMBED_MODEL_ID);
-            let model_dir = orchestrator.ensure_model_path(&model_id).await?;
-            let gguf = commands::find_gguf_weights(&model_dir)?;
+            let entry =
+                minutist_common::model_for_purpose(minutist_common::ModelPurpose::DefaultEmbed);
+            commands::require_llama_runtime(entry)?;
+            let model_dir = orchestrator.ensure_model_path(&entry.id).await?;
+            let gguf = entry.weights_path(&model_dir)?;
             // The embedder is small (~600 MB); offload it whenever GPU
             // acceleration is enabled (Off forces CPU). It is not in the
             // VRAM plan (which budgets the summariser first).
             let enabled = settings.gpu_acceleration != minutist_common::GpuAcceleration::Off;
             let n_gpu_layers = commands::resolve_summariser_gpu_layers(enabled);
             let embedder = tokio::task::spawn_blocking(move || {
-                Bgem3Embedder::open(&gguf, commands::DEFAULT_EMBED_MODEL_ID, n_gpu_layers)
+                Bgem3Embedder::open(&gguf, &entry.id.0, n_gpu_layers)
             })
             .await
             .map_err(|e| minutist_common::AppError::Internal {

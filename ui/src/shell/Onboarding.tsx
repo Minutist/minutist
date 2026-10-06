@@ -24,12 +24,8 @@ import { useRecordingStore } from "../state/recording";
 import { useOnboardingStore } from "../state/onboarding";
 import { readDiarizationEnabled } from "../state/diarization-settings";
 import { readTheme } from "../state/onboarding-settings";
-import {
-  ModelDownloadCard,
-  PARAKEET_MODEL_ID,
-  ASR_MODEL_ID,
-  LLM_MODEL_ID,
-} from "./ModelDownloadStatus";
+import { ModelDownloadCard } from "./ModelDownloadStatus";
+import { modelForPurpose } from "../state/model-catalogue";
 import type { Theme } from "../ipc/bindings";
 import "./Onboarding.css";
 
@@ -57,6 +53,8 @@ function WelcomeStep() {
 }
 
 function ModelStep() {
+  const primarySpeech = modelForPurpose("parakeet_tdt_v3");
+  const otherSpeech = modelForPurpose("qwen_06b");
   return (
     <div className="onboarding__body">
       <h1 className="onboarding__title">Models</h1>
@@ -71,19 +69,19 @@ function ModelStep() {
       </p>
       <div className="onboarding__models">
         <ModelDownloadCard
-          modelId={PARAKEET_MODEL_ID}
-          hint="English & European — word-level timings"
+          modelId={primarySpeech.id}
+          hint={primarySpeech.description}
           badge="Recommended"
         />
         <ModelDownloadCard
-          modelId={ASR_MODEL_ID}
-          hint="Chinese, Japanese, Korean, Arabic & more"
+          modelId={otherSpeech.id}
+          hint={otherSpeech.description}
         />
       </div>
 
       <p className="onboarding__group-label">Summary model</p>
       <div className="onboarding__models">
-        <ModelDownloadCard modelId={LLM_MODEL_ID} />
+        <ModelDownloadCard modelId={modelForPurpose("default_llm").id} />
       </div>
     </div>
   );

@@ -87,17 +87,21 @@ async fn enrol_voiceprint_skips_when_model_absent_and_does_not_panic() {
 
     const SR: usize = 16_000;
     const SPEECH_MS: usize = 2_000; // 2 s — above the 1.0 s minimum
-    const PAUSE_MS: usize = 5_000;  // > PAUSE_MIN_MS (4 000 ms)
+    const PAUSE_MS: usize = 5_000; // > PAUSE_MIN_MS (4 000 ms)
 
     let speech_samples = SPEECH_MS * SR / 1000;
     let pause_samples = PAUSE_MS * SR / 1000;
 
     // Region A: non-zero speech-like samples.
-    let region_a: Vec<f32> = (0..speech_samples).map(|i| 0.1 * ((i as f32).sin())).collect();
+    let region_a: Vec<f32> = (0..speech_samples)
+        .map(|i| 0.1 * ((i as f32).sin()))
+        .collect();
     // Pause: exact zero (the encoder synthesises zero frames for pauses).
     let pause: Vec<f32> = vec![0.0f32; pause_samples];
     // Region B: different non-zero speech-like samples.
-    let region_b: Vec<f32> = (0..speech_samples).map(|i| 0.1 * ((i as f32 * 1.5).sin())).collect();
+    let region_b: Vec<f32> = (0..speech_samples)
+        .map(|i| 0.1 * ((i as f32 * 1.5).sin()))
+        .collect();
 
     let mut samples = Vec::with_capacity(region_a.len() + pause.len() + region_b.len());
     samples.extend_from_slice(&region_a);
@@ -194,7 +198,11 @@ async fn enrol_voiceprint_skips_when_reprocess_claim_held() {
 
     use diarizer::{DiarizerConfig, SpeakerTurn};
     let total_ms = (samples.len() as u64 * 1000) / 16_000;
-    let turns = vec![SpeakerTurn { start_ms: 0, end_ms: total_ms, cluster: 1 }];
+    let turns = vec![SpeakerTurn {
+        start_ms: 0,
+        end_ms: total_ms,
+        cluster: 1,
+    }];
     let config = DiarizerConfig {
         num_clusters: None,
         cluster_threshold: 0.75,
@@ -210,15 +218,8 @@ async fn enrol_voiceprint_skips_when_reprocess_claim_held() {
     let i1 = Arc::clone(&index);
     // Launch the claim-holder in the background.
     let reprocess_handle = tokio::spawn(async move {
-        o1.reprocess_with_inputs(
-            &i1,
-            meeting_id,
-            Box::new(SlowStub),
-            turns,
-            None,
-            config,
-        )
-        .await
+        o1.reprocess_with_inputs(&i1, meeting_id, Box::new(SlowStub), turns, None, config)
+            .await
     });
 
     // Give the claim-holder a moment to take the claim.
@@ -289,9 +290,7 @@ async fn enrol_voiceprint_creates_identity_centroid_contribution() {
     let emb_id_str = "3dspeaker-campplus-zh-en-advanced";
     let emb_id = ModelId::from(emb_id_str);
     let model_cache = root.join(".model_cache");
-    let model_dir = model_cache
-        .join("diarize")
-        .join(emb_id_str);
+    let model_dir = model_cache.join("diarize").join(emb_id_str);
     std::fs::create_dir_all(&model_dir).expect("create model dir");
 
     let onnx_filename = emb_path
@@ -308,6 +307,14 @@ async fn enrol_voiceprint_creates_identity_centroid_contribution() {
     let manifest_entry = ModelManifestEntry {
         id: emb_id.clone(),
         kind: ModelKind::Diarize,
+        purpose: None,
+        runtime: Some(minutist_common::ModelRuntime {
+            format: minutist_common::ModelFormat::SherpaOnnx,
+            weights: onnx_filename.to_string(),
+            projector: None,
+        }),
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "CAM++ zh-en test".into(),
         license: "Apache-2.0".into(),
         total_size_bytes: size,
@@ -315,8 +322,7 @@ async fn enrol_voiceprint_creates_identity_centroid_contribution() {
             filename: onnx_filename.to_string(),
             url: "file:///unused-in-test".into(),
             size,
-            sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-                .to_string(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
         }],
     };
 
@@ -333,9 +339,12 @@ async fn enrol_voiceprint_creates_identity_centroid_contribution() {
     use settings::{JsonFileStore, SettingsHandle};
     let settings_path = root.join(".test_settings.json");
     let store_s = JsonFileStore::new(settings_path);
-    let handle =
-        SettingsHandle::new(store_s).expect("test SettingsHandle");
-    let orch = Arc::new(orchestrator::Orchestrator::new(handle, root.clone(), registry));
+    let handle = SettingsHandle::new(store_s).expect("test SettingsHandle");
+    let orch = Arc::new(orchestrator::Orchestrator::new(
+        handle,
+        root.clone(),
+        registry,
+    ));
 
     // -- Build meeting --
     let samples = load_fixture_wav();
@@ -365,14 +374,21 @@ async fn enrol_voiceprint_creates_identity_centroid_contribution() {
 
     // -- Assert store has identity + centroid + contribution --
     let all = vp_store.all(emb_id_str).await.expect("store.all");
-    assert_eq!(all.len(), 1, "exactly one gallery entry should exist after enrolment");
+    assert_eq!(
+        all.len(),
+        1,
+        "exactly one gallery entry should exist after enrolment"
+    );
 
     let entry = &all[0];
     assert_eq!(
         entry.identity_id, identity_id,
         "stored identity_id must match the returned id"
     );
-    assert_eq!(entry.display_name, "Alice", "display name should be 'Alice'");
+    assert_eq!(
+        entry.display_name, "Alice",
+        "display name should be 'Alice'"
+    );
     assert_eq!(entry.model_id, emb_id_str, "model_id should match");
     assert!(!entry.embedding.is_empty(), "embedding must be non-empty");
     assert!(entry.sample_count >= 1, "sample_count must be ≥ 1");
@@ -429,6 +445,14 @@ async fn enrol_voiceprint_maps_post_pause_segment_correctly() {
     let manifest_entry = ModelManifestEntry {
         id: emb_id.clone(),
         kind: ModelKind::Diarize,
+        purpose: None,
+        runtime: Some(minutist_common::ModelRuntime {
+            format: minutist_common::ModelFormat::SherpaOnnx,
+            weights: onnx_filename.to_string(),
+            projector: None,
+        }),
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "CAM++ zh-en test".into(),
         license: "Apache-2.0".into(),
         total_size_bytes: size,
@@ -436,8 +460,7 @@ async fn enrol_voiceprint_maps_post_pause_segment_correctly() {
             filename: onnx_filename.to_string(),
             url: "file:///unused-in-test".into(),
             size,
-            sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-                .to_string(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
         }],
     };
 
@@ -451,7 +474,11 @@ async fn enrol_voiceprint_maps_post_pause_segment_correctly() {
     let settings_path = root.join(".test_settings.json");
     let store_s = JsonFileStore::new(settings_path);
     let handle = SettingsHandle::new(store_s).expect("test SettingsHandle");
-    let orch = Arc::new(orchestrator::Orchestrator::new(handle, root.clone(), registry));
+    let orch = Arc::new(orchestrator::Orchestrator::new(
+        handle,
+        root.clone(),
+        registry,
+    ));
 
     const SR: usize = 16_000;
     const SPEECH_MS: usize = 2_000;

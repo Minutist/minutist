@@ -116,7 +116,6 @@ pub(super) fn run_asr_worker(
     // missing-model error only once rather than once per flush.
     let mut unavailable_error_emitted = false;
 
-
     // Determine which backend to use: either the prebuilt one (test) or a lazy
     // production one. We use a closure-style dispatch below to avoid lifetimes
     // across the Option<Box<dyn AsrBackend>>.
@@ -208,7 +207,7 @@ pub(super) fn run_asr_worker(
                         Ok(None) => {
                             if !unavailable_error_emitted {
                                 let error = AppError::ModelLoad {
-                                    model_id: engine_model_id(asr_config.engine).into(),
+                                    model_id: engine_model(asr_config.engine).id.0.as_str().into(),
                                     context: if asr_config.allow_fallback {
                                         "no permitted Auto ASR model is downloaded".into()
                                     } else {
@@ -292,14 +291,14 @@ pub(super) fn run_asr_worker(
     }
 }
 
-
-/// Map the resolved [`AsrEngine`] to its `resources/models.json` model id.
-pub(crate) fn engine_model_id(engine: AsrEngine) -> &'static str {
-    match engine {
-        AsrEngine::ParakeetEuV3 => "parakeet-tdt-0.6b-v3-q8_0",
-        AsrEngine::Qwen06B => "qwen3-asr-0.6b-q8_0",
-        AsrEngine::Qwen17B => "qwen3-asr-1.7b-q8_0",
-    }
+/// Resolve the catalogue entry for an ASR engine.
+pub(crate) fn engine_model(engine: AsrEngine) -> &'static minutist_common::ModelManifestEntry {
+    use minutist_common::{model_for_purpose, ModelPurpose};
+    model_for_purpose(match engine {
+        AsrEngine::ParakeetEuV3 => ModelPurpose::ParakeetTdtV3,
+        AsrEngine::Qwen06B => ModelPurpose::Qwen06b,
+        AsrEngine::Qwen17B => ModelPurpose::Qwen17b,
+    })
 }
 
 /// Resolve an available engine without changing the forced-selection contract.
@@ -346,7 +345,7 @@ pub(super) async fn init_asr_backend(
     let engine = match select_available_asr_engine(
         asr_config.engine,
         asr_config.allow_fallback,
-        |candidate| is_available(&ModelId::from(engine_model_id(candidate))),
+        |candidate| is_available(&engine_model(candidate).id),
     ) {
         Some(engine) => engine,
         None => {
@@ -357,7 +356,7 @@ pub(super) async fn init_asr_backend(
             };
             tracing::debug!(
                 target: "orchestrator",
-                model = engine_model_id(asr_config.engine),
+                model = engine_model(asr_config.engine).id.0.as_str(),
                 "{message}"
             );
             return Ok(None);
@@ -367,21 +366,30 @@ pub(super) async fn init_asr_backend(
         tracing::warn!(
             target: "orchestrator",
             "Auto ASR model {} not downloaded; falling back to {}",
-            engine_model_id(asr_config.engine),
-            engine_model_id(engine)
+            engine_model(asr_config.engine).id.0,
+            engine_model(engine).id.0
         );
     }
-    let model_id = ModelId::from(engine_model_id(engine));
+    let model_id = engine_model(engine).id.clone();
 
     let model_dir = model_registry.ensure(&model_id).await.map_err(|error| {
         tracing::warn!(target: "orchestrator", "model ensure failed: {error}");
         error
     })?;
+    let entry = model_registry.model_entry(&model_id)?;
+    if entry.runtime.as_ref().map(|runtime| runtime.format)
+        != Some(minutist_common::ModelFormat::TranscribeGguf)
+    {
+        return Err(AppError::ModelLoad {
+            model_id: model_id.0.clone(),
+            context: "ASR requires declared transcribe_gguf runtime".into(),
+        });
+    }
+    let model_path = entry.weights_path(&model_dir)?;
     let backend = asr_config.backend_for(engine);
 
     match engine {
         AsrEngine::ParakeetEuV3 => {
-            let model_path = find_file_in_dir(&model_dir, |name| name.ends_with(".gguf"))?;
             let mut config = ParakeetConfig::new(model_path);
             config.backend = backend;
             let backend = ParakeetBackend::new(config)?;
@@ -393,7 +401,6 @@ pub(super) async fn init_asr_backend(
             Ok(Some(Box::new(backend)))
         }
         AsrEngine::Qwen06B | AsrEngine::Qwen17B => {
-            let model_path = find_file_in_dir(&model_dir, |name| name.ends_with(".gguf"))?;
             let mut config = QwenConfig::new(model_path, model_id.0.clone());
             config.backend = backend;
             let backend = QwenBackend::new(config)?;
@@ -603,26 +610,4 @@ pub(super) fn finalise_on_stop(
     let result = writer.finalise(unboxed.clone()).map(|_| unboxed);
     let _ = reply.send(result);
     tracing::info!(target: "orchestrator", "runner: exiting cleanly");
-}
-
-/// Find a file in `dir` matching `predicate`. Returns `AppError::Internal` if
-/// the directory cannot be read or no matching file is found.
-pub(crate) fn find_file_in_dir(
-    dir: &std::path::Path,
-    predicate: impl Fn(&str) -> bool,
-) -> AppResult<std::path::PathBuf> {
-    let entries = std::fs::read_dir(dir).map_err(|e| AppError::Internal {
-        context: format!("read_dir {}: {e}", dir.display()),
-    })?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if predicate(name) {
-                return Ok(path);
-            }
-        }
-    }
-    Err(AppError::Internal {
-        context: format!("no matching file found in {}", dir.display()),
-    })
 }

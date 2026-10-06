@@ -939,13 +939,10 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
             // UpdateProgress on the SAME bus the forwarder relays to the webview.
             let updater_event_tx = event_tx.clone();
 
-            // Construct the model registry. The manifest is bundled at compile
-            // time from resources/models.json; the cache root is the per-kind
-            // model directory under app-data (model-registry owns this dir).
+            // Use the shared catalogue for downloads and runtime model resolution.
+            // model-registry owns the per-kind cache under app-data.
             let models_root = data_roots.models;
-            let manifest =
-                model_registry::load_manifest(include_bytes!("../../resources/models.json"))
-                    .expect("bundled resources/models.json is malformed");
+            let manifest = minutist_common::bundled_models().to_vec();
             let model_registry = Arc::new(
                 model_registry::ModelRegistry::new(models_root, manifest, event_tx.clone())
                     .expect("failed to initialise model registry"),
@@ -1784,7 +1781,10 @@ fn audio_wav_response(wav: Vec<u8>, range: Option<&str>) -> tauri::http::Respons
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, "audio/wav")
                 .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{total}"),
+                )
                 .header(header::CONTENT_LENGTH, body.len().to_string())
                 // The webview fetches this clip cross-origin (custom scheme vs the
                 // app origin); allow it so Web Audio playback can read the bytes.
@@ -1865,9 +1865,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     // in the app-managed (`'static`) tray. Copy the pixels into an OWNED image.
     let icon = app
         .default_window_icon()
-        .map(|img| {
-            tauri::image::Image::new_owned(img.rgba().to_vec(), img.width(), img.height())
-        })
+        .map(|img| tauri::image::Image::new_owned(img.rgba().to_vec(), img.width(), img.height()))
         .unwrap_or_else(tray_icon);
 
     TrayIconBuilder::new()

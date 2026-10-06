@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 
 use audio_capture::{AudioFrameBatch, AudioStreams};
 use minutist_common::{AppEvent, ModelFileEntry, ModelId, ModelKind, ModelManifestEntry, Segment};
+use model_registry::ModelRegistry;
 use orchestrator::test_support::load_fixture_wav;
 use orchestrator::Orchestrator;
-use model_registry::ModelRegistry;
 use settings::{JsonFileStore, SettingsHandle};
 use tokio::sync::{broadcast, mpsc};
 
@@ -57,9 +57,8 @@ fn non_empty_env(name: &str) -> Option<String> {
 /// gated integration test.
 fn sha256_of_file(path: &Path) -> String {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path).unwrap_or_else(|e| {
-        panic!("failed to read model file {:?}: {e}", path)
-    });
+    let bytes =
+        std::fs::read(path).unwrap_or_else(|e| panic!("failed to read model file {:?}: {e}", path));
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     format!("{:x}", hasher.finalize())
@@ -75,6 +74,14 @@ fn build_manifest_entry(model_path: &Path) -> ModelManifestEntry {
     ModelManifestEntry {
         id: ModelId::from("qwen3-asr-0.6b-q8_0"),
         kind: ModelKind::Asr,
+        purpose: None,
+        runtime: Some(minutist_common::ModelRuntime {
+            format: minutist_common::ModelFormat::TranscribeGguf,
+            weights: "Qwen3-ASR-0.6B-Q8_0.gguf".into(),
+            projector: None,
+        }),
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "Qwen3-ASR 0.6B (Q8_0)".to_string(),
         license: "apache-2.0".to_string(),
         total_size_bytes: model_size,
@@ -89,9 +96,7 @@ fn build_manifest_entry(model_path: &Path) -> ModelManifestEntry {
 
 /// Populate the Qwen cache entry with a link to the real model file.
 fn symlink_model_files(cache_dir: &Path, model_path: &Path) {
-    let model_cache = cache_dir
-        .join("asr")
-        .join("qwen3-asr-0.6b-q8_0");
+    let model_cache = cache_dir.join("asr").join("qwen3-asr-0.6b-q8_0");
     std::fs::create_dir_all(&model_cache).expect("create model cache dir");
     link_or_copy(model_path, &model_cache.join("Qwen3-ASR-0.6B-Q8_0.gguf"));
 }
@@ -113,8 +118,7 @@ fn link_or_copy(src: &Path, dst: &Path) {
             return;
         }
     }
-    std::fs::copy(src, dst)
-        .unwrap_or_else(|e| panic!("link/copy {src:?} -> {dst:?}: {e}"));
+    std::fs::copy(src, dst).unwrap_or_else(|e| panic!("link/copy {src:?} -> {dst:?}: {e}"));
 }
 
 // ---------------------------------------------------------------------------
@@ -177,24 +181,15 @@ fn e2e_orchestrator(
 ) -> (Orchestrator, broadcast::Receiver<AppEvent>) {
     let settings_path = persistence_root.join(".e2e_settings.json");
     let store = JsonFileStore::new(settings_path);
-    let settings =
-        SettingsHandle::new(store).expect("SettingsHandle construction");
+    let settings = SettingsHandle::new(store).expect("SettingsHandle construction");
 
     let (event_tx, event_rx) = broadcast::channel::<AppEvent>(512);
 
-    let registry = ModelRegistry::new(
-        model_cache,
-        vec![manifest_entry],
-        event_tx.clone(),
-    )
-    .expect("ModelRegistry construction");
+    let registry = ModelRegistry::new(model_cache, vec![manifest_entry], event_tx.clone())
+        .expect("ModelRegistry construction");
 
-    let orch = Orchestrator::with_event_tx(
-        settings,
-        persistence_root,
-        Arc::new(registry),
-        event_tx,
-    );
+    let orch =
+        Orchestrator::with_event_tx(settings, persistence_root, Arc::new(registry), event_tx);
 
     (orch, event_rx)
 }
@@ -241,11 +236,8 @@ async fn live_pipeline_emits_transcript_segment_and_writes_transcript_json() {
     symlink_model_files(&model_cache, &model_path);
 
     // -- Construct orchestrator with the populated registry. --
-    let (orch, mut event_rx) = e2e_orchestrator(
-        persistence_root.clone(),
-        model_cache,
-        manifest_entry,
-    );
+    let (orch, mut event_rx) =
+        e2e_orchestrator(persistence_root.clone(), model_cache, manifest_entry);
 
     // -- Ensure the model is seen as Available (fast path: files present + hash verified). --
     let asr_model_id = ModelId::from("qwen3-asr-0.6b-q8_0");
@@ -284,7 +276,9 @@ async fn live_pipeline_emits_transcript_segment_and_writes_transcript_json() {
 
     while tokio::time::Instant::now() < deadline {
         match event_rx.try_recv() {
-            Ok(AppEvent::TranscriptSegment { meeting_id: mid, .. }) => {
+            Ok(AppEvent::TranscriptSegment {
+                meeting_id: mid, ..
+            }) => {
                 assert_eq!(
                     mid, meeting_id,
                     "TranscriptSegment meeting_id must match the active recording"
@@ -355,11 +349,9 @@ async fn live_pipeline_emits_transcript_segment_and_writes_transcript_json() {
     );
 
     // -- Parse and validate transcript.json. --
-    let transcript_json =
-        std::fs::read_to_string(&transcript_path).expect("read transcript.json");
+    let transcript_json = std::fs::read_to_string(&transcript_path).expect("read transcript.json");
     let segments: Vec<Segment> =
-        serde_json::from_str(&transcript_json)
-            .expect("transcript.json must parse as Vec<Segment>");
+        serde_json::from_str(&transcript_json).expect("transcript.json must parse as Vec<Segment>");
 
     assert!(
         !segments.is_empty(),
@@ -381,8 +373,5 @@ async fn live_pipeline_emits_transcript_segment_and_writes_transcript_json() {
 
     // Segments must have non-empty text (real ASR output, not silence).
     let has_text = segments.iter().any(|s| !s.text.trim().is_empty());
-    assert!(
-        has_text,
-        "at least one segment must have non-empty text"
-    );
+    assert!(has_text, "at least one segment must have non-empty text");
 }

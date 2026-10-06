@@ -709,6 +709,20 @@ on every clean build, on every platform) — there is no system-lib link.
 
 Owned by `model-registry`. The contract:
 
+`resources/models.json` is the single catalogue for model specifications:
+purpose/default selection, runtime format, weights/projector filenames, URLs,
+sizes, hashes, licences, language support, GPU memory estimates and UI model
+labels/descriptions. Rust consumers use `common`'s shared catalogue;
+the webview imports that JSON asset. The registry downloads and verifies only
+the declared files, and inference opens the declared runtime paths. Cache
+directory order and filename prefixes have no role in model selection.
+
+Files left by older runtimes are ignored, not automatically deleted. A legacy
+Qwen projector alongside the current single-file transcribe.cpp weights cannot
+be selected as ASR weights. If the declared weights are absent or the wrong
+size, the model remains missing and the download prompt provisions the current
+catalogue entry.
+
 - A model is identified by a stable `ModelId` (e.g.
   `qwen3-asr-0.6b-q8_0`).
 - `model-registry::ensure(model_id)` resolves to a local path; downloads
@@ -739,7 +753,6 @@ Owned by `model-registry`. The contract:
 - Loaded models are owned by the consuming crate (`asr-transcribe-cpp`,
   `summariser`, `diarizer`). The registry hands out paths, not loaded models —
   we don't want a model cache that two crates can hold references into.
-  references into.
 - The registry is also an **event source**: it holds the orchestrator's
   shared `broadcast::Sender<AppEvent>` and emits
   `AppEvent::ModelDownloadProgress` (≈10 Hz) during `ensure`, so the
@@ -2038,7 +2051,8 @@ leaves behaviour bit-identical to a call with no merge. Gated on `voiceprint_enr
    so no concurrent op can race the second write.
 
 **Gallery loading.** `load_voiceprint_gallery` is an async free function in
-the orchestrator that calls `VoiceprintStore::all(DIARIZE_EMB_MODEL_ID).await`
+the orchestrator that resolves the catalogue's `diarize_embedding` purpose and
+calls `VoiceprintStore::all` with that model ID
 and returns a `Vec<StoredVoiceprint>` (best-effort; empty on error). The
 `rediarize` public method accepts `voiceprint_store: Option<&persistence::VoiceprintStore>`,
 loads the gallery at the top of the call, and threads it down through the chain.
@@ -2048,7 +2062,7 @@ merge_map).
 
 **Extractor instantiation.** `build_prune_veto_extractor` is an async method
 on `Orchestrator` that opens a `VoiceprintExtractor` from the embedding model
-path (resolved via `DIARIZE_EMB_MODEL_ID`). It is best-effort: it returns
+path (resolved from the catalogue's `diarize_embedding` entry). It is best-effort: it returns
 `None` on any failure. When `gallery` is empty (no enrolled speakers) or
 `voiceprint_enrolment_enabled` is OFF, the orchestrator skips the extractor call
 entirely and passes `None` to `run_diarization_blocking`.

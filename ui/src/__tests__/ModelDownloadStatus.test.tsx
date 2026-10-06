@@ -6,7 +6,7 @@
  * the model is already available.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import { act } from "react";
 
 // ---------------------------------------------------------------------------
@@ -27,9 +27,10 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
 
 import { ModelDownloadStatus } from "../shell/ModelDownloadStatus";
 import { useModelsStore } from "../state/models";
+import { modelForPurpose } from "../state/model-catalogue";
 import type { ModelStatus, Settings } from "../ipc/bindings";
 
-const ASR_MODEL_ID = "qwen3-asr-0.6b-q8_0";
+const ASR_MODEL_ID = modelForPurpose("qwen_06b").id;
 
 function makeMissingModel(): ModelStatus {
   return {
@@ -158,20 +159,10 @@ describe("ModelDownloadStatus", () => {
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
   });
 
-  it("displays the model display_name", () => {
-    act(() => {
-      useModelsStore.setState({
-        models: [makeMissingModel()],
-        isAsrModelReady: false,
-        downloadInProgress: {},
-      });
-    });
-
-    render(<ModelDownloadStatus />);
-    expect(screen.getByText("Qwen3-ASR 0.6B")).toBeInTheDocument();
-  });
-
   it("keeps the selected model download visible when another ASR model is available", () => {
+    const ensureModel = vi
+      .spyOn(useModelsStore.getState(), "ensureModel")
+      .mockResolvedValue(undefined);
     act(() => {
       useModelsStore.setState({
         models: [makeAvailableModel()],
@@ -189,6 +180,10 @@ describe("ModelDownloadStatus", () => {
     expect(
       screen.getByRole("button", { name: "Download" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Speech (Parakeet)")).toBeInTheDocument();
+    act(() => fireEvent.click(screen.getByRole("button", { name: "Download" })));
+    expect(ensureModel).toHaveBeenCalledWith(
+      modelForPurpose("parakeet_tdt_v3").id,
+    );
+    ensureModel.mockRestore();
   });
 });

@@ -100,6 +100,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod models;
+pub use models::{bundled_model, bundled_models, model_for_purpose, validate_model_manifest};
+
 /// The process-wide shared `LlamaBackend` (feature-gated; enabled by the
 /// llama.cpp-using crates — `summariser` and `embedder` — so they share one
 /// global backend init). See the module docs.
@@ -524,19 +527,62 @@ pub enum ModelKind {
     Embed,
 }
 
+/// The application's role for a bundled model, independent of its versioned id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPurpose {
+    ParakeetTdtV3,
+    #[serde(rename = "qwen_06b")]
+    Qwen06b,
+    #[serde(rename = "qwen_17b")]
+    Qwen17b,
+    DefaultLlm,
+    DefaultEmbed,
+    DiarizeSegmentation,
+    DiarizeEmbedding,
+}
+
+/// Inference loader format; never inferred from cache contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFormat {
+    TranscribeGguf,
+    LlamaGguf,
+    SherpaOnnx,
+}
+
+/// Exact downloaded files used by the inference loader.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct ModelRuntime {
+    pub format: ModelFormat,
+    pub weights: String,
+    #[serde(default)]
+    pub projector: Option<String>,
+}
+
 /// Catalogue entry describing one model the app knows about.
 ///
-/// `model-registry` reads this from the bundled `resources/models.json`
-/// at startup and surfaces it (plus runtime state) as `ModelStatus`.
+/// Shared specifications come from [`bundled_models`], parsed once from
+/// `resources/models.json`; `model-registry` adds runtime download status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct ModelManifestEntry {
     pub id: ModelId,
     pub kind: ModelKind,
+    #[serde(default)]
+    pub purpose: Option<ModelPurpose>,
+    #[serde(default)]
+    pub runtime: Option<ModelRuntime>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Estimated inference VRAM, including model-specific working memory.
+    #[serde(default)]
+    pub gpu_memory_bytes: Option<u64>,
     pub display_name: String,
-    /// Sibling files that belong to this model, relative to the cache
-    /// dir for this entry. For Qwen3-ASR this lists both the GGUF and
-    /// the mmproj.
+    /// Downloaded files relative to this entry's cache directory.
     pub files: Vec<ModelFileEntry>,
     /// Approximate download size in bytes (sum of `files[*].size`).
     pub total_size_bytes: u64,
@@ -1745,40 +1791,6 @@ pub enum AsrModelSelection {
     Qwen17B,
 }
 
-/// The languages NVIDIA Parakeet TDT 0.6B v3 covers (English + 24 European
-/// locales), as full English names matched case-insensitively against the
-/// `transcription_language` setting. Anything outside this set — Chinese,
-/// Japanese, Korean, Arabic, etc. — routes to Qwen instead. Keep this in step
-/// with the model card; see `architecture/cross-cutting.md` — "ASR engine
-/// routing".
-const PARAKEET_LANGUAGES: &[&str] = &[
-    "Bulgarian",
-    "Croatian",
-    "Czech",
-    "Danish",
-    "Dutch",
-    "English",
-    "Estonian",
-    "Finnish",
-    "French",
-    "German",
-    "Greek",
-    "Hungarian",
-    "Italian",
-    "Latvian",
-    "Lithuanian",
-    "Maltese",
-    "Polish",
-    "Portuguese",
-    "Romanian",
-    "Russian",
-    "Slovak",
-    "Slovenian",
-    "Spanish",
-    "Swedish",
-    "Ukrainian",
-];
-
 // ---------------------------------------------------------------------------
 // GPU acceleration mode + the VRAM-aware offload plan
 // ---------------------------------------------------------------------------
@@ -1866,14 +1878,14 @@ pub struct GpuPlan {
     pub effective_prefer_large: bool,
 }
 
+#[cfg(test)]
 const GPU_PLAN_GIB: u64 = 1024 * 1024 * 1024;
-/// VRAM to host the summariser (Gemma-4-E4B Q4_K_M ~5.3 GB weights + KV @ 32K +
-/// compute headroom). ESTIMATE — validate against the live probe log.
-const SUMMARISER_VRAM_BYTES: u64 = 8 * GPU_PLAN_GIB;
-/// VRAM to host the small ASR tier (Qwen3-ASR-0.6B Q8_0).
-const ASR_SMALL_VRAM_BYTES: u64 = 2 * GPU_PLAN_GIB;
-/// VRAM to host the large ASR tier (Qwen3-ASR-1.7B Q8_0).
-const ASR_LARGE_VRAM_BYTES: u64 = 7 * GPU_PLAN_GIB / 2; // 3.5 GiB
+
+fn model_gpu_memory(purpose: ModelPurpose) -> u64 {
+    model_for_purpose(purpose)
+        .gpu_memory_bytes
+        .expect("GPU-budgeted model must declare its memory estimate")
+}
 /// Usable fraction of a DISCRETE GPU's memory (fragmentation + co-tenant slack).
 const DISCRETE_HEADROOM: f64 = 0.90;
 /// Usable fraction of an INTEGRATED GPU's "memory" (it is shared system RAM;
@@ -1907,7 +1919,7 @@ fn probe_budget(p: &GpuProbe) -> u64 {
 /// to `false` when `prefer_large` is false so the caller can pass the flag
 /// directly without an outer `if`.
 fn large_asr_fits(asr_headroom: u64, prefer_large: bool) -> bool {
-    prefer_large && asr_headroom >= ASR_LARGE_VRAM_BYTES
+    prefer_large && asr_headroom >= model_gpu_memory(ModelPurpose::Qwen17b)
 }
 
 /// Resolve the per-model GPU-offload plan from a VRAM probe + the user's mode.
@@ -1939,7 +1951,8 @@ pub fn resolve_gpu_plan(
             let effective_prefer_large = probe.is_some_and(|p| {
                 // `On` forces the summariser on GPU; deduct its cost before
                 // checking whether the large ASR tier also fits.
-                let asr_headroom = probe_budget(p).saturating_sub(SUMMARISER_VRAM_BYTES);
+                let asr_headroom =
+                    probe_budget(p).saturating_sub(model_gpu_memory(ModelPurpose::DefaultLlm));
                 large_asr_fits(asr_headroom, prefer_large_asr)
             });
             GpuPlan {
@@ -1962,20 +1975,20 @@ pub fn resolve_gpu_plan(
                 };
             };
             let budget = probe_budget(p);
-            let summariser_gpu = budget >= SUMMARISER_VRAM_BYTES;
+            let summariser_gpu = budget >= model_gpu_memory(ModelPurpose::DefaultLlm);
             // When the summariser fits on GPU it is deducted from the budget
             // before the ASR decision; when it runs on CPU the full budget is
             // available for ASR.
             let asr_headroom = budget.saturating_sub(if summariser_gpu {
-                SUMMARISER_VRAM_BYTES
+                model_gpu_memory(ModelPurpose::DefaultLlm)
             } else {
                 0
             });
             let effective_prefer_large = large_asr_fits(asr_headroom, prefer_large_asr);
             let asr_need = if effective_prefer_large {
-                ASR_LARGE_VRAM_BYTES
+                model_gpu_memory(ModelPurpose::Qwen17b)
             } else {
-                ASR_SMALL_VRAM_BYTES
+                model_gpu_memory(ModelPurpose::Qwen06b)
             };
             let asr_gpu = asr_headroom >= asr_need;
             GpuPlan {
@@ -2044,8 +2057,8 @@ pub struct DiagnosticReport {
 /// resolved Qwen large-tier fit. This is pure so the orchestrator and settings
 /// UI can share one documented policy.
 ///
-/// `Auto` uses Parakeet for a non-auto language in
-/// [`PARAKEET_LANGUAGES`]. Other named languages and the `""`/`"auto"`
+/// `Auto` uses Parakeet for a non-auto language in its catalogue language list.
+/// Other named languages and the `""`/`"auto"`
 /// sentinel use Qwen 1.7B only when `effective_prefer_large` is true, otherwise
 /// Qwen 0.6B. An explicit [`AsrModelSelection`] bypasses that automatic route.
 pub fn asr_engine_for_selection(
@@ -2077,7 +2090,8 @@ pub fn is_parakeet_language(transcription_language: &str) -> bool {
     let lang = transcription_language.trim();
     !lang.is_empty()
         && !lang.eq_ignore_ascii_case("auto")
-        && PARAKEET_LANGUAGES
+        && model_for_purpose(ModelPurpose::ParakeetTdtV3)
+            .languages
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(lang))
 }
@@ -2602,14 +2616,18 @@ mod tests {
     #[test]
     fn model_manifest_entry_round_trips() {
         let m = ModelManifestEntry {
-            id: ModelId::from("qwen3-asr-0.6b-q8_0"),
+            id: ModelId::from("test-asr"),
             kind: ModelKind::Asr,
-            display_name: "Qwen3-ASR 0.6B Q8_0".to_string(),
+            purpose: None,
+            runtime: None,
+            languages: Vec::new(),
+            gpu_memory_bytes: None,
+            display_name: "Test ASR".to_string(),
             files: vec![ModelFileEntry {
-                filename: "Qwen3-ASR-0.6B-Q8_0-ggml-org.gguf".to_string(),
-                url: "https://huggingface.co/ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/Qwen3-ASR-0.6B-Q8_0-ggml-org.gguf".to_string(),
+                filename: "weights.gguf".to_string(),
+                url: "https://example.com/weights.gguf".to_string(),
                 size: 805_000_000,
-                sha256: "bca259818b50ca7c4c05e9bdb35a5dc04fa039653a6d6f3f0f331f96f6aa1971".to_string(),
+                sha256: "0".repeat(64),
             }],
             total_size_bytes: 805_000_000,
             license: "apache-2.0".to_string(),

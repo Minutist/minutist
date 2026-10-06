@@ -364,8 +364,7 @@ fn open_meeting_returns_meeting_state_matching_disk() {
 fn open_meeting_errors_for_missing_meeting() {
     let tempdir = TempDir::new().expect("tempdir");
     let missing = MeetingId::new();
-    let err =
-        open_meeting_inner(tempdir.path(), missing).expect_err("missing meeting must error");
+    let err = open_meeting_inner(tempdir.path(), missing).expect_err("missing meeting must error");
     assert!(matches!(err, AppError::Io { .. }));
 }
 
@@ -466,8 +465,8 @@ async fn stop_upsert_makes_meeting_visible_in_session() {
     // The stop-equivalent: build the list entry from metadata + first
     // transcript segment, then upsert into the live index — exactly what the
     // `stop_recording` command does after `orchestrator.stop()`.
-    let meta = persistence::read_metadata(&root.join(meeting_id.0.to_string()))
-        .expect("read metadata");
+    let meta =
+        persistence::read_metadata(&root.join(meeting_id.0.to_string())).expect("read metadata");
     let entry = meeting_list_entry_for_meta(root, &meta);
     index.upsert(&entry).await.expect("upsert after stop");
 
@@ -493,11 +492,10 @@ async fn stop_upsert_makes_meeting_visible_in_session() {
 fn stop_upsert_entry_has_no_excerpt_without_transcript() {
     let tempdir = TempDir::new().expect("tempdir");
     let root = tempdir.path();
-    let meeting_id =
-        write_synthetic_meeting(root, "Silent meeting", "2026-06-02T14:00:00Z", None);
+    let meeting_id = write_synthetic_meeting(root, "Silent meeting", "2026-06-02T14:00:00Z", None);
 
-    let meta = persistence::read_metadata(&root.join(meeting_id.0.to_string()))
-        .expect("read metadata");
+    let meta =
+        persistence::read_metadata(&root.join(meeting_id.0.to_string())).expect("read metadata");
     let entry = meeting_list_entry_for_meta(root, &meta);
 
     assert_eq!(entry.id, meeting_id);
@@ -527,7 +525,10 @@ async fn delete_then_purge_meeting_removes_folder_and_index_row() {
     .expect("soft delete");
 
     let meeting_dir = root.join(meeting_id.0.to_string());
-    assert!(meeting_dir.exists(), "soft delete must not remove the folder");
+    assert!(
+        meeting_dir.exists(),
+        "soft delete must not remove the folder"
+    );
 
     meeting_ops::purge_meeting(root, root, &index, None, meeting_id)
         .await
@@ -668,8 +669,7 @@ fn summarise_inner_reads_writes_and_returns_markdown() {
 fn summarise_inner_overlays_speaker_names() {
     let tempdir = TempDir::new().expect("tempdir");
     let root = tempdir.path();
-    let meeting_id =
-        write_synthetic_meeting(root, "Sync", "2026-06-12T15:00:00Z", Some("hello"));
+    let meeting_id = write_synthetic_meeting(root, "Sync", "2026-06-12T15:00:00Z", Some("hello"));
     let dir = root.join(meeting_id.0.to_string());
 
     // Label the single segment "A" and map "A" -> "Alice".
@@ -716,8 +716,7 @@ async fn summarise_emits_summary_ready_for_meeting() {
     let (event_tx, mut event_rx) = broadcast::channel::<AppEvent>(8);
     let stub = StubSummariser::new("## Summary\n\nStandup notes.\n");
 
-    let returned =
-        summarise_meeting_inner(root, meeting_id, &stub, "prompt").expect("summarise");
+    let returned = summarise_meeting_inner(root, meeting_id, &stub, "prompt").expect("summarise");
     assert_eq!(returned, "## Summary\n\nStandup notes.\n");
 
     emit_summary_ready(&event_tx, meeting_id);
@@ -777,8 +776,7 @@ fn summarise_inner_handles_meeting_without_notes() {
 fn save_then_get_summary_round_trips() {
     let tempdir = TempDir::new().expect("tempdir");
     let root = tempdir.path();
-    let meeting_id =
-        write_synthetic_meeting(root, "Edited", "2026-06-02T18:00:00Z", Some("words"));
+    let meeting_id = write_synthetic_meeting(root, "Edited", "2026-06-02T18:00:00Z", Some("words"));
 
     // No summary yet → None.
     assert!(
@@ -791,35 +789,6 @@ fn save_then_get_summary_round_trips() {
 
     let loaded = get_summary_inner(root, meeting_id).expect("read summary");
     assert_eq!(loaded.as_deref(), Some(edited), "summary must round-trip");
-}
-
-/// `find_gguf_weights` picks the single text-weights `.gguf`, skipping an
-/// `mmproj-*` projector that may sit alongside it.
-#[test]
-fn find_gguf_weights_skips_mmproj() {
-    let tempdir = TempDir::new().expect("tempdir");
-    let dir = tempdir.path();
-    std::fs::write(dir.join("gemma-4-E4B-it-Q4_K_M.gguf"), b"weights").expect("write weights");
-    std::fs::write(dir.join("mmproj-gemma-4-E4B-it.gguf"), b"proj").expect("write proj");
-    std::fs::write(dir.join("README.md"), b"notes").expect("write readme");
-
-    let found = find_gguf_weights(dir).expect("must find the text weights");
-    assert_eq!(
-        found.file_name().and_then(|n| n.to_str()),
-        Some("gemma-4-E4B-it-Q4_K_M.gguf")
-    );
-}
-
-/// `find_gguf_weights` errors (rather than panicking) when no weights file
-/// is present.
-#[test]
-fn find_gguf_weights_errors_when_absent() {
-    let tempdir = TempDir::new().expect("tempdir");
-    let dir = tempdir.path();
-    std::fs::write(dir.join("mmproj-only.gguf"), b"proj").expect("write proj");
-
-    let err = find_gguf_weights(dir).expect_err("no text weights → error");
-    assert!(matches!(err, AppError::ModelLoad { .. }));
 }
 
 // -----------------------------------------------------------------------
@@ -883,7 +852,9 @@ fn resolve_llm_model_id_falls_back_to_default() {
     };
     assert_eq!(
         resolve_llm_model_id(&settings),
-        ModelId::from(DEFAULT_LLM_MODEL_ID)
+        minutist_common::model_for_purpose(minutist_common::ModelPurpose::DefaultLlm)
+            .id
+            .clone()
     );
 }
 
@@ -1543,13 +1514,13 @@ fn apply_output_language_explicit_name_appended_after_custom_prompt() {
 
 /// A fake live worker task: reads one `UserChatRequest` then streams one
 /// `Token` + `Done` on the request's `reply_tx`.
-async fn fake_live_worker(
-    mut rx: tokio::sync::mpsc::Receiver<crate::live_agent::UserChatRequest>,
-) {
+async fn fake_live_worker(mut rx: tokio::sync::mpsc::Receiver<crate::live_agent::UserChatRequest>) {
     if let Some(req) = rx.recv().await {
         let _ = req
             .reply_tx
-            .try_send(crate::live_agent::UserReplyChunk::Token("hello".to_string()));
+            .try_send(crate::live_agent::UserReplyChunk::Token(
+                "hello".to_string(),
+            ));
         let _ = req
             .reply_tx
             .send(crate::live_agent::UserReplyChunk::Done(
@@ -1572,18 +1543,14 @@ async fn route_live_chat_message_emits_token_and_complete_then_clears_guard() {
     notes_crdt::MeetingFolder::create(&meetings_dir, mid).expect("create meeting folder");
 
     // Fake worker: reads one request and sends Token + Done.
-    let (user_tx, user_rx) =
-        tokio::sync::mpsc::channel::<crate::live_agent::UserChatRequest>(4);
+    let (user_tx, user_rx) = tokio::sync::mpsc::channel::<crate::live_agent::UserChatRequest>(4);
     tokio::spawn(fake_live_worker(user_rx));
 
     let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<AppEvent>(32);
-    let chat_in_flight: Arc<
-        std::sync::Mutex<std::collections::HashSet<ChatSessionId>>,
-    > = Arc::new(std::sync::Mutex::new(Default::default()));
+    let chat_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<ChatSessionId>>> =
+        Arc::new(std::sync::Mutex::new(Default::default()));
     let chat_cancel: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<ChatSessionId, chat_agent::CancelFlag>,
-        >,
+        std::sync::Mutex<std::collections::HashMap<ChatSessionId, chat_agent::CancelFlag>>,
     > = Arc::new(std::sync::Mutex::new(Default::default()));
 
     let live_sid = route_live_chat_message(
@@ -1603,20 +1570,21 @@ async fn route_live_chat_message_emits_token_and_complete_then_clears_guard() {
     // Drain events until we see ChatTurnComplete.
     let mut saw_token = false;
     let mut saw_complete = false;
-    let deadline =
-        tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
     loop {
-        match tokio::time::timeout_at(
-            deadline,
-            event_rx.recv(),
-        )
-        .await
-        {
+        match tokio::time::timeout_at(deadline, event_rx.recv()).await {
             Ok(Ok(AppEvent::ChatToken { session_id, .. })) => {
-                assert_eq!(session_id, live_sid, "ChatToken must carry the live session id");
+                assert_eq!(
+                    session_id, live_sid,
+                    "ChatToken must carry the live session id"
+                );
                 saw_token = true;
             }
-            Ok(Ok(AppEvent::ChatTurnComplete { session_id, final_text, .. })) => {
+            Ok(Ok(AppEvent::ChatTurnComplete {
+                session_id,
+                final_text,
+                ..
+            })) => {
                 assert_eq!(
                     session_id, live_sid,
                     "ChatTurnComplete must carry the live session id"
@@ -1667,18 +1635,14 @@ async fn route_live_chat_message_worker_gone_emits_error_returns_ok() {
     notes_crdt::MeetingFolder::create(&meetings_dir, mid).expect("create meeting folder");
 
     // Drop the receiver immediately — the worker is gone.
-    let (user_tx, _rx) =
-        tokio::sync::mpsc::channel::<crate::live_agent::UserChatRequest>(1);
+    let (user_tx, _rx) = tokio::sync::mpsc::channel::<crate::live_agent::UserChatRequest>(1);
     drop(_rx);
 
     let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<AppEvent>(8);
-    let chat_in_flight: Arc<
-        std::sync::Mutex<std::collections::HashSet<ChatSessionId>>,
-    > = Arc::new(std::sync::Mutex::new(Default::default()));
+    let chat_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<ChatSessionId>>> =
+        Arc::new(std::sync::Mutex::new(Default::default()));
     let chat_cancel: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<ChatSessionId, chat_agent::CancelFlag>,
-        >,
+        std::sync::Mutex<std::collections::HashMap<ChatSessionId, chat_agent::CancelFlag>>,
     > = Arc::new(std::sync::Mutex::new(Default::default()));
 
     let live_sid = route_live_chat_message(
@@ -1694,13 +1658,10 @@ async fn route_live_chat_message_worker_gone_emits_error_returns_ok() {
     .expect("must return Ok even when worker is gone");
 
     // A ChatError should have been emitted.
-    let event = tokio::time::timeout(
-        tokio::time::Duration::from_secs(1),
-        event_rx.recv(),
-    )
-    .await
-    .expect("timeout waiting for ChatError")
-    .expect("event");
+    let event = tokio::time::timeout(tokio::time::Duration::from_secs(1), event_rx.recv())
+        .await
+        .expect("timeout waiting for ChatError")
+        .expect("event");
     assert!(
         matches!(event, AppEvent::ChatError { session_id, .. } if session_id == live_sid),
         "expected ChatError for the live session id, got: {event:?}"
@@ -1733,9 +1694,11 @@ async fn fake_terminal_driver(
     // incoming request with an Err chunk (mirrors the new `if terminal`
     // select arm in `run_driver_task`).
     while let Some(user_req) = rx.recv().await {
-        let _ = user_req.reply_tx.try_send(crate::live_agent::UserReplyChunk::Err(
-            "Live co-pilot paused: context window filled for this session.".to_string(),
-        ));
+        let _ = user_req
+            .reply_tx
+            .try_send(crate::live_agent::UserReplyChunk::Err(
+                "Live co-pilot paused: context window filled for this session.".to_string(),
+            ));
     }
 }
 
@@ -1751,18 +1714,14 @@ async fn route_live_chat_message_terminal_driver_clears_guards() {
     let mid = MeetingId::new();
     notes_crdt::MeetingFolder::create(&meetings_dir, mid).expect("create meeting folder");
 
-    let (user_tx, user_rx) =
-        tokio::sync::mpsc::channel::<crate::live_agent::UserChatRequest>(4);
+    let (user_tx, user_rx) = tokio::sync::mpsc::channel::<crate::live_agent::UserChatRequest>(4);
     tokio::spawn(fake_terminal_driver(user_rx));
 
     let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<AppEvent>(32);
-    let chat_in_flight: Arc<
-        std::sync::Mutex<std::collections::HashSet<ChatSessionId>>,
-    > = Arc::new(std::sync::Mutex::new(Default::default()));
+    let chat_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<ChatSessionId>>> =
+        Arc::new(std::sync::Mutex::new(Default::default()));
     let chat_cancel: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<ChatSessionId, chat_agent::CancelFlag>,
-        >,
+        std::sync::Mutex<std::collections::HashMap<ChatSessionId, chat_agent::CancelFlag>>,
     > = Arc::new(std::sync::Mutex::new(Default::default()));
 
     let live_sid = route_live_chat_message(
@@ -1778,13 +1737,10 @@ async fn route_live_chat_message_terminal_driver_clears_guards() {
     .expect("live route must return Ok even when driver is terminal");
 
     // The terminal driver emits a ChatError via UserReplyChunk::Err.
-    let event = tokio::time::timeout(
-        tokio::time::Duration::from_secs(5),
-        event_rx.recv(),
-    )
-    .await
-    .expect("timed out waiting for ChatError from terminal driver")
-    .expect("event channel closed");
+    let event = tokio::time::timeout(tokio::time::Duration::from_secs(5), event_rx.recv())
+        .await
+        .expect("timed out waiting for ChatError from terminal driver")
+        .expect("event channel closed");
     assert!(
         matches!(event, AppEvent::ChatError { session_id, .. } if session_id == live_sid),
         "expected ChatError for the live session id from terminal driver, got: {event:?}"

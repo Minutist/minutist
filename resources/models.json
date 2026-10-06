@@ -4,6 +4,14 @@
     {
       "id": "qwen3-asr-0.6b-q8_0",
       "kind": "asr",
+      "purpose": "qwen_06b",
+      "gpu_memory_bytes": 2147483648,
+      "role_label": "Speech, other languages (Qwen)",
+      "description": "Chinese, Japanese, Korean, Arabic & more",
+      "runtime": {
+        "format": "transcribe_gguf",
+        "weights": "Qwen3-ASR-0.6B-Q8_0.gguf"
+      },
       "display_name": "Qwen3-ASR 0.6B (Q8_0)",
       "license": "apache-2.0",
       "total_size_bytes": 850423456,
@@ -52,6 +60,20 @@
     {
       "id": "parakeet-tdt-0.6b-v3-q8_0",
       "kind": "asr",
+      "purpose": "parakeet_tdt_v3",
+      "languages": [
+        "bulgarian", "croatian", "czech", "danish", "dutch", "english",
+        "estonian", "finnish", "french", "german", "greek", "hungarian",
+        "italian", "latvian", "lithuanian", "maltese", "polish", "portuguese",
+        "romanian", "russian", "slovak", "slovenian", "spanish", "swedish",
+        "ukrainian"
+      ],
+      "role_label": "Speech (Parakeet)",
+      "description": "English & European — word-level timings",
+      "runtime": {
+        "format": "transcribe_gguf",
+        "weights": "parakeet-tdt-0.6b-v3-Q8_0.gguf"
+      },
       "display_name": "Parakeet TDT 0.6B v3 (Q8_0)",
       "license": "cc-by-4.0",
       "total_size_bytes": 739508576,
@@ -67,6 +89,13 @@
     {
       "id": "qwen3-asr-1.7b-q8_0",
       "kind": "asr",
+      "purpose": "qwen_17b",
+      "gpu_memory_bytes": 3758096384,
+      "role_label": "Speech, other languages (Qwen)",
+      "runtime": {
+        "format": "transcribe_gguf",
+        "weights": "Qwen3-ASR-1.7B-Q8_0.gguf"
+      },
       "display_name": "Qwen3-ASR 1.7B (Q8_0)",
       "license": "apache-2.0",
       "total_size_bytes": 2185030624,
@@ -82,6 +111,14 @@
     {
       "id": "gemma-4-e4b-it-q4_k_m",
       "kind": "llm",
+      "purpose": "default_llm",
+      "gpu_memory_bytes": 8589934592,
+      "role_label": "Summarise / Chat (Gemma)",
+      "runtime": {
+        "format": "llama_gguf",
+        "weights": "gemma-4-E4B-it-Q4_K_M.gguf",
+        "projector": "mmproj-gemma-4-E4B-it-Q8_0.gguf"
+      },
       "display_name": "Gemma 4 E4B Instruct (Q4_K_M)",
       "license": "apache-2.0",
       "total_size_bytes": 5895164352,
@@ -103,6 +140,11 @@
     {
       "id": "qwen3.5-4b-q6_k",
       "kind": "llm",
+      "runtime": {
+        "format": "llama_gguf",
+        "weights": "Qwen3.5-4B-Q6_K.gguf",
+        "projector": "mmproj-F16.gguf"
+      },
       "display_name": "Qwen3.5 4B (Q6_K)",
       "license": "apache-2.0",
       "total_size_bytes": 4198380384,
@@ -124,6 +166,11 @@
     {
       "id": "pyannote-segmentation-3-0",
       "kind": "diarize",
+      "purpose": "diarize_segmentation",
+      "runtime": {
+        "format": "sherpa_onnx",
+        "weights": "model.onnx"
+      },
       "display_name": "pyannote segmentation 3.0",
       "license": "mit",
       "total_size_bytes": 5992913,
@@ -139,6 +186,11 @@
     {
       "id": "3dspeaker-campplus-zh-en-advanced",
       "kind": "diarize",
+      "purpose": "diarize_embedding",
+      "runtime": {
+        "format": "sherpa_onnx",
+        "weights": "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+      },
       "display_name": "3D-Speaker CAM++ (zh-en 16k common, advanced)",
       "license": "apache-2.0",
       "total_size_bytes": 28281164,
@@ -154,6 +206,11 @@
     {
       "id": "bge-m3-q8_0",
       "kind": "embed",
+      "purpose": "default_embed",
+      "runtime": {
+        "format": "llama_gguf",
+        "weights": "bge-m3-Q8_0.gguf"
+      },
       "display_name": "BGE-M3 (Q8_0)",
       "license": "mit",
       "total_size_bytes": 634553760,

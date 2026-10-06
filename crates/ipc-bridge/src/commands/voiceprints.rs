@@ -1,7 +1,6 @@
 //! Voiceprint correction + identity-library management commands (WU5, WU8).
 use super::*;
 
-
 /// Reject a speaker-identity match for a specific meeting and label.
 ///
 /// This is the §2.4 correction path: when the user indicates "this isn't
@@ -17,7 +16,7 @@ use super::*;
 ///
 /// The `model_id` parameter identifies which embedding model the identity
 /// belongs to (required to look up the gallery; use the active model id,
-/// e.g. `runner::DIARIZE_EMB_MODEL_ID`). Passing the wrong `model_id`
+/// selected by the catalogue's `DiarizeEmbedding` purpose). Passing the wrong `model_id`
 /// results in a no-op contribution drop (the gallery lookup returns no rows
 /// for that model).
 #[tauri::command]
@@ -134,9 +133,7 @@ pub async fn merge_voiceprint_identities(
     state: State<'_, IpcState>,
 ) -> AppResult<()> {
     if let Some(store) = state.voiceprints.as_ref().as_ref() {
-        store
-            .merge_identities(keep_id, merged_id)
-            .await?;
+        store.merge_identities(keep_id, merged_id).await?;
         tracing::info!(
             target: "ipc-bridge",
             keep_id = %keep_id.0,
@@ -159,9 +156,7 @@ pub async fn rename_voiceprint_identity(
     state: State<'_, IpcState>,
 ) -> AppResult<()> {
     if let Some(store) = state.voiceprints.as_ref().as_ref() {
-        store
-            .rename_identity(identity_id, &new_name)
-            .await?;
+        store.rename_identity(identity_id, &new_name).await?;
         tracing::info!(
             target: "ipc-bridge",
             identity_id = %identity_id.0,
@@ -184,9 +179,7 @@ pub async fn delete_voiceprint_identity(
     state: State<'_, IpcState>,
 ) -> AppResult<()> {
     if let Some(store) = state.voiceprints.as_ref().as_ref() {
-        store
-            .delete_identity(identity_id)
-            .await?;
+        store.delete_identity(identity_id).await?;
         tracing::info!(
             target: "ipc-bridge",
             identity_id = %identity_id.0,
@@ -212,9 +205,7 @@ pub async fn forget_meeting_voiceprints(
     state: State<'_, IpcState>,
 ) -> AppResult<()> {
     if let Some(store) = state.voiceprints.as_ref().as_ref() {
-        store
-            .forget_meeting(meeting_id)
-            .await?;
+        store.forget_meeting(meeting_id).await?;
         tracing::info!(
             target: "ipc-bridge",
             meeting_id = %meeting_id.0,
@@ -223,4 +214,3 @@ pub async fn forget_meeting_voiceprints(
     }
     Ok(())
 }
-

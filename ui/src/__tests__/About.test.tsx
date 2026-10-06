@@ -7,12 +7,7 @@
  * (per `architecture/cross-cutting.md` — Automated-testing policy), mirroring
  * the onboarding tests.
  *
- * Bundled-model rows are derived from the models store (`useModelsStore`),
- * whose `ModelStatus` entries carry `display_name` + `license` straight from
- * `resources/models.json`. The store is seeded here with manifest-faithful
- * fixtures and the rendered list is asserted against them — guarding against
- * the drift that previously let a stale display name linger in a hand-kept
- * mirror.
+ * Model rows are derived from backend model-status entries in the models store.
  *
  * This is a default-suite test: no model, GPU, or microphone.
  */
@@ -76,40 +71,20 @@ import { useMeetingsStore } from "../state/meetings";
 import { commands } from "../ipc/bindings";
 import type { ModelStatus } from "../ipc/bindings";
 
-/**
- * Manifest-faithful fixtures, mirroring the four `resources/models.json`
- * entries (id, kind, display_name, license). The diarization model carries
- * its CURRENT display name + id — the assertions below use it to guard
- * against the stale-mirror drift this refactor removed.
- */
 const MANIFEST_MODELS: ModelStatus[] = [
   {
-    id: "qwen3-asr-0.6b-q8_0",
+    id: "test-speech",
     kind: "asr",
-    display_name: "Qwen3-ASR 0.6B (Q8_0)",
+    display_name: "Test speech model",
     status: { state: "available", local_dir: "/models/asr" },
     license: "apache-2.0",
   },
   {
-    id: "gemma-4-e4b-it-q4_k_m",
+    id: "test-summary",
     kind: "llm",
-    display_name: "Gemma 4 E4B Instruct (Q4_K_M)",
+    display_name: "Test summary model",
     status: { state: "available", local_dir: "/models/llm" },
-    license: "apache-2.0",
-  },
-  {
-    id: "pyannote-segmentation-3-0",
-    kind: "diarize",
-    display_name: "pyannote segmentation 3.0",
-    status: { state: "available", local_dir: "/models/pyannote" },
     license: "mit",
-  },
-  {
-    id: "3dspeaker-campplus-zh-en-advanced",
-    kind: "diarize",
-    display_name: "3D-Speaker CAM++ (zh-en 16k common, advanced)",
-    status: { state: "available", local_dir: "/models/3dspeaker" },
-    license: "apache-2.0",
   },
 ];
 
@@ -148,7 +123,7 @@ beforeEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// 1. Content: all four bundled models with their correct SPDX licenses.
+// 1. Model licensing and application attribution.
 // ---------------------------------------------------------------------------
 
 describe("About dialog content (Phase 7 S6)", () => {
@@ -158,20 +133,11 @@ describe("About dialog content (Phase 7 S6)", () => {
 
     const dialog = screen.getByRole("dialog");
 
-    // Each model's display name (from the manifest-backed store) and its
-    // normalised SPDX license is shown.
-    const expected: { name: string; spdx: string }[] = [
-      { name: "Qwen3-ASR 0.6B (Q8_0)", spdx: "Apache-2.0" },
-      { name: "Gemma 4 E4B Instruct (Q4_K_M)", spdx: "Apache-2.0" },
-      { name: "pyannote segmentation 3.0", spdx: "MIT" },
-      { name: "3D-Speaker CAM++ (zh-en 16k common, advanced)", spdx: "Apache-2.0" },
-    ];
-    for (const { name } of expected) {
-      expect(screen.getByText(name)).toBeInTheDocument();
-    }
-    // Apache-2.0 appears three times, MIT (model) once among the model rows.
-    expect(within(dialog, "Apache-2.0").length).toBeGreaterThanOrEqual(3);
-    expect(within(dialog, "MIT").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Test speech model")).toBeInTheDocument();
+    expect(screen.getByText("Test summary model")).toBeInTheDocument();
+    const modelList = screen.getByRole("region", { name: "Bundled models" });
+    expect(within(modelList, "Apache-2.0")).toHaveLength(1);
+    expect(within(modelList, "MIT")).toHaveLength(1);
 
     // The NOTICE / attribution line is present.
     expect(
@@ -179,20 +145,6 @@ describe("About dialog content (Phase 7 S6)", () => {
         /full MIT and Apache-2\.0 license texts and the accompanying NOTICE/i,
       ),
     ).toBeInTheDocument();
-  });
-
-  it("renders the diarization model's CURRENT manifest name (no stale drift)", () => {
-    seedModels();
-    render(<About onClose={() => {}} />);
-
-    // The current manifest display name is rendered verbatim from the store...
-    expect(
-      screen.getByText("3D-Speaker CAM++ (zh-en 16k common, advanced)"),
-    ).toBeInTheDocument();
-    // ...and the previously-hardcoded stale name is gone for good.
-    expect(
-      screen.queryByText("3D-Speaker CAM++ (zh-cn 16k common)"),
-    ).not.toBeInTheDocument();
   });
 
   it("shows the app name, version, and the major OSS attributions", async () => {
@@ -248,9 +200,6 @@ describe("About affordance (Phase 7 S6)", () => {
     );
     const dialog = screen.getByRole("dialog");
     expect(dialog).toBeInTheDocument();
-    // Scope to the dialog: MainWindow also renders the model name elsewhere
-    // (model-status UI) now that the store is seeded.
-    expect(within(dialog, "Qwen3-ASR 0.6B (Q8_0)").length).toBeGreaterThanOrEqual(1);
 
     // Close via the Close button.
     act(() =>

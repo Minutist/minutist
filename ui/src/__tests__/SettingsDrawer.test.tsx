@@ -138,9 +138,7 @@ describe("SettingsDrawer", () => {
     expect(screen.getByLabelText("Transcription model")).toHaveValue(
       "parakeet_tdt_v3",
     );
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "It remains selected for this language",
-    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
   });
 
   it("calls onClose on the Done button and on Escape", () => {

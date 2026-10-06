@@ -64,49 +64,6 @@ impl GemmaVlm {
     }
 }
 
-/// Locate the multimodal vision projector (`mmproj-*.gguf`) inside a resolved
-/// model directory.
-///
-/// The vision projector ships as a sibling file of the Gemma-4 weights (the
-/// model-registry provisions it at onboarding). `find_gguf_weights` in
-/// `commands` deliberately SKIPS the `mmproj-*` file when loading the text
-/// weights; this is its mirror image — the single `mmproj-*.gguf`.
-fn find_mmproj_in_dir(model_dir: &Path) -> Result<PathBuf, AppError> {
-    let read_dir = std::fs::read_dir(model_dir).map_err(|e| AppError::ModelLoad {
-        model_id: model_dir.display().to_string(),
-        context: format!("cannot read model directory: {e}"),
-    })?;
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let is_gguf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        if is_gguf && name.to_ascii_lowercase().starts_with("mmproj") {
-            candidates.push(path);
-        }
-    }
-
-    match candidates.len() {
-        1 => Ok(candidates.pop().expect("len == 1")),
-        0 => Err(AppError::ModelLoad {
-            model_id: model_dir.display().to_string(),
-            context: "no mmproj-*.gguf vision projector found in model directory; \
-                      document OCR requires the Gemma-4 vision projector sibling file"
-                .into(),
-        }),
-        n => Err(AppError::ModelLoad {
-            model_id: model_dir.display().to_string(),
-            context: format!("expected one mmproj-*.gguf vision projector, found {n}"),
-        }),
-    }
-}
-
 impl DocVlm for GemmaVlm {
     fn image_to_markdown(&self, png: &[u8]) -> Result<String, AppError> {
         // Resolve the held summariser + the mmproj sibling path on the ambient
@@ -121,7 +78,9 @@ impl DocVlm for GemmaVlm {
         let (summariser, mmproj_path) = handle.block_on(async move {
             let model_id = commands::resolve_llm_model_id(&handles.settings.current());
             let model_dir = handles.orchestrator.ensure_model_path(&model_id).await?;
-            let mmproj_path = find_mmproj_in_dir(&model_dir)?;
+            let entry = minutist_common::bundled_model(&model_id)?;
+            commands::require_llama_runtime(entry)?;
+            let mmproj_path = entry.projector_path(&model_dir)?;
             // Loads the GGUF once (shared with summarise + chat); subsequent OCR
             // jobs reuse the cached handle.
             let summariser = handles.ensure_summariser().await.map_err(AppError::from)?;
@@ -186,7 +145,14 @@ pub fn spawn_attachment_convert_worker(
 ) {
     tauri::async_runtime::spawn(async move {
         while let Some(job) = rx.recv().await {
-            run_convert_job(&meetings_dir, &event_tx, vlm.clone(), rag_handles.clone(), job).await;
+            run_convert_job(
+                &meetings_dir,
+                &event_tx,
+                vlm.clone(),
+                rag_handles.clone(),
+                job,
+            )
+            .await;
         }
         tracing::info!(
             target: "ipc-bridge",
@@ -383,12 +349,14 @@ async fn run_convert_job(
                                 .await;
                                 match awareness_result {
                                     Ok(Ok(awareness)) => {
-                                        if let Err(e) = persistence::attachments::set_entry_awareness(
-                                            meetings_dir,
-                                            meeting_id,
-                                            attachment_id,
-                                            &awareness,
-                                        ) {
+                                        if let Err(e) =
+                                            persistence::attachments::set_entry_awareness(
+                                                meetings_dir,
+                                                meeting_id,
+                                                attachment_id,
+                                                &awareness,
+                                            )
+                                        {
                                             tracing::warn!(
                                                 target: "ipc-bridge",
                                                 meeting_id = %meeting_id.0,
@@ -512,9 +480,7 @@ pub(crate) fn enqueue_or_mark_failed(
             mpsc::error::TrySendError::Full(_) => {
                 "conversion queue is full; try again shortly".to_string()
             }
-            mpsc::error::TrySendError::Closed(_) => {
-                "conversion worker is not running".to_string()
-            }
+            mpsc::error::TrySendError::Closed(_) => "conversion worker is not running".to_string(),
         };
         mark_failed(meetings_dir, event_tx, meeting_id, attachment_id, reason);
     }
@@ -524,32 +490,6 @@ pub(crate) fn enqueue_or_mark_failed(
 mod tests {
     use super::*;
     use minutist_common::AttachmentEntry;
-
-    #[test]
-    fn find_mmproj_in_dir_picks_the_single_projector() {
-        let tempdir = tempfile::TempDir::new().expect("tempdir");
-        let dir = tempdir.path();
-        std::fs::write(dir.join("gemma-4-E4B-it-Q8_0.gguf"), b"weights").expect("write weights");
-        std::fs::write(dir.join("mmproj-gemma-4-E4B-it-Q8_0.gguf"), b"proj").expect("write proj");
-
-        let found = find_mmproj_in_dir(dir).expect("mmproj found");
-        assert_eq!(
-            found.file_name().and_then(|n| n.to_str()),
-            Some("mmproj-gemma-4-E4B-it-Q8_0.gguf")
-        );
-    }
-
-    #[test]
-    fn find_mmproj_in_dir_errors_when_absent() {
-        let tempdir = tempfile::TempDir::new().expect("tempdir");
-        let dir = tempdir.path();
-        std::fs::write(dir.join("gemma-4-E4B-it-Q8_0.gguf"), b"weights").expect("write weights");
-
-        assert!(
-            matches!(find_mmproj_in_dir(dir), Err(AppError::ModelLoad { .. })),
-            "a directory with no mmproj projector must be a ModelLoad error"
-        );
-    }
 
     /// The conversion worker marks a row Failed + emits the failure event when
     /// the converter errors (here: an unsupported ext reaches `doc_convert`).
@@ -663,10 +603,20 @@ mod tests {
         drop(rx);
         let (event_tx, mut event_rx) = broadcast::channel(8);
 
-        enqueue_or_mark_failed(&tx, root, &event_tx, id, attachment_id, job_for(id, attachment_id));
+        enqueue_or_mark_failed(
+            &tx,
+            root,
+            &event_tx,
+            id,
+            attachment_id,
+            job_for(id, attachment_id),
+        );
 
         let manifest = persistence::read_manifest(root, id).expect("manifest");
-        let row = manifest.iter().find(|e| e.id == attachment_id).expect("row");
+        let row = manifest
+            .iter()
+            .find(|e| e.id == attachment_id)
+            .expect("row");
         assert!(
             matches!(row.conversion, ConversionState::Failed(_)),
             "closed queue must mark the row Failed, got {:?}",
@@ -689,19 +639,33 @@ mod tests {
 
         // Capacity-1 channel, pre-filled so the next try_send is Full.
         let (tx, _rx) = mpsc::channel::<ConvertJob>(1);
-        tx.try_send(job_for(id, attachment_id)).expect("prime the queue");
+        tx.try_send(job_for(id, attachment_id))
+            .expect("prime the queue");
         let (event_tx, mut event_rx) = broadcast::channel(8);
 
-        enqueue_or_mark_failed(&tx, root, &event_tx, id, attachment_id, job_for(id, attachment_id));
+        enqueue_or_mark_failed(
+            &tx,
+            root,
+            &event_tx,
+            id,
+            attachment_id,
+            job_for(id, attachment_id),
+        );
 
         let manifest = persistence::read_manifest(root, id).expect("manifest");
-        let row = manifest.iter().find(|e| e.id == attachment_id).expect("row");
+        let row = manifest
+            .iter()
+            .find(|e| e.id == attachment_id)
+            .expect("row");
         assert!(
             matches!(row.conversion, ConversionState::Failed(_)),
             "full queue must mark the row Failed, got {:?}",
             row.conversion
         );
-        assert!(event_rx.try_recv().is_ok(), "a failure event must be emitted");
+        assert!(
+            event_rx.try_recv().is_ok(),
+            "a failure event must be emitted"
+        );
     }
 
     #[test]
@@ -744,7 +708,11 @@ mod tests {
         while let Ok(job) = rx.try_recv() {
             jobs.push(job);
         }
-        assert_eq!(jobs.len(), 1, "exactly one Pending row requeued, got {jobs:?}");
+        assert_eq!(
+            jobs.len(),
+            1,
+            "exactly one Pending row requeued, got {jobs:?}"
+        );
         assert_eq!(
             jobs[0].attachment_id, pending_id,
             "the requeued job must be the Pending row, not the Ready one"
@@ -821,5 +789,4 @@ mod tests {
             "no event should fire for a row removed mid-conversion"
         );
     }
-
 }

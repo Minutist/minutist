@@ -2,10 +2,9 @@ import { useModelsStore } from "../state/models";
 import {
   asrModelCandidates,
   hasAvailableAsrModel,
-  PARAKEET_MODEL_ID,
-  QWEN_06B_MODEL_ID,
 } from "../state/asr-model-selection-settings";
 import type { Settings } from "../ipc/bindings";
+import { bundledModels, modelForPurpose } from "../state/model-catalogue";
 
 /**
  * Per-model download surface.
@@ -20,25 +19,6 @@ import type { Settings } from "../ipc/bindings";
  * `ModelDownloadStatus` is the ASR-only wrapper the main window uses: it
  * self-hides once the ASR model is ready (the first-run prompt disappears).
  */
-
-// Primary speech model — Parakeet TDT v3 (English + 24 EU languages, with word
-// timings). The default English experience routes here.
-export { PARAKEET_MODEL_ID };
-// Broad-language speech model — Qwen3-ASR 0.6B (52 languages/dialects, incl.
-// Chinese/Japanese/Korean/Arabic). Used for languages Parakeet doesn't cover.
-export const ASR_MODEL_ID = QWEN_06B_MODEL_ID;
-export const LLM_MODEL_ID = "gemma-4-e4b-it-q4_k_m";
-
-// Role-first labels for the known models, keyed by id. The backend's
-// `display_name` is the raw model filename/variant (e.g. "Qwen3-ASR 0.6B
-// Q8_0") — useful as a technical detail, but not what a first-run user needs
-// to decide what to download. This is the label users see; it always takes
-// priority over the backend name.
-const MODEL_ROLE_LABELS: Record<string, string> = {
-  [PARAKEET_MODEL_ID]: "Speech (Parakeet)",
-  [ASR_MODEL_ID]: "Speech, other languages (Qwen)",
-  [LLM_MODEL_ID]: "Summarise / Chat (Gemma)",
-};
 
 function formatBytes(n: number): string {
   if (n <= 0) return "";
@@ -64,10 +44,12 @@ export function ModelDownloadCard({
   const ensureModel = useModelsStore((s) => s.ensureModel);
 
   const model = models.find((m) => m.id === modelId);
+  const catalogueEntry = bundledModels.find((entry) => entry.id === modelId);
   const status = model?.status;
   const ready = status?.state === "available";
-  const roleLabel = label ?? MODEL_ROLE_LABELS[modelId] ?? modelId;
-  const technicalName = model?.display_name;
+  const roleLabel =
+    label ?? catalogueEntry?.role_label ?? model?.display_name ?? modelId;
+  const technicalName = model?.display_name ?? catalogueEntry?.display_name;
   const inProgress = downloadInProgress[modelId];
   const downloadError = downloadErrors[modelId];
   const isDownloading =
@@ -75,7 +57,7 @@ export function ModelDownloadCard({
 
   // Progress fraction + total size for the bar / size hint.
   let progressFraction = 0;
-  let totalBytes = 0;
+  let totalBytes = catalogueEntry?.total_size_bytes ?? 0;
   if (inProgress && inProgress.bytes_total > 0) {
     progressFraction = inProgress.bytes_done / inProgress.bytes_total;
     totalBytes = inProgress.bytes_total;
@@ -157,7 +139,9 @@ export function ModelDownloadStatus({
 }) {
   const models = useModelsStore((s) => s.models);
   const modelId =
-    settings === null ? ASR_MODEL_ID : asrModelCandidates(settings)[0];
+    settings === null
+      ? modelForPurpose("qwen_06b").id
+      : asrModelCandidates(settings)[0];
   const ready =
     settings === null
       ? useModelsStore.getState().isAsrModelReady

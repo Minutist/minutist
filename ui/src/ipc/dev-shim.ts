@@ -41,6 +41,7 @@ import type {
   VoiceprintIdentityId,
 } from "./bindings";
 import type { MeetingListEntry, MeetingState } from "./meetings";
+import { bundledModels } from "../state/model-catalogue";
 
 // The activation guard lives in its own data-free module so the main bundle
 // can import it without pulling in any of the sample data below. Re-exported
@@ -48,7 +49,6 @@ import type { MeetingListEntry, MeetingState } from "./meetings";
 export { shouldUseDevShim } from "./dev-shim-guard";
 
 const DEV_MEETING_ID: MeetingId = "dev-meeting-0001";
-const ASR_MODEL_ID = "qwen3-asr-0.6b-q8_0";
 
 // A recording started ~7 minutes ago (wall clock), for elapsed-time display.
 const STARTED_AT_MS = Date.now() - 7 * 60 * 1000 - 24 * 1000;
@@ -61,61 +61,16 @@ const DEV_DEVICES: AudioDevice[] = [
   { id: "aggregate", name: "Aggregate Device (2ch)", is_default: false },
 ];
 
-// DEV-ONLY sample data mirroring resources/models.json — keep in step with the
-// manifest when models change. This is the one remaining hand-kept model list,
-// and it cannot affect the shipped About dialog (production derives its list
-// from the real `list_models` IPC); it only seeds the `vite dev` browser shim.
-const DEV_MODELS: ModelStatus[] = [
-  {
-    id: ASR_MODEL_ID,
-    kind: "asr",
-    display_name: "Qwen3-ASR 0.6B (Q8_0)",
-    status: { state: "available", local_dir: "/dev/models/asr/qwen3-asr" },
-    license: "apache-2.0",
+const DEV_MODELS: ModelStatus[] = bundledModels.map((model) => ({
+  id: model.id,
+  kind: model.kind as ModelStatus["kind"],
+  display_name: model.display_name,
+  license: model.license,
+  status: {
+    state: "available",
+    local_dir: `/dev/models/${model.kind}/${model.id}`,
   },
-  {
-    id: "parakeet-tdt-0.6b-v3-q8_0",
-    kind: "asr",
-    display_name: "Parakeet TDT 0.6B v3 (Q8_0)",
-    status: { state: "available", local_dir: "/dev/models/asr/parakeet-tdt-0.6b-v3-q8_0" },
-    license: "cc-by-4.0",
-  },
-  {
-    id: "qwen3-asr-1.7b-q8_0",
-    kind: "asr",
-    display_name: "Qwen3-ASR 1.7B (Q8_0)",
-    status: { state: "available", local_dir: "/dev/models/asr/qwen3-asr-1.7b" },
-    license: "apache-2.0",
-  },
-  {
-    id: "gemma-4-e4b-it-q4_k_m",
-    kind: "llm",
-    display_name: "Gemma 4 E4B Instruct (Q4_K_M)",
-    status: { state: "available", local_dir: "/dev/models/llm/gemma-4-e4b" },
-    license: "apache-2.0",
-  },
-  {
-    id: "pyannote-segmentation-3-0",
-    kind: "diarize",
-    display_name: "pyannote segmentation 3.0",
-    status: { state: "available", local_dir: "/dev/models/diarize/pyannote" },
-    license: "mit",
-  },
-  {
-    id: "3dspeaker-campplus-zh-en-advanced",
-    kind: "diarize",
-    display_name: "3D-Speaker CAM++ (zh-en 16k common, advanced)",
-    status: { state: "available", local_dir: "/dev/models/diarize/3dspeaker" },
-    license: "apache-2.0",
-  },
-  {
-    id: "bge-m3-q8_0",
-    kind: "embed",
-    display_name: "BGE-M3 (Q8_0)",
-    status: { state: "available", local_dir: "/dev/models/embed/bge-m3" },
-    license: "mit",
-  },
-];
+}));
 
 const DEV_SETTINGS: Settings = {
   input_device_id: "builtin-mic",

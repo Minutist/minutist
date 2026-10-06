@@ -71,6 +71,10 @@ fn make_entry(id: &str, filename: &str, url: &str, content: &[u8]) -> ModelManif
     ModelManifestEntry {
         id: ModelId(id.to_string()),
         kind: ModelKind::Asr,
+        purpose: None,
+        runtime: None,
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "Test".into(),
         license: "apache-2.0".into(),
         total_size_bytes: size,
@@ -83,14 +87,44 @@ fn make_entry(id: &str, filename: &str, url: &str, content: &[u8]) -> ModelManif
     }
 }
 
-fn registry_with_entry(
-    cache_root: PathBuf,
-    entry: ModelManifestEntry,
-) -> ModelRegistry {
+fn registry_with_entry(cache_root: PathBuf, entry: ModelManifestEntry) -> ModelRegistry {
     let (tx, _rx) = broadcast::channel(64);
     ModelRegistry::new(cache_root, vec![entry], tx).expect("registry")
 }
 
+#[test]
+fn wrong_size_model_is_missing_even_with_a_complete_legacy_projector() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let content = make_file_content();
+    let entry = make_entry("test-asr", "weights.gguf", "http://unused", &content);
+    let model_dir = dir.path().join("asr").join(&entry.id.0);
+    std::fs::create_dir_all(&model_dir).expect("model directory");
+    std::fs::write(
+        model_dir.join("weights.gguf"),
+        b"a different, larger legacy model file",
+    )
+    .expect("legacy weights");
+    std::fs::write(model_dir.join("mmproj-old.gguf"), &content).expect("old projector");
+    let registry = registry_with_entry(dir.path().to_owned(), entry);
+    assert!(matches!(
+        registry
+            .get_status(&ModelId::from("test-asr"))
+            .expect("status")
+            .status,
+        ModelStatusState::Missing {
+            bytes_present: 0,
+            ..
+        }
+    ));
+    std::fs::write(model_dir.join("weights.gguf"), &content).expect("current weights");
+    assert!(matches!(
+        registry
+            .get_status(&ModelId::from("test-asr"))
+            .expect("status")
+            .status,
+        ModelStatusState::Available { .. }
+    ));
+}
 // -----------------------------------------------------------------------
 // Test 1: manifest parses cleanly
 // -----------------------------------------------------------------------
@@ -117,6 +151,90 @@ fn manifest_rejects_unsupported_version() {
             assert_eq!(supported, crate::manifest::SUPPORTED_MANIFEST_VERSION);
         }
         other => panic!("expected UnsupportedManifestVersion, got: {other:?}"),
+    }
+}
+
+#[test]
+fn declared_weights_ignore_leftover_projector_and_require_current_weights() {
+    let cache = tempfile::tempdir().expect("tempdir");
+    let mut entry = make_entry(
+        "current-asr",
+        "weights.gguf",
+        "http://example.com/weights",
+        b"weights",
+    );
+    entry.runtime = Some(minutist_common::ModelRuntime {
+        format: minutist_common::ModelFormat::TranscribeGguf,
+        weights: "weights.gguf".into(),
+        projector: None,
+    });
+    let id = entry.id.clone();
+    let registry = registry_with_entry(cache.path().to_path_buf(), entry);
+    let model_dir = cache.path().join("asr").join(&id.0);
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let leftover = model_dir.join("mmproj-old.gguf");
+    std::fs::write(&leftover, b"obsolete projector").unwrap();
+    let declared = registry.model_entry(&id).unwrap();
+    assert!(matches!(
+        declared.weights_path(&model_dir),
+        Err(AppError::ModelLoad { .. })
+    ));
+    let weights = model_dir.join("weights.gguf");
+    std::fs::write(&weights, b"weights").unwrap();
+    assert_eq!(declared.weights_path(&model_dir).unwrap(), weights);
+    std::fs::remove_file(&weights).unwrap();
+    assert!(matches!(
+        declared.weights_path(&model_dir),
+        Err(AppError::ModelLoad { .. })
+    ));
+    assert_eq!(std::fs::read(leftover).unwrap(), b"obsolete projector");
+}
+
+#[test]
+fn manifest_rejects_invalid_or_unlisted_runtime_files() {
+    for field in ["weights", "projector"] {
+        for filename in [
+            "",
+            ".",
+            "..",
+            "../weights.gguf",
+            "dir/weights.gguf",
+            "dir\\weights.gguf",
+            "C:weights.gguf",
+            "unlisted.gguf",
+        ] {
+            let mut manifest: serde_json::Value = serde_json::from_slice(FIXTURE_MANIFEST).unwrap();
+            manifest["models"][0]["runtime"] = serde_json::json!({
+                "format": "transcribe_gguf", "weights": "model.bin", "projector": null
+            });
+            manifest["models"][0]["runtime"][field] = filename.into();
+            assert!(
+                matches!(
+                    parse_manifest(&serde_json::to_vec(&manifest).unwrap()),
+                    Err(crate::error::Error::InvalidManifest { .. })
+                ),
+                "{field}={filename:?} must be rejected"
+            );
+        }
+    }
+}
+
+#[test]
+fn manifest_rejects_duplicate_model_ids_and_purposes() {
+    for duplicate_purpose in [false, true] {
+        let mut manifest: serde_json::Value = serde_json::from_slice(FIXTURE_MANIFEST).unwrap();
+        if duplicate_purpose {
+            manifest["models"][0]["purpose"] = "qwen_06b".into();
+        }
+        let mut duplicate = manifest["models"][0].clone();
+        if duplicate_purpose {
+            duplicate["id"] = "different-model".into();
+        }
+        manifest["models"].as_array_mut().unwrap().push(duplicate);
+        assert!(matches!(
+            parse_manifest(&serde_json::to_vec(&manifest).unwrap()),
+            Err(crate::error::Error::InvalidManifest { .. })
+        ));
     }
 }
 
@@ -223,10 +341,7 @@ async fn ensure_error_on_hash_mismatch_existing_file() {
     // there's no real server here, it will fail with an Http error —
     // which is still an AppError::ModelDownload. The important thing is
     // that it did NOT return Ok.
-    assert!(
-        result.is_err(),
-        "expected error on SHA mismatch, got Ok"
-    );
+    assert!(result.is_err(), "expected error on SHA mismatch, got Ok");
     match result.unwrap_err() {
         AppError::ModelDownload { .. } => {}
         other => panic!("expected ModelDownload, got {other:?}"),
@@ -255,6 +370,10 @@ async fn in_flight_dedup_downloads_once() {
     let entry = ModelManifestEntry {
         id: ModelId("test-model-q8_0".into()),
         kind: ModelKind::Asr,
+        purpose: None,
+        runtime: None,
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "Test".into(),
         license: "apache-2.0".into(),
         total_size_bytes: content.len() as u64,
@@ -267,10 +386,8 @@ async fn in_flight_dedup_downloads_once() {
     };
 
     let (tx, _rx) = broadcast::channel(64);
-    let registry = Arc::new(
-        ModelRegistry::new(dir.path().to_path_buf(), vec![entry], tx)
-            .expect("registry"),
-    );
+    let registry =
+        Arc::new(ModelRegistry::new(dir.path().to_path_buf(), vec![entry], tx).expect("registry"));
 
     let id = ModelId("test-model-q8_0".into());
     let reg1 = Arc::clone(&registry);
@@ -319,10 +436,7 @@ async fn in_flight_dedup_propagates_owner_error_on_failure() {
     // path deterministic rather than scheduling-dependent.
     Mock::given(method("GET"))
         .and(path("/model.bin"))
-        .respond_with(
-            ResponseTemplate::new(500)
-                .set_delay(std::time::Duration::from_millis(150)),
-        )
+        .respond_with(ResponseTemplate::new(500).set_delay(std::time::Duration::from_millis(150)))
         .expect(1)
         .mount(&mock_server)
         .await;
@@ -332,6 +446,10 @@ async fn in_flight_dedup_propagates_owner_error_on_failure() {
     let entry = ModelManifestEntry {
         id: ModelId("test-model-q8_0".into()),
         kind: ModelKind::Asr,
+        purpose: None,
+        runtime: None,
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "Test".into(),
         license: "apache-2.0".into(),
         total_size_bytes: content.len() as u64,
@@ -344,10 +462,8 @@ async fn in_flight_dedup_propagates_owner_error_on_failure() {
     };
 
     let (tx, _rx) = broadcast::channel(64);
-    let registry = Arc::new(
-        ModelRegistry::new(dir.path().to_path_buf(), vec![entry], tx)
-            .expect("registry"),
-    );
+    let registry =
+        Arc::new(ModelRegistry::new(dir.path().to_path_buf(), vec![entry], tx).expect("registry"));
 
     let id = ModelId("test-model-q8_0".into());
     let reg1 = Arc::clone(&registry);
@@ -450,6 +566,10 @@ async fn multi_file_entry_reports_aggregate_progress() {
     let entry = ModelManifestEntry {
         id: ModelId("multi-file-model".into()),
         kind: ModelKind::Asr,
+        purpose: None,
+        runtime: None,
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "Multi".into(),
         license: "apache-2.0".into(),
         total_size_bytes: grand_total,
@@ -470,8 +590,7 @@ async fn multi_file_entry_reports_aggregate_progress() {
     };
 
     let (tx, mut rx) = broadcast::channel(64);
-    let registry =
-        ModelRegistry::new(dir.path().to_path_buf(), vec![entry], tx).expect("registry");
+    let registry = ModelRegistry::new(dir.path().to_path_buf(), vec![entry], tx).expect("registry");
 
     registry
         .ensure(&ModelId("multi-file-model".into()))
@@ -575,56 +694,12 @@ async fn verify_file_hash_missing_file_is_false_not_error() {
 // Test 9: A3's Parakeet GGUF entry is pinned with its verified metadata.
 // -----------------------------------------------------------------------
 
-#[test]
-fn bundled_manifest_includes_transcribe_cpp_parakeet() {
-    const MANIFEST: &str = include_str!("../../../resources/models.json");
-    let entries = parse_manifest(MANIFEST.as_bytes()).expect("bundled manifest parses");
-    let entry = entries
-        .iter()
-        .find(|entry| entry.id.0 == "parakeet-tdt-0.6b-v3-q8_0")
-        .expect("Parakeet transcribe.cpp entry exists");
-
-    assert_eq!(entry.kind, ModelKind::Asr);
-    assert_eq!(entry.license, "cc-by-4.0");
-    assert_eq!(entry.total_size_bytes, 739_508_576);
-    assert_eq!(entry.files.len(), 1);
-    assert_eq!(entry.files[0].filename, "parakeet-tdt-0.6b-v3-Q8_0.gguf");
-    assert_eq!(entry.files[0].size, 739_508_576);
-    assert_eq!(
-        entry.files[0].sha256,
-        "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7"
-    );
-    assert!(
-        entry.files[0]
-            .url
-            .contains("/resolve/e8d63de0b525375ed2e8d99e2f6f0d1ac721c1dc/"),
-        "the Parakeet download URL must pin the verified source commit"
-    );
-
-    let cache = tempfile::tempdir().expect("tempdir");
-    let (tx, _rx) = broadcast::channel(64);
-    let registry =
-        ModelRegistry::new(cache.path().to_path_buf(), entries, tx).expect("registry");
-    assert!(
-        registry
-            .list_models()
-            .iter()
-            .any(|status| status.id.0 == "parakeet-tdt-0.6b-v3-q8_0"),
-        "the registry must expose Parakeet through the model list"
-    );
-}
-
 #[tokio::test]
 #[ignore = "requires MINUTIST_TC_PARAKEET_PATH pointing to the 739 MB model file"]
 async fn bundled_parakeet_gguf_hash_matches_pinned_manifest() {
     use crate::registry::verify_file_hash;
 
-    const MANIFEST: &str = include_str!("../../../resources/models.json");
-    let entries = parse_manifest(MANIFEST.as_bytes()).expect("bundled manifest parses");
-    let entry = entries
-        .iter()
-        .find(|entry| entry.id.0 == "parakeet-tdt-0.6b-v3-q8_0")
-        .expect("Parakeet transcribe.cpp entry exists");
+    let entry = minutist_common::model_for_purpose(minutist_common::ModelPurpose::ParakeetTdtV3);
     let path = std::env::var("MINUTIST_TC_PARAKEET_PATH")
         .expect("MINUTIST_TC_PARAKEET_PATH must point to the pinned GGUF");
 

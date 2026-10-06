@@ -53,9 +53,8 @@ impl ModelRegistry {
         manifest: Vec<ModelManifestEntry>,
         event_tx: broadcast::Sender<AppEvent>,
     ) -> AppResult<Self> {
-        let http = reqwest::Client::builder()
-            .build()
-            .map_err(Error::Http)?;
+        minutist_common::validate_model_manifest(&manifest)?;
+        let http = reqwest::Client::builder().build().map_err(Error::Http)?;
 
         Ok(Self {
             cache_root,
@@ -108,7 +107,7 @@ impl ModelRegistry {
 
     /// Snapshot status of one model.
     pub fn get_status(&self, model_id: &ModelId) -> AppResult<ModelStatus> {
-        let entry = self.find_entry(model_id)?;
+        let entry = self.model_entry(model_id)?;
         Ok(self.status_for(entry))
     }
 
@@ -120,7 +119,7 @@ impl ModelRegistry {
     /// outcome — the same `Ok(PathBuf)` on success, or the owner's real
     /// `AppError` on failure.
     pub async fn ensure(&self, model_id: &ModelId) -> AppResult<PathBuf> {
-        let entry = self.find_entry(model_id)?.clone();
+        let entry = self.model_entry(model_id)?.clone();
         let model_dir = self.model_dir(&entry);
 
         // Fast path: files already present and hashes match.
@@ -192,7 +191,8 @@ impl ModelRegistry {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    fn find_entry(&self, model_id: &ModelId) -> AppResult<&ModelManifestEntry> {
+    /// Retrieve the exact catalogue entry used for downloading and inference.
+    pub fn model_entry(&self, model_id: &ModelId) -> AppResult<&ModelManifestEntry> {
         self.manifest
             .iter()
             .find(|e| &e.id == model_id)
@@ -300,9 +300,7 @@ impl ModelRegistry {
         let mut hasher = Sha256::new();
         let mut bytes_done: u64 = 0;
 
-        let (fs_file, request_builder) = if existing_bytes > 0
-            && existing_bytes < file.size
-        {
+        let (fs_file, request_builder) = if existing_bytes > 0 && existing_bytes < file.size {
             tracing::info!(
                 target: "model-registry",
                 model_id = %model_id.0,
@@ -375,9 +373,7 @@ impl ModelRegistry {
         }
 
         if !response.status().is_success() {
-            return Err(Error::Http(
-                response.error_for_status().unwrap_err(),
-            ));
+            return Err(Error::Http(response.error_for_status().unwrap_err()));
         }
 
         tracing::info!(
@@ -523,8 +519,10 @@ fn compute_status_sync(entry: &ModelManifestEntry, model_dir: &Path) -> ModelSta
         match std::fs::metadata(&path) {
             Ok(m) => {
                 let on_disk = m.len();
-                bytes_present += on_disk;
-                if on_disk < file.size {
+                if on_disk <= file.size {
+                    bytes_present += on_disk;
+                }
+                if !m.is_file() || on_disk != file.size {
                     all_full = false;
                 }
             }

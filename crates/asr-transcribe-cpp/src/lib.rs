@@ -364,13 +364,16 @@ fn is_degenerate_repetition(text: &str) -> bool {
 // Model backends
 // ---------------------------------------------------------------------------
 
-/// Manifest id, used only in error context.
-const PARAKEET_MODEL_ID: &str = "parakeet-tdt-0.6b-v3-q8_0";
+fn parakeet_model_id() -> &'static str {
+    &minutist_common::model_for_purpose(minutist_common::ModelPurpose::ParakeetTdtV3)
+        .id
+        .0
+}
 
 /// Construction inputs for [`ParakeetBackend`].
 #[derive(Debug, Clone)]
 pub struct ParakeetConfig {
-    /// Path to `parakeet-tdt-0.6b-v3-Q8_0.gguf`.
+    /// Resolved weights path from the model catalogue.
     pub model_path: PathBuf,
     /// Which compute backend to request. Per Q3 (see
     /// `ROADMAP_asr-transcribe-cpp-migration.md`), the caller passes
@@ -410,7 +413,7 @@ pub struct ParakeetBackend {
 
 impl ParakeetBackend {
     pub fn new(config: ParakeetConfig) -> AppResult<Self> {
-        require_model_file(&config.model_path, PARAKEET_MODEL_ID)?;
+        require_model_file(&config.model_path, parakeet_model_id())?;
         let _load_guard = MODEL_LOAD_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -422,7 +425,7 @@ impl ParakeetBackend {
                 device: None,
             },
         )
-        .map_err(|e| map_load_error(PARAKEET_MODEL_ID, e))?;
+        .map_err(|e| map_load_error(parakeet_model_id(), e))?;
 
         tracing::info!(
             target: "asr-transcribe-cpp",
@@ -436,7 +439,7 @@ impl ParakeetBackend {
                 n_threads: config.n_threads,
                 ..Default::default()
             })
-            .map_err(|e| map_load_error(PARAKEET_MODEL_ID, e))?;
+            .map_err(|e| map_load_error(parakeet_model_id(), e))?;
 
         Ok(Self { session })
     }
@@ -456,7 +459,7 @@ impl AsrBackend for ParakeetBackend {
             timestamps: TimestampKind::Word,
             ..Default::default()
         };
-        run_chunk(PARAKEET_MODEL_ID, &mut self.session, chunk, &options)
+        run_chunk(parakeet_model_id(), &mut self.session, chunk, &options)
     }
 }
 
@@ -1129,6 +1132,4 @@ mod tests {
             "Qwen repetition score is too high: {text:?}"
         );
     }
-
-
 }

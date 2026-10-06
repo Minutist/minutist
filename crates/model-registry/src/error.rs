@@ -26,6 +26,9 @@ pub enum Error {
     #[error("unsupported manifest version {found} (supported: {supported})")]
     UnsupportedManifestVersion { found: u32, supported: u32 },
 
+    #[error("invalid model manifest: {source}")]
+    InvalidManifest { source: AppError },
+
     #[error("cancelled")]
     Cancelled,
 }
@@ -56,6 +59,7 @@ impl From<Error> for AppError {
             UnsupportedManifestVersion { found, supported } => AppError::ModelDownload {
                 context: format!("unsupported manifest version {found} (supported: {supported})"),
             },
+            InvalidManifest { source } => source,
             Cancelled => AppError::Cancelled,
         }
     }

@@ -39,8 +39,11 @@ param(
     # Windows-side mirror directory; cargo builds here.
     [string]$BuildDir = 'C:\Users\anl\meeting-app',
 
-    # Windows path to the transcribe.cpp-compatible Qwen3-ASR model GGUF.
-    [string]$AsrModelPath  = 'C:\Users\anl\qwen3-asr-gguf\Qwen3-ASR-0.6B-Q8_0.gguf'
+    # Override for an externally staged model. Otherwise use the catalogue cache.
+    [string]$AsrModelPath = '',
+
+    [ValidateSet('qwen_06b', 'qwen_17b')]
+    [string]$AsrPurpose = 'qwen_06b'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +54,14 @@ $ErrorActionPreference = 'Stop'
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 . "$PSScriptRoot\lib\vulkan-env.ps1"
 
-# Staged transcribe.cpp Qwen3-ASR Q8_0 model file.
+if (-not $AsrModelPath) {
+    $catalogue = Get-Content "$PSScriptRoot\..\resources\models.json" -Raw | ConvertFrom-Json
+    $model = @($catalogue.models | Where-Object { $_.purpose -eq $AsrPurpose })
+    if ($model.Count -ne 1 -or $model[0].runtime.format -ne 'transcribe_gguf') {
+        throw "Catalogue must declare one transcribe.cpp model for $AsrPurpose"
+    }
+    $AsrModelPath = Join-Path "$env:APPDATA\ai.minutist\models\asr\$($model[0].id)" $model[0].runtime.weights
+}
 $env:MINUTIST_TC_QWEN_PATH = $AsrModelPath
 
 if (-not (Test-Path $env:MINUTIST_TC_QWEN_PATH)) {

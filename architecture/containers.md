@@ -14,21 +14,20 @@
 | **Meeting filesystem** | Per-meeting directories under `{app-data}/meetings/{uuid}/` | Persistent | Authoritative store for audio, transcript, notes, summary, metadata. |
 | **Minutist Server** | Rust headless binary (`minutist-hub`), tokio multi-threaded; systemd unit / OCI container | Always-on, user-installed (optional) | The user's own always-on node: a sync hub other devices converge through, and (post-launch) a GPU processing node. Pairs into the device mesh like a desktop; holds meeting plaintext in its OWN data root. The user owns the hardware, so it sits in the same trust boundary as the desktop — distinct from the hosted relay, which only ever brokers ciphertext. |
 
-## Why two native libs and not one
+## Native inference runtimes
 
-`llama.cpp` and `sherpa-onnx` ship as separate native dependencies because
-they serve different inference shapes:
+The model catalogue declares the runtime format and files each consumer opens:
 
-- llama.cpp backs the Qwen3-ASR tiers (the fallback ASR path for languages
-  Parakeet doesn't cover) and the summary LLM — one runtime for two workloads.
-- sherpa-onnx backs the primary ASR engine (Parakeet TDT, English + 24 EU
-  languages) and diarization. We do not own enough audio / ML engineering
-  capacity to reimplement Parakeet TDT, the pyannote/segmentation-3.0 (MIT)
-  segmentation model, or the 3D-Speaker CAM++ (Apache-2.0) speaker embeddings
-  plus clustering. It's a hard external dependency at the runtime layer.
+- transcribe.cpp loads the single-file GGUFs for both Parakeet and Qwen ASR.
+- llama.cpp loads summary/chat weights, retrieval embeddings and document
+  vision projectors. These GGUFs are not interchangeable with transcribe.cpp
+  ASR conversions.
+- sherpa-onnx loads the ONNX segmentation and speaker-embedding models used
+  for diarization.
 
-The cost is an extra 50-80 MB of native libs in the bundle and a second
-backend to keep up to date. Worth it.
+Runtime selection follows the declared catalogue format, not a `.gguf` or
+`.onnx` directory scan. Windows packages isolate transcribe.cpp's GGML in
+shared DLLs from the statically linked llama.cpp runtime.
 
 ## Data flow
 

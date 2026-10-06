@@ -42,7 +42,9 @@ use minutist_common::{
     ModelManifestEntry, Segment,
 };
 use model_registry::ModelRegistry;
-use orchestrator::test_support::{build_meeting, load_fixture_wav, test_orchestrator, StubAsrBackend};
+use orchestrator::test_support::{
+    build_meeting, load_fixture_wav, test_orchestrator, StubAsrBackend,
+};
 use orchestrator::Orchestrator;
 use persistence::MeetingIndex;
 use settings::{JsonFileStore, SettingsHandle};
@@ -225,6 +227,14 @@ fn build_manifest_entry(model_path: &Path) -> ModelManifestEntry {
     ModelManifestEntry {
         id: ModelId::from("qwen3-asr-0.6b-q8_0"),
         kind: ModelKind::Asr,
+        purpose: None,
+        runtime: Some(minutist_common::ModelRuntime {
+            format: minutist_common::ModelFormat::TranscribeGguf,
+            weights: "Qwen3-ASR-0.6B-Q8_0.gguf".into(),
+            projector: None,
+        }),
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: "Qwen3-ASR 0.6B (Q8_0)".to_string(),
         license: "apache-2.0".to_string(),
         total_size_bytes: model_size,
@@ -261,7 +271,6 @@ fn link_or_copy(src: &Path, dst: &Path) {
     }
     std::fs::copy(src, dst).unwrap_or_else(|e| panic!("link/copy {src:?} -> {dst:?}: {e}"));
 }
-
 
 fn samples_to_streams(
     samples: Vec<f32>,
@@ -385,7 +394,10 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
             Err(broadcast::error::TryRecvError::Closed) => break,
         }
     }
-    assert!(got_live_segment, "live pipeline must emit a transcript segment");
+    assert!(
+        got_live_segment,
+        "live pipeline must emit a transcript segment"
+    );
 
     let meta = orch.stop().await.expect("stop recording");
     let meeting_id = meta.uuid;
@@ -398,7 +410,10 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     // Capture the live transcript, then deliberately corrupt transcript.json so
     // we can prove re_transcribe REWRITES it.
     let live_transcript = persistence::read_transcript(&meeting_dir).expect("read live transcript");
-    assert!(!live_transcript.is_empty(), "live transcript must be non-empty");
+    assert!(
+        !live_transcript.is_empty(),
+        "live transcript must be non-empty"
+    );
     std::fs::write(
         meeting_dir.join("transcript.json"),
         serde_json::to_vec_pretty(&Vec::<Segment>::new()).unwrap(),
@@ -435,7 +450,9 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     let drain_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < drain_deadline {
         match event_rx.try_recv() {
-            Ok(AppEvent::TranscriptSegment { meeting_id: mid, .. }) => {
+            Ok(AppEvent::TranscriptSegment {
+                meeting_id: mid, ..
+            }) => {
                 assert_eq!(mid, meeting_id, "event meeting_id must match");
                 got_retranscribe_event = true;
                 break;
@@ -507,7 +524,10 @@ async fn re_transcribe_with_stub_backend_rewrites_transcript_over_fixture() {
         .await
         .expect("seed index from disk");
     let seeded = index.list_meetings().await.expect("list seeded");
-    let seeded_row = seeded.iter().find(|r| r.id == meeting_id).expect("seeded row");
+    let seeded_row = seeded
+        .iter()
+        .find(|r| r.id == meeting_id)
+        .expect("seeded row");
     assert!(
         seeded_row.excerpt.is_none(),
         "index excerpt must be None before re-transcribe (transcript empty)"
@@ -534,7 +554,10 @@ async fn re_transcribe_with_stub_backend_rewrites_transcript_over_fixture() {
     let mut got_event = false;
     loop {
         match event_rx.try_recv() {
-            Ok(AppEvent::TranscriptSegment { meeting_id: mid, segment }) => {
+            Ok(AppEvent::TranscriptSegment {
+                meeting_id: mid,
+                segment,
+            }) => {
                 assert_eq!(mid, meeting_id, "event meeting_id must match");
                 if segment.text.contains("stub") {
                     got_event = true;

@@ -24,6 +24,7 @@ import {
   forcedParakeetNeedsWarning,
   readAsrModelSelection,
 } from "../state/asr-model-selection-settings";
+import { modelForPurpose } from "../state/model-catalogue";
 import { readLiveAgentMode } from "../state/live-agent-settings";
 import { readPreloadSummariser } from "../state/preload-summariser-settings";
 import { readCaptureSystemAudio } from "../state/system-audio-settings";
@@ -292,22 +293,28 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
               }
             >
               <option value="auto">Auto</option>
-              <option value="parakeet_tdt_v3">Parakeet TDT v3</option>
-              <option value="qwen_06b">Qwen3-ASR 0.6B</option>
-              <option value="qwen_17b">Qwen3-ASR 1.7B</option>
+              <option value="parakeet_tdt_v3">
+                {modelForPurpose("parakeet_tdt_v3").display_name}
+              </option>
+              <option value="qwen_06b">
+                {modelForPurpose("qwen_06b").display_name}
+              </option>
+              <option value="qwen_17b">
+                {modelForPurpose("qwen_17b").display_name}
+              </option>
             </select>
             <p className="settings-drawer__hint">
-              Auto uses Parakeet for supported selected languages, otherwise
-              Qwen. GPU acceleration controls placement, not the Auto model
-              choice.
+              Auto uses {modelForPurpose("parakeet_tdt_v3").display_name} for
+              supported selected languages, otherwise a broad-language speech
+              model. GPU acceleration controls placement, not the Auto model choice.
             </p>
             {forcedParakeetNeedsWarning(
               asrModelSelection,
               transcriptionLanguage,
             ) && (
               <p className="settings-drawer__hint" role="alert">
-                Parakeet supports English and European languages. It remains
-                selected for this language, but transcription may be unreliable.
+                This model does not support the selected language. It remains
+                selected, but transcription may be unreliable.
               </p>
             )}
           </div>

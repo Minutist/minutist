@@ -7,38 +7,13 @@
  * otherwise the Qwen tier that fits. Explicit selections are never substituted.
  */
 import type { AsrModelSelection, ModelStatus, Settings } from "../ipc/bindings";
+import { modelForPurpose } from "./model-catalogue";
 
-export const PARAKEET_MODEL_ID = "parakeet-tdt-0.6b-v3-q8_0";
-export const QWEN_06B_MODEL_ID = "qwen3-asr-0.6b-q8_0";
-export const QWEN_17B_MODEL_ID = "qwen3-asr-1.7b-q8_0";
-
-const PARAKEET_LANGUAGE_NAMES: Record<string, true> = {
-  bulgarian: true,
-  croatian: true,
-  czech: true,
-  danish: true,
-  dutch: true,
-  english: true,
-  estonian: true,
-  finnish: true,
-  french: true,
-  german: true,
-  greek: true,
-  hungarian: true,
-  italian: true,
-  latvian: true,
-  lithuanian: true,
-  maltese: true,
-  polish: true,
-  portuguese: true,
-  romanian: true,
-  russian: true,
-  slovak: true,
-  slovenian: true,
-  spanish: true,
-  swedish: true,
-  ukrainian: true,
-};
+function parakeetSupportsLanguage(language: string): boolean {
+  return modelForPurpose("parakeet_tdt_v3").languages?.includes(
+    language.trim().toLocaleLowerCase(),
+  ) === true;
+}
 
 /** Whether a forced Parakeet selection needs a language-compatibility warning. */
 export function forcedParakeetNeedsWarning(
@@ -47,9 +22,7 @@ export function forcedParakeetNeedsWarning(
 ): boolean {
   return (
     selection === "parakeet_tdt_v3" &&
-    PARAKEET_LANGUAGE_NAMES[
-      transcriptionLanguage.trim().toLocaleLowerCase()
-    ] !== true
+    !parakeetSupportsLanguage(transcriptionLanguage)
   );
 }
 
@@ -70,21 +43,19 @@ export function asrModelCandidates(settings: Settings | null): string[] {
   const selection = readAsrModelSelection(settings);
   switch (selection) {
     case "parakeet_tdt_v3":
-      return [PARAKEET_MODEL_ID];
     case "qwen_06b":
-      return [QWEN_06B_MODEL_ID];
     case "qwen_17b":
-      return [QWEN_17B_MODEL_ID];
+      return [modelForPurpose(selection).id];
     case "auto": {
       const language = settings?.transcription_language ?? "English";
-      if (
-        PARAKEET_LANGUAGE_NAMES[
-          language.trim().toLocaleLowerCase()
-        ] === true
-      ) {
-        return [PARAKEET_MODEL_ID, QWEN_06B_MODEL_ID, QWEN_17B_MODEL_ID];
+      if (parakeetSupportsLanguage(language)) {
+        return ["parakeet_tdt_v3", "qwen_06b", "qwen_17b"].map(
+          (purpose) => modelForPurpose(purpose).id,
+        );
       }
-      return [QWEN_06B_MODEL_ID, PARAKEET_MODEL_ID, QWEN_17B_MODEL_ID];
+      return ["qwen_06b", "parakeet_tdt_v3", "qwen_17b"].map(
+        (purpose) => modelForPurpose(purpose).id,
+      );
     }
   }
 }

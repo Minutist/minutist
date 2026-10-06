@@ -30,5 +30,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Vec<ModelManifestEntry>, Error> {
             supported: SUPPORTED_MANIFEST_VERSION,
         });
     }
+    minutist_common::validate_model_manifest(&mf.models)
+        .map_err(|source| Error::InvalidManifest { source })?;
     Ok(mf.models)
 }

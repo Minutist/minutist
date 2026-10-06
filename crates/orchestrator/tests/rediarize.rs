@@ -25,9 +25,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use minutist_common::{
-    AppEvent, ModelFileEntry, ModelId, ModelKind, ModelManifestEntry, Segment,
-};
+use minutist_common::{AppEvent, ModelFileEntry, ModelId, ModelKind, ModelManifestEntry, Segment};
 use model_registry::ModelRegistry;
 use orchestrator::test_support::build_meeting;
 use orchestrator::Orchestrator;
@@ -70,11 +68,25 @@ fn sha256_of_file(path: &Path) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn diarize_entry(id: &str, display: &str, license: &str, filename: &str, path: &Path) -> ModelManifestEntry {
+fn diarize_entry(
+    id: &str,
+    display: &str,
+    license: &str,
+    filename: &str,
+    path: &Path,
+) -> ModelManifestEntry {
     let size = std::fs::metadata(path).expect("stat model").len();
     ModelManifestEntry {
         id: ModelId::from(id),
         kind: ModelKind::Diarize,
+        purpose: None,
+        runtime: Some(minutist_common::ModelRuntime {
+            format: minutist_common::ModelFormat::SherpaOnnx,
+            weights: filename.to_string(),
+            projector: None,
+        }),
+        languages: Vec::new(),
+        gpu_memory_bytes: None,
         display_name: display.to_string(),
         license: license.to_string(),
         total_size_bytes: size,
@@ -122,8 +134,8 @@ fn load_diarizer_fixture(filename: &str) -> Vec<f32> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/diarizer/tests/fixtures")
         .join(filename);
-    let mut reader = hound::WavReader::open(&fixture)
-        .unwrap_or_else(|e| panic!("cannot open {fixture:?}: {e}"));
+    let mut reader =
+        hound::WavReader::open(&fixture).unwrap_or_else(|e| panic!("cannot open {fixture:?}: {e}"));
     let spec = reader.spec();
     assert_eq!(spec.channels, 1, "fixture must be mono");
     assert_eq!(spec.sample_rate, 16_000, "fixture must be 16 kHz");
@@ -182,7 +194,10 @@ async fn run_gated_rediarize_over_fixture(fixture_filename: &str, expected_speak
             return;
         }
     };
-    assert!(seg_path.exists(), "segmentation model missing: {seg_path:?}");
+    assert!(
+        seg_path.exists(),
+        "segmentation model missing: {seg_path:?}"
+    );
     assert!(emb_path.exists(), "embedding model missing: {emb_path:?}");
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -194,7 +209,13 @@ async fn run_gated_rediarize_over_fixture(fixture_filename: &str, expected_speak
     let emb_filename = emb_path.file_name().unwrap().to_string_lossy().to_string();
 
     let manifest = vec![
-        diarize_entry(SEG_MODEL_ID, "pyannote segmentation 3.0", "mit", &seg_filename, &seg_path),
+        diarize_entry(
+            SEG_MODEL_ID,
+            "pyannote segmentation 3.0",
+            "mit",
+            &seg_filename,
+            &seg_path,
+        ),
         diarize_entry(
             EMB_MODEL_ID,
             "3D-Speaker CAM++",
@@ -229,7 +250,13 @@ async fn run_gated_rediarize_over_fixture(fixture_filename: &str, expected_speak
     }
     assert!(segments.len() >= 6, "fixture must yield several segments");
 
-    let meeting_id = build_meeting(&persistence_root, "Gated rediarize", &samples, &segments, &[]);
+    let meeting_id = build_meeting(
+        &persistence_root,
+        "Gated rediarize",
+        &samples,
+        &segments,
+        &[],
+    );
     let meeting_dir = persistence_root.join(meeting_id.0.to_string());
 
     let index = MeetingIndex::open(":memory:").await.expect("open index");
@@ -257,7 +284,10 @@ async fn run_gated_rediarize_over_fixture(fixture_filename: &str, expected_speak
         meta.speaker_count, expected_speakers,
         "speaker_count must equal the fixture's genuine speaker count under the production config"
     );
-    assert!(meta.diarizer.is_some(), "diarizer descriptor must be recorded");
+    assert!(
+        meta.diarizer.is_some(),
+        "diarizer descriptor must be recorded"
+    );
 
     // index row speaker_count refreshed.
     let rows = index.list_meetings().await.expect("list");
@@ -269,7 +299,10 @@ async fn run_gated_rediarize_over_fixture(fixture_filename: &str, expected_speak
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         match event_rx.try_recv() {
-            Ok(AppEvent::DiarizationComplete { meeting_id: mid, speaker_count }) => {
+            Ok(AppEvent::DiarizationComplete {
+                meeting_id: mid,
+                speaker_count,
+            }) => {
                 assert_eq!(mid, meeting_id);
                 assert_eq!(speaker_count, meta.speaker_count);
                 got = true;

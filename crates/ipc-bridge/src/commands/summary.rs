@@ -7,20 +7,19 @@
 //! re_transcribe stub-backend seam).
 use super::*;
 
-
 /// Run summarisation for a meeting (FR-30): produce `summary.md` and emit
 /// `AppEvent::SummaryReady`.
 ///
 /// Pipeline:
 /// 1. Resolve the LLM model id — `settings.llm_model_id` if set, else the
-///    bundled default [`DEFAULT_LLM_MODEL_ID`].
+///    catalogue default (`ModelPurpose::DefaultLlm`).
 /// 2. Resolve the model **directory** via `Orchestrator::ensure_model_path`
 ///    (downloads + verifies when absent). This keeps the `model-registry` edge
 ///    in the orchestrator — there is **no** `orchestrator → summariser` edge;
 ///    the summariser is loaded here, in `ipc-bridge` (the granted
 ///    `ipc-bridge → summariser` edge).
-/// 3. Open a [`LlamaSummariser`] over the single `.gguf` in that directory
-///    (skipping any `mmproj-*`), read the transcript + notes markdown, run the
+/// 3. Open a [`LlamaSummariser`] over the catalogue-declared weights, read the
+///    transcript + notes markdown, run the
 ///    summary, and write `summary.md` — **all on `spawn_blocking`** because the
 ///    summariser's `open` + `summarise` are heavy and synchronous (the
 ///    threading-model rule: inference on `spawn_blocking`, never in a handler).
@@ -32,10 +31,7 @@ use super::*;
 /// `spawn_blocking`.
 #[tauri::command]
 #[specta::specta]
-pub async fn summarise_meeting(
-    meeting_id: MeetingId,
-    state: State<'_, IpcState>,
-) -> AppResult<()> {
+pub async fn summarise_meeting(meeting_id: MeetingId, state: State<'_, IpcState>) -> AppResult<()> {
     // The whole summarise body (held-model resolve → summarise-with-progress →
     // index refresh → `SummaryReady`) is extracted into [`run_held_summarise`] so
     // BOTH this user-triggered command and the post-stop auto-summarise chain
@@ -63,10 +59,7 @@ pub async fn summarise_meeting(
 ///
 /// Returns the summary markdown on success. The heavy `summarise` runs on
 /// `spawn_blocking`, per the threading-model rule.
-pub async fn run_held_summarise(
-    handles: &ChatHandles,
-    meeting_id: MeetingId,
-) -> AppResult<String> {
+pub async fn run_held_summarise(handles: &ChatHandles, meeting_id: MeetingId) -> AppResult<String> {
     let current = handles.settings.current();
     let event_tx = &handles.event_tx;
 
@@ -583,22 +576,15 @@ pub(crate) fn resolve_summariser_gpu_layers(enabled: bool) -> u32 {
     }
 }
 
-/// Open a [`LlamaSummariser`] over the single `.gguf` weights file in
-/// `model_dir`, skipping any `mmproj-*` multimodal projector.
-///
-/// `n_gpu_layers` is the runtime-resolved GPU-offload count (see
-/// [`resolve_summariser_gpu_layers`]); it is set on the `SummariserConfig` so
-/// the summariser honours the `gpu_acceleration` setting.
-///
-/// The LLM is text-only (the bundled Gemma 4 GGUF ships without a projector),
-/// but the helper defends against a directory that also contains an `mmproj-*`
-/// file so the wrong file is never loaded. A missing or ambiguous weights file
-/// is an `AppError::ModelLoad`.
+/// Open a [`LlamaSummariser`] over the catalogue-declared weights.
+/// `n_gpu_layers` honours the runtime GPU placement decision.
 pub(crate) fn open_summariser_in_dir(
+    entry: &minutist_common::ModelManifestEntry,
     model_dir: &Path,
     n_gpu_layers: u32,
 ) -> Result<LlamaSummariser, AppError> {
-    let gguf_path = find_gguf_weights(model_dir)?;
+    require_llama_runtime(entry)?;
+    let gguf_path = entry.weights_path(model_dir)?;
     let config = SummariserConfig {
         n_gpu_layers,
         ..SummariserConfig::default()
@@ -606,41 +592,19 @@ pub(crate) fn open_summariser_in_dir(
     LlamaSummariser::open(gguf_path, config)
 }
 
-/// Locate the single non-`mmproj` `.gguf` file in `model_dir`.
-pub(crate) fn find_gguf_weights(model_dir: &Path) -> Result<std::path::PathBuf, AppError> {
-    let read_dir = std::fs::read_dir(model_dir).map_err(|e| AppError::ModelLoad {
-        model_id: model_dir.display().to_string(),
-        context: format!("cannot read model directory: {e}"),
-    })?;
-
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-        let is_gguf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        // Skip the multimodal projector — the summariser uses the text weights.
-        if is_gguf && !name.to_ascii_lowercase().starts_with("mmproj") {
-            candidates.push(path);
-        }
+/// Reject a catalogue entry that cannot be loaded by llama.cpp.
+pub(crate) fn require_llama_runtime(
+    entry: &minutist_common::ModelManifestEntry,
+) -> Result<(), AppError> {
+    if entry.runtime.as_ref().map(|runtime| runtime.format)
+        != Some(minutist_common::ModelFormat::LlamaGguf)
+    {
+        return Err(AppError::ModelLoad {
+            model_id: entry.id.0.clone(),
+            context: "llama.cpp requires declared llama_gguf runtime".into(),
+        });
     }
-
-    match candidates.len() {
-        1 => Ok(candidates.pop().expect("len == 1")),
-        0 => Err(AppError::ModelLoad {
-            model_id: model_dir.display().to_string(),
-            context: "no .gguf weights file found in model directory".into(),
-        }),
-        n => Err(AppError::ModelLoad {
-            model_id: model_dir.display().to_string(),
-            context: format!("expected one .gguf weights file, found {n}"),
-        }),
-    }
+    Ok(())
 }
 
 /// Emit `AppEvent::SummaryReady { meeting_id }` on the shared broadcast sender.
@@ -673,7 +637,9 @@ pub(crate) fn emit_summary_queued(event_tx: &broadcast::Sender<AppEvent>, meetin
 /// was deferred (a new recording started) or failed, so no `summary.md` was
 /// written. The webview clears the busy state and offers the manual `Summarise`
 /// action. A send with no live subscribers is not an error.
-pub(crate) fn emit_summary_unavailable(event_tx: &broadcast::Sender<AppEvent>, meeting_id: MeetingId) {
+pub(crate) fn emit_summary_unavailable(
+    event_tx: &broadcast::Sender<AppEvent>,
+    meeting_id: MeetingId,
+) {
     let _ = event_tx.send(AppEvent::SummaryUnavailable { meeting_id });
 }
-

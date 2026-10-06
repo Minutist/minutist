@@ -144,6 +144,14 @@ placement, the live-agent gate, ASR-engine selection, voiceprint vector
 maths), and the shared atomic-write (`fs::write_atomic`) and
 process-wide-`LlamaBackend` primitives other crates build on.
 
+**Model catalogue:** `resources/models.json` owns model IDs, semantic purposes,
+runtime formats, exact weights/projector filenames, immutable download URLs,
+sizes, hashes, licences, language capabilities, GPU memory estimates and UI
+labels/descriptions. `common` parses it once and exposes `bundled_models`,
+`model_for_purpose`, `bundled_model` and declared-file path resolution on
+`ModelManifestEntry`. Inference consumers resolve those paths, never the first
+file matching an extension in a cache directory.
+
 **Dependency rule:** `common` depends on nothing else in this workspace.
 Every other crate may depend on `common`; `common` may never depend on
 them. Adding, removing, or changing a public item here is an
@@ -293,8 +301,8 @@ The on-disk model cache, model-manifest schema, and download/verification
 pipeline for ML model files.
 
 **Owns:** the only crate allowed to write under `{app-data}/models/`;
-parses `resources/models.json`; per-kind cache layout (`asr/`, `llm/`,
-`diarize/`); in-flight `ensure()` deduplication via a
+validates manifests against the shared catalogue schema; per-kind cache layout
+(`asr/`, `llm/`, `diarize/`, `embed/`); in-flight `ensure()` deduplication via a
 `tokio::sync::watch` channel; acts as a first-class `AppEvent` source by
 emitting `ModelDownloadProgress` on the same shared broadcast channel the
 orchestrator uses, throttled to ~10Hz and reported against each entry's
@@ -302,8 +310,11 @@ aggregate byte total so multi-file models drive one monotonic bar;
 verification failures return to the `ensure` caller rather than the
 broadcast bus; manifest URLs must pin an immutable commit revision.
 
-**Dependency shape:** a leaf-ish crate consumed by `app-main`/`ipc-bridge`
-for model resolution; no unusual edges.
+**Dependency shape:** consumed by `app-main` and `orchestrator` for verified
+model resolution. IPC consumers use the common catalogue and resolve cache
+directories through the orchestrator, without a direct registry edge. The
+webview imports the same JSON catalogue for model options, download roles and
+development data, rather than maintaining another model list.
 
 See `crates/model-registry/src/lib.rs` for implementation detail.
 

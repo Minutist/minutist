@@ -1739,7 +1739,9 @@ pub enum AsrModelSelection {
     #[default]
     Auto,
     ParakeetTdtV3,
+    #[serde(rename = "qwen_06b")]
     Qwen06B,
+    #[serde(rename = "qwen_17b")]
     Qwen17B,
 }
 

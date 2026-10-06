@@ -414,9 +414,12 @@ single-file GGUF per model tier. `asr-parakeet` remains only as a legacy
 workspace crate pending A5 deletion.
 
 `settings.asr_model_selection: AsrModelSelection` is the persistent model
-contract. It is resolved once at recording start and for every offline ASR
-entry point by `runner::resolve_asr_config`; its pure language route is
-`common::asr_engine_for_selection`:
+contract. Its JSON / IPC values are `auto`, `parakeet_tdt_v3`, `qwen_06b`, and
+`qwen_17b`. The Qwen variants have explicit Serde names to match the frontend
+bindings, since automatic snake_case conversion produces different names
+around the tier digits. It is resolved once at recording start and for every
+offline ASR entry point by `runner::resolve_asr_config`; its pure language route
+is `common::asr_engine_for_selection`:
 
 - **Auto** (default): an explicitly selected Parakeet-supported language routes
   to Parakeet. `Auto-detect`, Arabic, and every other language route to Qwen

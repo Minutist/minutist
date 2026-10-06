@@ -1352,21 +1352,21 @@ mod tests {
     }
 
     #[test]
-    fn asr_model_selection_round_trips() {
-        for selection in [
-            AsrModelSelection::Auto,
-            AsrModelSelection::ParakeetTdtV3,
-            AsrModelSelection::Qwen06B,
-            AsrModelSelection::Qwen17B,
+    fn asr_model_selection_accepts_ui_values_and_persists_them() {
+        for (wire_value, selection) in [
+            ("auto", AsrModelSelection::Auto),
+            ("parakeet_tdt_v3", AsrModelSelection::ParakeetTdtV3),
+            ("qwen_06b", AsrModelSelection::Qwen06B),
+            ("qwen_17b", AsrModelSelection::Qwen17B),
         ] {
-            let original = Settings {
-                asr_model_selection: selection,
-                ..Settings::default()
-            };
-            let json = serde_json::to_string(&original).expect("serialise");
-            let restored: Settings = serde_json::from_str(&json).expect("deserialise");
+            let incoming = serde_json::json!({ "asr_model_selection": wire_value });
+            let settings: Settings =
+                serde_json::from_value(incoming).expect("accept model selection from UI");
+            assert_eq!(settings.asr_model_selection, selection);
+            let stored = serde_json::to_value(&settings).expect("serialise settings");
+            assert_eq!(stored["asr_model_selection"], wire_value);
+            let restored: Settings = serde_json::from_value(stored).expect("load settings");
             assert_eq!(restored.asr_model_selection, selection);
-            assert_eq!(original, restored);
         }
     }
 

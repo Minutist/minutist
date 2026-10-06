@@ -661,7 +661,6 @@ impl Orchestrator {
         // Resolve model selection and placement once for this recording. Auto is
         // language-first; explicit selections remain fixed regardless of VRAM.
         let asr_config = self.asr_config();
-        let engine = asr_config.engine;
 
         // Live diarization (Phase B): build the additive `OnlineDiarizer` BEFORE
         // spawning the runner, gated on the `diarization_enabled` setting AND the

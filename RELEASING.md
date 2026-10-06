@@ -1,5 +1,72 @@
 # Releasing Minutist
 
+## Internal releases: keep a known-good meeting app
+
+Keep an internally released copy available for actual meetings, separate from
+the development build. This is a local promotion process, not a public release:
+no version bump, public tag, or GitHub upload is needed.
+
+### Locations and rules
+
+- Development output: `C:\Users\anl\meeting-app\dist-windows\minutist-vulkan`
+  (or `minutist` for a CPU build). Treat this as disposable.
+- Internal releases: `%USERPROFILE%\Minutist-internal\<date>-<commit>-<backend>`.
+  Keep these outside the source tree, Windows build mirror, and Cargo cache.
+  Never build into or overwrite a released directory.
+- A desktop shortcut named **Minutist (internal release)** points to the
+  approved release's executable or required launcher. Keep the previous approved
+  directory and launcher available for rollback.
+- Do not build, stop, or relaunch Minutist during a meeting. The current
+  `scripts/build-windows-app.ps1` forcibly stops **all** Minutist processes,
+  including copies launched outside the build directory.
+
+### Promote a release
+
+1. **Preserve the working copy first.** Before another development build,
+   copy its entire portable directory into a new internal-release directory.
+   Include all DLLs, `_up_` resources, and any launcher, not just `minutist.exe`.
+   The current known-good starting point is
+   `C:\Users\anl\meeting-app\dist-windows\minutist-meeting-cpu`; use its
+   `Launch-CPU.cmd`, which disables Vulkan for that process. Do not replace it
+   with the newer Vulkan candidate until that candidate passes the checks below.
+
+2. **Build the candidate when the app is not in use.** From WSL:
+
+   ```sh
+   npm --prefix ui run build
+   make windows-build-vulkan
+   ```
+
+   Use `make windows-build` for a CPU build. Prefer committed source; if an
+   emergency build includes uncommitted changes, record them rather than
+   treating the title-bar commit as a complete build identity.
+
+3. **Copy and check the exact candidate to be released.** Copy the complete
+   staged portable directory to a new dated internal-release directory, then
+   launch from that copy with any required launcher. Check native startup and
+   model loading, record a short test meeting, confirm a transcript appears,
+   stop recording, generate a summary, and restart to confirm the meeting and
+   notes persist. A successful compilation or a window appearing is not enough.
+   Record the date, source commit/dirty changes, backend/launcher, checks passed,
+   and known restrictions in a small `RELEASE.txt` beside the executable.
+
+4. **Promote only after those checks pass.** Point the desktop shortcut at the
+   tested copy and set its working directory to that release directory. Leave
+   the previous approved release untouched. Failed candidates stay development
+   builds and must not replace the meeting shortcut.
+
+### Use and rollback
+
+Use the internal-release shortcut for meetings, not the development output.
+If a new release fails, close it and launch the previous approved copy using its
+recorded launcher, then point the shortcut back. No checkout or rebuild is
+needed. Do not delete the only known-good release.
+
+Portable copies still share `%APPDATA%\ai.minutist` settings and meeting data;
+separate binaries do not isolate that data. With Minutist closed, back up that
+directory before testing changes to storage formats or migrations. If rollback
+needs the matching backup, preserve the newer data before restoring it.
+
 ## Version single source of truth
 
 The release version lives in one place: `Cargo.toml` (the workspace root),

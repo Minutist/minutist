@@ -1,8 +1,9 @@
 # scripts/build-windows-app.ps1
 #
-# Build a PORTABLE, UNSIGNED native Windows build of minutist for local
-# testing. Produces target\release\minutist.exe with the frontend embedded
-# and the sherpa-onnx + onnxruntime DLLs beside it (Windows resolves same-dir
+# Build a portable native Windows build of minutist for local testing.
+# Unsigned by default; -Sign signs only the staged copy. Produces
+# target\release\minutist.exe with the frontend embedded and the
+# sherpa-onnx + onnxruntime DLLs beside it (Windows resolves same-dir
 # DLLs at runtime), then stages + zips the runnable folder.
 #
 # This sidesteps the installer/.dll-bundling gap (an MSI/NSIS would not auto-
@@ -21,6 +22,7 @@
 #     -File "$(wslpath -w scripts/build-windows-app.ps1)"
 #   ... -SyncOnly                              # validate sync only
 #   ... -Features vulkan                       # Vulkan GPU build
+#   ... -Sign                                  # sign staged exe before zipping
 #   ... -WslSrc '\\wsl.localhost\Arch\repo'   # override WSL source UNC
 #   ... -BuildDir 'C:\dev\minutist'            # override Windows build dir
 #
@@ -44,7 +46,8 @@ param(
     # Short git SHA of the source, captured in WSL (the mirror excludes .git, so
     # build.rs cannot derive it here). Embedded into the build for the title bar
     # and diagnostic reports. Empty → build.rs records "unknown".
-    [string]$GitSha    = ''
+    [string]$GitSha    = '',
+    [switch]$Sign
 )
 
 $ErrorActionPreference = 'Stop'
@@ -182,6 +185,8 @@ Get-ChildItem "$rel\*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
 # gets a suffix so the CPU and GPU artifacts coexist (e.g. ...-x64-vulkan.zip).
 $suffix = ''
 if ($Features) { $suffix = '-' + ($Features -replace '[, ]+', '-') }
+$zip = "$build\dist-windows\minutist-windows-x64$suffix.zip"
+if (Test-Path $zip) { Remove-Item -Force $zip }
 $stage = "$build\dist-windows\minutist$suffix"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
@@ -195,8 +200,11 @@ if (Test-Path "$rel\_up_") {
     Write-Host "    bundled: _up_\resources (Silero VAD)"
 }
 
-$zip = "$build\dist-windows\minutist-windows-x64$suffix.zip"
-if (Test-Path $zip) { Remove-Item -Force $zip }
+if ($Sign) {
+    Write-Host "==> Signing staged portable executable"
+    & "$build\scripts\sign-windows.ps1" -Path (Join-Path $stage 'minutist.exe')
+}
+
 Compress-Archive -Path "$stage\*" -DestinationPath $zip
 $zipMb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
 Write-Host ("==> Zipped: {0} ({1} MB)" -f $zip, $zipMb)

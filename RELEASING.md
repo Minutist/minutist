@@ -67,6 +67,41 @@ separate binaries do not isolate that data. With Minutist closed, back up that
 directory before testing changes to storage formats or migrations. If rollback
 needs the matching backup, preserve the newer data before restoring it.
 
+## Local Windows Artifact Signing
+
+Signing is opt-in for the local portable build and does not approve it as an
+internal release. Follow the meeting and promotion precautions above; in
+particular, the build script stops all Minutist processes. Do not sign an
+approved release in place.
+
+On Windows, install the x64 Windows SDK SignTool, the .NET 8 runtime, Azure CLI,
+and `Microsoft.ArtifactSigning.Client` version `1.0.151`. For example, use
+`nuget install Microsoft.ArtifactSigning.Client -Version 1.0.151 -OutputDirectory C:\tools`
+and set `ARTIFACT_SIGNING_DLIB_PATH` to the package's
+`bin\x64\Azure.CodeSigning.Dlib.dll`. The script otherwise looks for that
+version in `%USERPROFILE%\.nuget\packages`. It discovers the newest x64
+Windows SDK SignTool, or accepts its full path in `SIGNTOOL_PATH`.
+
+Log in with `az login` using an identity authorized for the `alelec` signing
+account and certificate profile, and select the appropriate subscription with
+`az account set --subscription <subscription-id>`. The client uses
+AzureCliCredential, so `az.cmd` must be on the Windows process PATH. For
+nonstandard installations, set the tool paths before signing, for example:
+
+```powershell
+$env:SIGNTOOL_PATH = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
+$env:ARTIFACT_SIGNING_DLIB_PATH = 'C:\tools\Microsoft.ArtifactSigning.Client.1.0.151\bin\x64\Azure.CodeSigning.Dlib.dll'
+```
+
+From that Windows shell, run `scripts\build-windows-app.ps1 -Sign` (add
+`-Features vulkan` for Vulkan and supply `-WslSrc` / `-BuildDir` as needed).
+It signs the staged `dist-windows` executable, not the Cargo build output,
+before creating the zip. Without `-Sign`, the portable build remains unsigned.
+To sign another disposable file, use `scripts\sign-windows.ps1 -Path <file>`.
+The script signs a temporary copy using account/profile `alelec` at
+`https://cus.codesigning.azure.net`, requests an RFC 3161 timestamp, and
+replaces the file only after signature and timestamp verification succeeds.
+
 ## Version single source of truth
 
 The release version lives in one place: `Cargo.toml` (the workspace root),
@@ -109,12 +144,13 @@ hardcoded MSIX version of `1.0.0.0` on every prior release).
    git push origin main v0.1.0
    ```
 
-4. **GitHub Actions** (`release.yml`) builds signed release bundles for
-   Linux (Vulkan), Windows (Vulkan), and macOS (Metal), then creates a
-   draft GitHub Release named `minutist v0.1.0` with:
-   - Per-platform signed installers and their `.sig` files.
-   - `latest.json` — the `tauri-plugin-updater` manifest (produced by
-     `includeUpdaterJson: true`).
+4. **GitHub Actions** (`release.yml`) builds Linux and macOS bundles and
+   creates a draft GitHub Release. Once those jobs finish, approve the
+   `windows-signing` environment to start the Windows build. It uses GitHub
+   OIDC and Azure Artifact Signing, then verifies the MSI, NSIS installer
+   and the executable inside each before uploading them to the draft.
+   Windows signing or verification failure stops the Windows upload.
+   Apple signing still depends on its configured credentials.
 
 5. **Review and publish** the draft Release on GitHub.
 
@@ -122,13 +158,12 @@ hardcoded MSIX version of `1.0.0.0` on every prior release).
 
 | Platform | Artifacts |
 |---|---|
-| Linux | `.deb`, `.AppImage`, `.rpm`, `.sig` files |
-| Windows | `.msi`, NSIS `.exe`, `.sig` files |
-| macOS | `.dmg`, `.app.tar.gz`, `.sig` files |
+| Linux | `.deb`, `.AppImage`, `.rpm` |
+| Windows | Authenticode-signed `.msi` and NSIS `.exe` |
+| macOS | `.dmg`, `.app.tar.gz` |
 
-All artifacts are attached to the GitHub Release. `latest.json` is uploaded
-as a release asset so running instances can find it at the configured
-endpoint.
+Updater `.sig` files and `latest.json` require updater activation below.
+The current configuration has updater artifacts disabled.
 
 A separate `windows-msix` job in the same workflow builds the Microsoft
 Store submission artifact (`.msixbundle`) and uploads it as a **workflow

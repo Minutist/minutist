@@ -1,19 +1,11 @@
 # release.yml — signed release-bundle build + GitHub Release on `v*` tags.
 #
-# Cross-OS signed builds and the GPU hardware matrix are validated in CI / on
-# hardware, NOT locally. Each OS leg builds the ONE artefact v1 ships for that
-# platform (Q7): Vulkan on Windows/Linux, Metal on macOS. tauri-action creates
-# (or reuses) the GitHub Release named after the tag, attaches each platform's
-# signed bundle, and — with includeUpdaterJson — publishes the
-# tauri-plugin-updater `latest.json` manifest.
+# The Linux/macOS legs publish through tauri-action. The separately protected
+# Windows leg builds and verifies its Azure-signed installers before uploading
+# them. Updater settings are not changed by this workflow.
 #
-# Signing is gated on secrets being present:
-#   - Updater signing requires TAURI_SIGNING_PRIVATE_KEY; without it the
-#     updater .sig files (and a meaningful latest.json) cannot be produced.
-#   - Windows Authenticode / Apple notarization apply only when their secrets
-#     are populated; an empty secret is treated as "not configured" and that
-#     signing step is skipped, so the build still completes (unsigned for that
-#     platform). For a real release these secrets are expected to be set.
+# Apple signing remains conditional on its existing secrets; Windows
+# Authenticode signing is mandatory on the direct-download Windows leg.
 #
 # Every job's first step is ./.github/actions/resolve-app-version, which
 # fails the run if Cargo.toml's version doesn't match the pushed tag, then
@@ -47,9 +39,6 @@ jobs:
           - platform: linux
             os: [self-hosted, linux, x64]
             features: vulkan
-          - platform: windows
-            os: windows-latest
-            features: vulkan
           - platform: macos
             os: macos-latest
             features: metal
@@ -58,9 +47,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Fail fast if this tag doesn't match the committed Cargo.toml version,
-      # then patch tauri.conf.json so this build's EXE version resource and
-      # (on the Windows leg) the MSIX manifest version both carry it too.
+      # Fail fast if the tag doesn't match Cargo.toml, then patch the version.
       - name: Resolve app version
         uses: ./.github/actions/resolve-app-version
 
@@ -70,63 +57,6 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: ./ci/scripts/install-linux-deps.sh
-
-      # Install the LunarG Vulkan SDK on Windows so llama.cpp CMake can find
-      # glslc (required by FindVulkan.cmake). humbletim/setup-vulkan-sdk builds
-      # components from source; its CMakeLists.txt does not recognise "shaderc"
-      # as a buildable component (available: Vulkan-Headers, Vulkan-Loader,
-      # SPIRV-Tools, Glslang — glslc is NOT included). The LunarG prebuilt
-      # installer ships the complete SDK including glslc.exe at %VULKAN_SDK%\Bin\.
-      # Pinned to 1.4.309.0 (latest available from sdk.lunarg.com as of 2026-06).
-      # The installer is cached by actions/cache keyed on the pinned version so
-      # re-runs do not re-download the ~250 MB exe.
-      - name: Cache Vulkan SDK installer (Windows)
-        if: runner.os == 'Windows'
-        id: vulkan-cache
-        uses: actions/cache@v4
-        with:
-          path: C:\VulkanSDK
-          key: windows-vulkan-sdk-1.4.309.0
-
-      - name: Install Vulkan SDK (Windows)
-        if: runner.os == 'Windows' && steps.vulkan-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          $version = "1.4.309.0"
-          $url = "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanSDK-$version-Installer.exe"
-          $installer = "$env:TEMP\VulkanSDK-Installer.exe"
-          Write-Host "Downloading LunarG Vulkan SDK $version..."
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          Write-Host "Installing (unattended)..."
-          # LunarG's SDK installer is Qt IFW-based; the NSIS-style /S switch
-          # is silently ignored (nothing installs). The IFW unattended form
-          # installs the core SDK, which includes Bin\glslc.exe.
-          Start-Process -FilePath $installer -ArgumentList @(
-            "--accept-licenses", "--default-answer", "--confirm-command", "install"
-          ) -Wait
-          if (-not (Test-Path "C:\VulkanSDK\$version\Bin\glslc.exe")) {
-            Write-Error "glslc.exe not found after install; aborting"
-            exit 1
-          }
-
-      - name: Set VULKAN_SDK env (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $version = "1.4.309.0"
-          $sdk = "C:\VulkanSDK\$version"
-          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-
-      # llama.cpp's vulkan-shaders-gen nested CMake sub-build fails under the
-      # MSBuild/Visual Studio generator ("could not load cache" / "cannot find
-      # batch label VCEnd"); Ninja sidesteps the .vcxproj custom-build-rule
-      # machinery. windows-latest ships Ninja preinstalled. Mirrors the same
-      # workaround in scripts/build-windows-app.ps1 for local builds.
-      - name: Set CMAKE_GENERATOR (Windows)
-        if: runner.os == 'Windows'
-        run: echo "CMAKE_GENERATOR=Ninja" >> "$env:GITHUB_ENV"
-        shell: pwsh
 
       # audiopus_sys v0.2.2's bundled opus CMake tree requires
       # cmake_minimum_required >= 3.5; CMake 3.27+ rejects older declarations.
@@ -138,15 +68,6 @@ jobs:
       - name: Install macOS system dependencies
         if: runner.os == 'macOS'
         run: brew install opus llvm
-
-      - name: Install Windows system dependencies (Opus)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          vcpkg install opus:x64-windows-static
-          $libDir = "C:\vcpkg\installed\x64-windows-static"
-          "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -174,8 +95,6 @@ jobs:
             ~/.cache/ort.pyke.io
             ~/Library/Caches/sherpa-rs
             ~/Library/Caches/ort.pyke.io
-            ~/AppData/Local/sherpa-rs
-            ~/AppData/Local/ort.pyke.io
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -193,16 +112,6 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
-
-      - name: Set LIBCLANG_PATH (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          $llvm = "C:\Program Files\LLVM\bin"
-          if (-not (Test-Path $llvm)) {
-            $llvm = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
-          }
-          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
-        shell: pwsh
 
       - name: Install UI dependencies
         working-directory: ui
@@ -228,8 +137,6 @@ jobs:
           }
           set_if_nonempty TAURI_SIGNING_PRIVATE_KEY        "${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}"
           set_if_nonempty TAURI_SIGNING_PRIVATE_KEY_PASSWORD "${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"
-          set_if_nonempty WINDOWS_CERTIFICATE               "${{ secrets.WINDOWS_CERTIFICATE }}"
-          set_if_nonempty WINDOWS_CERTIFICATE_PASSWORD      "${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}"
           set_if_nonempty APPLE_CERTIFICATE                 "${{ secrets.APPLE_CERTIFICATE }}"
           set_if_nonempty APPLE_CERTIFICATE_PASSWORD        "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}"
           set_if_nonempty APPLE_SIGNING_IDENTITY            "${{ secrets.APPLE_SIGNING_IDENTITY }}"
@@ -267,6 +174,161 @@ jobs:
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
+
+  windows-release:
+    name: release (windows)
+    # Serialize latest.json updates after the other release legs.
+    needs: release
+    runs-on: windows-latest
+    environment: windows-signing
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve app version
+        uses: ./.github/actions/resolve-app-version
+
+      - name: Cache Vulkan SDK installer
+        id: vulkan-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK
+          key: windows-vulkan-sdk-1.4.309.0
+
+      - name: Install Vulkan SDK
+        if: steps.vulkan-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $version = "1.4.309.0"
+          $installer = "$env:TEMP\VulkanSDK-Installer.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanSDK-$version-Installer.exe" -OutFile $installer
+          $process = Start-Process -FilePath $installer -ArgumentList @(
+            "--accept-licenses", "--default-answer", "--confirm-command", "install"
+          ) -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or -not (Test-Path "C:\VulkanSDK\$version\Bin\glslc.exe")) {
+            throw "Vulkan SDK installation failed"
+          }
+
+      - name: Configure Windows build dependencies
+        shell: pwsh
+        run: |
+          $sdk = "C:\VulkanSDK\1.4.309.0"
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) { throw "glslc.exe not found" }
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+          "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
+          vcpkg install opus:x64-windows-static
+          if ($LASTEXITCODE -ne 0) { throw "Opus installation failed" }
+          "LIBOPUS_LIB_DIR=C:\vcpkg\installed\x64-windows-static" >> $env:GITHUB_ENV
+          "LIBOPUS_STATIC=1" >> $env:GITHUB_ENV
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path $llvm)) { $llvm = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" }
+          "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build + registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: |
+            ~/AppData/Local/sherpa-rs
+            ~/AppData/Local/ort.pyke.io
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Install Artifact Signing client
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = Join-Path $env:RUNNER_TEMP 'signing-packages'
+          nuget install Microsoft.ArtifactSigning.Client -Version 1.0.151 -OutputDirectory $packages -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw "Artifact Signing client installation failed" }
+          $dlib = Join-Path $packages 'Microsoft.ArtifactSigning.Client.1.0.151\bin\x64\Azure.CodeSigning.Dlib.dll'
+          $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
+          if (-not (Test-Path $dlib) -or -not (Test-Path $signtool)) {
+            throw "Pinned Artifact Signing client or Windows SDK SignTool is missing"
+          }
+          "ARTIFACT_SIGNING_DLIB_PATH=$dlib" >> $env:GITHUB_ENV
+          "SIGNTOOL_PATH=$signtool" >> $env:GITHUB_ENV
+
+      - name: Log in to Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure Tauri signing
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $updater = (Get-Content 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).bundle.createUpdaterArtifacts
+          if ($updater -and [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY is required when updater artifacts are enabled"
+          }
+          foreach ($name in @('TAURI_SIGNING_PRIVATE_KEY', 'TAURI_SIGNING_PRIVATE_KEY_PASSWORD')) {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if (-not [string]::IsNullOrEmpty($value)) {
+              $delimiter = [guid]::NewGuid().ToString()
+              "$name<<$delimiter`n$value`n$delimiter" >> $env:GITHUB_ENV
+            }
+          }
+          # Object form preserves spaces in the workspace and signed file paths.
+          $config = @{
+            bundle = @{
+              # Leave createUpdaterArtifacts at its checked-in value.
+              windows = @{
+                signCommand = @{
+                  cmd = 'powershell.exe'
+                  args = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                    (Join-Path $env:GITHUB_WORKSPACE 'scripts\sign-windows.ps1'), '-Path', '%1')
+                }
+              }
+            }
+          }
+          $config | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 'src-tauri/tauri.ci-signing.conf.json'
+
+      # rust-cache may restore bundles from a previous run. Never publish one
+      # that this build did not produce.
+      - name: Clear cached bundles
+        shell: pwsh
+        run: |
+          $bundles = Join-Path $env:GITHUB_WORKSPACE 'target\release\bundle'
+          if (Test-Path -LiteralPath $bundles) {
+            Remove-Item -LiteralPath $bundles -Recurse -Force
+          }
+
+      - name: Build signed Windows bundles
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: src-tauri
+          args: --features vulkan --config tauri.ci-signing.conf.json
+
+      - name: Verify and publish Windows bundles
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./ci/scripts/publish-windows-release.ps1
 
   # Windows Store (MSIX) build — separate job from the signed-release matrix
   # above since @choochmeque/tauri-windows-bundle drives its own `cargo tauri

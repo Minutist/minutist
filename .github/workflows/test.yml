@@ -265,7 +265,7 @@ jobs:
         env:
           # Cargo may rebuild after DLL staging, so patch each bridge test
           # executable immediately before running it.
-          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER: pwsh -NoProfile -File ci/scripts/activate-windows-test-controls.ps1
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER: pwsh -NoProfile -File ${{ github.workspace }}/ci/scripts/activate-windows-test-controls.ps1
         run: cargo test --workspace --locked --release
 
       - name: Install UI dependencies

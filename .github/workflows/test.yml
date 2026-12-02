@@ -236,25 +236,16 @@ jobs:
       # CPU-only workspace tests. sherpa-rs pulls its prebuilt libs via the
       # `download-binaries` feature on first build (network access required).
       #
-      # Windows: build first, then copy the sherpa/onnxruntime DLLs next to the
-      # test executables. Windows DLL search resolves the application directory
-      # before PATH, and the runner image ships an older onnxruntime.dll in
-      # System32 that wins over PATH entries and lacks the C-API exports our
-      # build links (STATUS_ENTRYPOINT_NOT_FOUND at process start). Staging the
-      # correct DLLs beside the exes is the only placement that always wins.
-      #
-      # ipc-bridge's test binary is the one crate that needs BOTH onnxruntime
-      # builds at once: sherpa-rs's (DirectML-EP, via asr-parakeet/diarizer)
-      # and ort's (via vad-chunker's vad-rs dep). Both ship a same-named
-      # onnxruntime.dll into this one shared deps dir, so only one copy can
-      # occupy it — investigating whether that collision is the actual cause
-      # of ipc-bridge's STATUS_ENTRYPOINT_NOT_FOUND crash (reordering which
-      # one wins the overwrite had no effect, so the two files may be
-      # identical, or the real culprit lies elsewhere; the hash dump below is
-      # gathering evidence).
+      # Windows: stage native DLLs beside the test executables, ahead of PATH
+      # and System32 in the loader search order.
       - name: Build tests (Windows)
         if: runner.os == 'Windows'
         run: cargo build --workspace --tests --locked --release
+
+      - name: Activate Common Controls v6 for ipc-bridge tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./ci/scripts/activate-windows-test-controls.ps1
 
       - name: Stage sherpa/onnxruntime DLLs beside test executables (Windows)
         if: runner.os == 'Windows'
@@ -263,19 +254,6 @@ jobs:
           $deps = "target\release\deps"
           $sources = @("$env:LOCALAPPDATA\ort.pyke.io", "$env:LOCALAPPDATA\sherpa-rs", "target\release")
 
-          # Diagnostic: dump every onnxruntime*.dll candidate (path, size, hash)
-          # BEFORE the copy, so we can see whether the two caches actually
-          # differ or whether the entrypoint failure lies elsewhere entirely.
-          foreach ($root in $sources) {
-            if (Test-Path $root) {
-              Get-ChildItem -Path $root -Recurse -Filter "onnxruntime*.dll" -ErrorAction SilentlyContinue |
-                ForEach-Object {
-                  $h = Get-FileHash $_.FullName -Algorithm SHA256
-                  Write-Host "CANDIDATE $($_.FullName) size=$($_.Length) sha256=$($h.Hash)"
-                }
-            }
-          }
-
           foreach ($root in $sources) {
             if (Test-Path $root) {
               Get-ChildItem -Path $root -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue |
@@ -283,49 +261,6 @@ jobs:
                 ForEach-Object { Copy-Item $_.FullName -Destination $deps -Force -ErrorAction SilentlyContinue }
             }
           }
-          Get-ChildItem -Path $deps -Filter "onnxruntime*.dll" |
-            ForEach-Object {
-              $h = Get-FileHash $_.FullName -Algorithm SHA256
-              Write-Host "STAGED $($_.FullName) size=$($_.Length) sha256=$($h.Hash)"
-            }
-          Get-ChildItem -Path $deps -Filter "*.dll" | Select-Object -ExpandProperty Name
-
-      # Diagnostic: the hash dump above ruled out an onnxruntime.dll version
-      # mismatch (only one candidate exists at all in this build). Dump
-      # ipc-bridge's test exe's actual PE import table so we can see exactly
-      # which DLL and symbol the loader can't resolve (STATUS_ENTRYPOINT_NOT_FOUND
-      # is a link-time-import failure at process start, before any Rust code
-      # runs — no other workspace test binary imports the same native libs, so
-      # there's no working sibling to diff against).
-      - name: Dump ipc-bridge test exe's PE imports (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem -Path "target\release\deps" -Filter "ipc_bridge-*.exe" |
-            Select-Object -First 1 -ExpandProperty FullName
-          Write-Host "Inspecting $exe"
-          $dumpbin = Get-Command dumpbin -ErrorAction SilentlyContinue
-          if (-not $dumpbin) {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-            $vsPath = & $vswhere -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
-            if ($vsPath) { $dumpbin = $vsPath }
-          }
-          if ($dumpbin) {
-            & $dumpbin /imports $exe
-          } else {
-            Write-Host "dumpbin not found"
-          }
-
-      # VCRUNTIME140D.dll/ucrtbased.dll/MSVCP140_1.dll in the import dump above
-      # are the DEBUG CRT (only present with a full VS install, version-
-      # fragile) — a stronger lead than onnxruntime. A direct run reproduces
-      # the crash instantly with no Application-log entry (STATUS_ENTRYPOINT_
-      # NOT_FOUND fails process *creation* itself, before WER's runtime-crash
-      # hook ever engages, so there is no faulting-module record to query).
-      # cc-rs links the debug CRT into any C/C++ shim it compiles whenever
-      # cargo's profile is dev/debug, unless overridden — testing whether
-      # building in --release (the universally-available /MD release CRT)
-      # avoids the dependency entirely.
       - name: cargo test --workspace (macOS)
         if: runner.os == 'macOS'
         run: cargo test --workspace --locked

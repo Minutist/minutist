@@ -242,11 +242,6 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo build --workspace --tests --locked --release
 
-      - name: Activate Common Controls v6 for ipc-bridge tests (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./ci/scripts/activate-windows-test-controls.ps1
-
       - name: Stage sherpa/onnxruntime DLLs beside test executables (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -267,6 +262,10 @@ jobs:
 
       - name: cargo test --workspace --release (Windows)
         if: runner.os == 'Windows'
+        env:
+          # Cargo may rebuild after DLL staging, so patch each bridge test
+          # executable immediately before running it.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER: pwsh -NoProfile -File ci/scripts/activate-windows-test-controls.ps1
         run: cargo test --workspace --locked --release
 
       - name: Install UI dependencies

@@ -1,9 +1,16 @@
-# ipc-bridge tests import TaskDialogIndirect, which requires Common Controls v6.
+# Cargo runner: activate Common Controls v6 after Cargo has finished rebuilding.
 param(
-    [string]$Deps = 'target\release\deps'
+    [Parameter(Mandatory = $true)]
+    [string]$Executable,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$TestArgs
 )
 
 $ErrorActionPreference = 'Stop'
+if ([System.IO.Path]::GetFileName($Executable) -notlike 'ipc_bridge-*.exe') {
+    & $Executable @TestArgs
+    exit $LASTEXITCODE
+}
 $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
 $mt = Get-ChildItem -LiteralPath $sdkBin -Directory |
     Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
@@ -12,9 +19,6 @@ $mt = Get-ChildItem -LiteralPath $sdkBin -Directory |
     Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
     Select-Object -First 1
 if (-not $mt) { throw 'Windows SDK manifest tool not found' }
-
-$tests = @(Get-ChildItem -LiteralPath $Deps -Filter 'ipc_bridge-*.exe' -File)
-if ($tests.Count -eq 0) { throw "No ipc-bridge test executable in $Deps" }
 $manifest = Join-Path $env:TEMP ('minutist-controls-' + [guid]::NewGuid().ToString('N') + '.manifest')
 try {
     $xml = @'
@@ -24,10 +28,10 @@ try {
 </assembly>
 '@
     [System.IO.File]::WriteAllText($manifest, $xml, [System.Text.UTF8Encoding]::new($false))
-    foreach ($test in $tests) {
-        & $mt -nologo -manifest $manifest "-outputresource:$($test.FullName);#1"
-        if ($LASTEXITCODE -ne 0) { throw "Could not embed manifest in $($test.FullName)" }
-    }
+    & $mt -nologo -manifest $manifest "-outputresource:$($Executable);#1"
+    if ($LASTEXITCODE -ne 0) { throw "Could not embed manifest in $Executable" }
 } finally {
     Remove-Item -LiteralPath $manifest -Force -ErrorAction SilentlyContinue
 }
+& $Executable @TestArgs
+exit $LASTEXITCODE

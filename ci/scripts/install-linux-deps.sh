@@ -12,7 +12,7 @@
 #                        libayatana-appindicator3-dev librsvg2-dev
 #   - audio:             libasound2-dev libopus-dev
 #   - AppImage bundling: libfuse2 xdg-utils file desktop-file-utils
-#   - Vulkan backend:    libvulkan-dev glslang-tools glslc
+#   - Vulkan backend:    libvulkan-dev glslang-tools glslc spirv-headers
 #
 # glslc ships as its own package (Ubuntu 24.04+) or bundled under `shaderc`
 # (from Ubuntu's universe on releases that carry it) — 22.04 and earlier carry
@@ -50,7 +50,8 @@ $SUDO apt-get install -y --no-install-recommends \
     file \
     desktop-file-utils \
     libvulkan-dev \
-    glslang-tools
+    glslang-tools \
+    spirv-headers
 
 # glslc: Ubuntu 24.04+ packages it directly as `glslc`. Older releases (22.04
 # and earlier) never packaged it — under any name — so fall back to LunarG's

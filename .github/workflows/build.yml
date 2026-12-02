@@ -123,12 +123,14 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install opus llvm
 
-      - name: Install Windows system dependencies (Opus)
+      - name: Install Windows system dependencies (Opus and SPIR-V headers)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          vcpkg install opus:x64-windows-static
+          vcpkg install opus:x64-windows-static spirv-headers:x64-windows-static
+          if ($LASTEXITCODE -ne 0) { throw "Windows dependency installation failed" }
           $libDir = "C:\vcpkg\installed\x64-windows-static"
+          "CMAKE_PREFIX_PATH=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 

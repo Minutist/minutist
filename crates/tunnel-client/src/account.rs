@@ -85,8 +85,6 @@ struct RegisterEndpointRequest<'a> {
     endpoint_id: &'a str,
     relay_url: &'a str,
     direct_addrs: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    label: Option<&'a str>,
 }
 
 /// HTTP client for the account device-directory, bound to one device's bearer
@@ -187,7 +185,6 @@ impl AccountDirectoryClient {
                 endpoint_id,
                 relay_url,
                 direct_addrs,
-                label,
             })
             .send()
             .await

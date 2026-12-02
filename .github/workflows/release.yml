@@ -309,7 +309,7 @@ jobs:
               # Leave createUpdaterArtifacts at its checked-in value.
               windows = @{
                 signCommand = @{
-                  cmd = 'powershell.exe'
+                  cmd = 'pwsh'
                   args = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
                     (Join-Path $env:GITHUB_WORKSPACE 'scripts\sign-windows.ps1'), '-Path', '%1')
                 }

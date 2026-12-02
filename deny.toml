@@ -141,6 +141,8 @@ allow-git = [
     # vad-rs is pinned to an exact commit SHA; no crates.io release exists.
     # See workspace Cargo.toml for the rationale.
     "https://github.com/cjpais/vad-rs",
+    # Workspace-patched iroh is pinned to a commit for a sync shutdown fix.
+    "https://github.com/andrewleech/iroh",
 ]
 
 [bans]

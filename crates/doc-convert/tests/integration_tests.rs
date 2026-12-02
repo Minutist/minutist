@@ -404,7 +404,7 @@ fn build_ods(cells: &[&[&str]]) -> Vec<u8> {
 
     // The mimetype entry must be first and STORED (uncompressed) per the ODF
     // package spec; calamine relies on it to detect the format.
-    let stored: FileOptions<'_, ()> =
+    let stored: FileOptions<'_, '_, ()> =
         FileOptions::default().compression_method(CompressionMethod::Stored);
     zip.start_file("mimetype", stored).unwrap();
     {
@@ -432,7 +432,7 @@ fn build_ods(cells: &[&[&str]]) -> Vec<u8> {
     content.push_str("</table:table></office:spreadsheet></office:body>");
     content.push_str("</office:document-content>");
 
-    let deflated: FileOptions<'_, ()> =
+    let deflated: FileOptions<'_, '_, ()> =
         FileOptions::default().compression_method(CompressionMethod::Deflated);
     zip.start_file("content.xml", deflated).unwrap();
     {
@@ -500,7 +500,7 @@ fn build_pptx_with_notes(slide_text: &str, notes_text: &str) -> Vec<u8> {
 
     let mut buf = Cursor::new(Vec::new());
     let mut zip = ZipWriter::new(&mut buf);
-    let opts: FileOptions<'_, ()> =
+    let opts: FileOptions<'_, '_, ()> =
         FileOptions::default().compression_method(CompressionMethod::Deflated);
 
     let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -627,7 +627,7 @@ fn zip_bomb_entry_count_rejected() {
 
     let mut buf = Cursor::new(Vec::new());
     let mut zip = ZipWriter::new(&mut buf);
-    let opts: FileOptions<'_, ()> = FileOptions::default();
+    let opts: FileOptions<'_, '_, ()> = FileOptions::default();
 
     // Write enough entries to trip the count limit (10_001).
     for i in 0..10_001usize {

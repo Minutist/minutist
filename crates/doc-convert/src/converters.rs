@@ -556,7 +556,7 @@ pub fn pptx(bytes: &[u8]) -> minutist_common::AppResult<String> {
     let mut notes_by_num: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
     for i in 0..total_count {
         if let Ok(e) = archive.by_index_raw(i) {
-            let name = e.name().to_string();
+            let name = e.name().map_err(ConvertError::Zip)?.into_owned();
             if name.contains("/_rels/") || !name.ends_with(".xml") {
                 continue;
             }

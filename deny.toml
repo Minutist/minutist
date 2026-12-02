@@ -121,15 +121,14 @@ ignore = [
     # RUNTIME path is closed by upgrading its requirer to a quick-xml-0.41
     # release, not by ignoring a reachable version:
     #   - doc-convert's direct OOXML walk -> workspace pin raised to 0.41.
-    #   - calamine (XLSX/ODS attachments) -> bumped 0.35 -> 0.36 (pulls 0.41).
-    #   - pdf_oxide / office_oxide (PDF/office attachments) -> 0.3.74 / 0.1.6.
+    #   - calamine (XLSX/ODS attachments) -> 0.38.
+    #   - pdf_oxide / office_oxide (PDF/office attachments) -> 0.3.78 / 0.1.17.
     #   - plist -> tauri-utils -> tauri runtime -> bumped plist 1.9 -> 1.10
     #     (pulls 0.41).
     # After those, `cargo tree -e no-dev,no-build -i quick-xml@0.36.2` is empty:
     # the only quick-xml <0.41 left is 0.36.2, pulled solely by docx-rs, a
     # [dev-dependencies] of doc-convert (a test-fixture .docx writer) — not in
-    # the shipped binary.  Drop these two ignores when docx-rs ships a release
-    # on quick-xml >=0.41 (none exists yet).
+    # the shipped binary. Drop these ignores when the fixture writer is updated.
     "RUSTSEC-2026-0194",  # quick-xml 0.36.2 (dev-only, docx-rs fixture writer)
     "RUSTSEC-2026-0195",  # quick-xml 0.36.2 (dev-only, docx-rs fixture writer)
 ]

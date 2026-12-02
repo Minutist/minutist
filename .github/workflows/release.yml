@@ -251,6 +251,7 @@ jobs:
         run: npm ci
 
       - name: Build Windows executable
+        working-directory: src-tauri
         shell: pwsh
         run: |
           npm install -g @tauri-apps/cli@v2
@@ -328,6 +329,7 @@ jobs:
           }
 
       - name: Bundle signed Windows installers
+        working-directory: src-tauri
         shell: pwsh
         run: |
           tauri bundle --features vulkan --config tauri.ci-signing.conf.json

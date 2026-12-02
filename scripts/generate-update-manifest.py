@@ -80,7 +80,7 @@ _TRIPLE_ARCH = (
 # tauri-updater artefact suffixes, longest-first so e.g. ".tar.gz" wins over
 # ".gz". Each updater target produces exactly one of these per platform.
 #   - Linux:   AppImage (the updater target for Linux is the AppImage)
-#   - Windows: NSIS .exe / WiX .msi
+#   - Windows: WiX .msi
 #   - macOS:   .app delivered as a .app.tar.gz
 UPDATER_SUFFIXES = (
     ".app.tar.gz",
@@ -88,8 +88,6 @@ UPDATER_SUFFIXES = (
     ".AppImage",
     ".msi.zip",
     ".msi",
-    ".nsis.zip",
-    ".exe",
 )
 
 
@@ -105,7 +103,7 @@ def _os_key(name: str) -> str | None:
     lower = name.lower()
     if name.endswith(".AppImage") or ".appimage" in lower:
         return "linux"
-    if name.endswith(".msi") or name.endswith(".exe") or ".msi.zip" in lower or ".nsis.zip" in lower:
+    if name.endswith(".msi") or ".msi.zip" in lower:
         return "windows"
     if ".app.tar.gz" in lower or name.endswith(".dmg"):
         return "darwin"
@@ -320,7 +318,7 @@ def _self_test() -> int:
     )
     check(
         "windows aarch64 from name",
-        _platform_key(Path("bundle/minutist_1.2.3_arm64-setup.exe")),
+        _platform_key(Path("bundle/minutist_1.2.3_arm64_en-US.msi")),
         "windows-aarch64",
     )
     # macOS .app.tar.gz has NO arch token in its name. Without a triple in the

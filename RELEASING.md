@@ -147,8 +147,8 @@ hardcoded MSIX version of `1.0.0.0` on every prior release).
 4. **GitHub Actions** (`release.yml`) builds Linux and macOS bundles and
    creates a draft GitHub Release. Once those jobs finish, approve the
    `windows-signing` environment to start the Windows build. It uses GitHub
-   OIDC and Azure Artifact Signing, then verifies the MSI, NSIS installer
-   and the executable inside each before uploading them to the draft.
+   OIDC and Azure Artifact Signing, then verifies the MSI and the executable
+   inside it before uploading it to the draft.
    Windows signing or verification failure stops the Windows upload.
    Apple signing still depends on its configured credentials.
 
@@ -159,7 +159,7 @@ hardcoded MSIX version of `1.0.0.0` on every prior release).
 | Platform | Artifacts |
 |---|---|
 | Linux | `.deb`, `.AppImage`, `.rpm` |
-| Windows | Authenticode-signed `.msi` and NSIS `.exe` |
+| Windows | Authenticode-signed `.msi` |
 | macOS | `.dmg`, `.app.tar.gz` |
 
 Updater `.sig` files and `latest.json` require updater activation below.

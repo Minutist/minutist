@@ -29,7 +29,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["appimage", "nsis", "msi", "app", "dmg"],
+    "targets": ["appimage", "msi", "app", "dmg"],
     "createUpdaterArtifacts": false,
     "icon": [
       "icons/16x16.png",
@@ -46,16 +46,6 @@
     "resources": [
       "../resources/silero/silero_vad_v4.onnx"
     ],
-    "windows": {
-      "nsis": {
-        "displayLanguageSelector": false,
-        "languages": [
-          "English"
-        ],
-        "installerIcon": "icons/icon.ico",
-        "installMode": "currentUser"
-      }
-    },
     "macOS": {
       "minimumSystemVersion": "12.0",
       "entitlements": "entitlements.macos.plist",

@@ -250,6 +250,14 @@ jobs:
         working-directory: ui
         run: npm ci
 
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          npm install -g @tauri-apps/cli@v2
+          if ($LASTEXITCODE -ne 0) { throw "Tauri CLI installation failed" }
+          tauri build --features vulkan --no-bundle
+          if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+
       - name: Set up .NET 8
         uses: actions/setup-dotnet@v4
         with:
@@ -319,11 +327,11 @@ jobs:
             Remove-Item -LiteralPath $bundles -Recurse -Force
           }
 
-      - name: Build signed Windows bundles
-        uses: tauri-apps/tauri-action@v0
-        with:
-          projectPath: src-tauri
-          args: --features vulkan --config tauri.ci-signing.conf.json
+      - name: Bundle signed Windows installers
+        shell: pwsh
+        run: |
+          tauri bundle --features vulkan --config tauri.ci-signing.conf.json
+          if ($LASTEXITCODE -ne 0) { throw "Windows bundling failed" }
 
       - name: Verify and publish Windows bundles
         shell: pwsh

@@ -27,7 +27,7 @@
 //! | `eml` | `mail-parser` → HTML body through the `html` path, or a plain-text body passthrough |
 //! | `pdf` | `pdf_oxide` (pure-Rust digital-text extraction, no native lib; a page that fails to decode is skipped, not fatal) |
 //! | `pptx` | `zip` + `quick-xml` walk of `ppt/slides/slideN.xml` `<a:t>` runs (incl. table cells), one `## Slide N` per slide, with per-slide speaker notes appended as a `### Notes` block |
-//! | `docx` | `zip` + `quick-xml` walk of `word/document.xml` (`<w:p>`/`<w:t>`/`<w:tbl>`); no `docx-rs` production dependency (it is a dev-dependency only, used to synthesise the DOCX test fixture) |
+//! | `docx` | `zip` + `quick-xml` walk of `word/document.xml` (`<w:p>`/`<w:t>`/`<w:tbl>`) |
 //! | `png`, `jpg`, `jpeg`, `tiff` | VLM OCR only — no pure-Rust text path |
 //!
 //! For `pptx`/`docx` the bar is textual content for the summariser, not

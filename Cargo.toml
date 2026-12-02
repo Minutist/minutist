@@ -75,8 +75,8 @@ ogg = "0.9"
 # does not use (flac, vorbis, mkv, wav, ...).
 symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4"] }
 
-# Tauri 2.x — pinned to Handy's verified versions.
-tauri = { version = "2.10", features = [] }
+# Tauri 2.x — stay on the 2.12 line supported by the pinned Rust toolchain.
+tauri = { version = "~2.12.7", features = [] }
 tauri-build = "2.4"
 tauri-plugin-fs = "2.4"
 # Open the user's default browser at the pre-filled GitHub issue URL for the
@@ -86,7 +86,7 @@ tauri-plugin-opener = "2.5"
 tauri-plugin-store = "2.4"
 # Auto-update (Phase 7). Driven from Rust via UpdaterExt (no JS plugin needed);
 # see architecture/cross-cutting.md "Auto-update".
-tauri-plugin-updater = "2.10"
+tauri-plugin-updater = "2.14.1"
 
 # tauri-specta — pinned to Handy's working set; bumping these is a coordinated
 # architecture-owner change because they gate the IPC contract for every phase.
@@ -160,17 +160,18 @@ sys-locale = "0.3"
 # Phase 10 additions
 # rmcp — the official Rust MCP SDK (modelcontextprotocol/rust-sdk). Used by the
 # `mcp-server` crate to expose the agent-tools registry over Streamable HTTP.
-# Pin a 1.x line (NOT the stale 0.x examples). Hard floor 1.4.0 for the
-# `Host`-header DNS-rebinding fix (GHSA-89vp-x53w-74fx); we use 1.7. The
+# Require the 3.9 security fix for RUSTSEC-2026-0462; the 3.x line also
+# includes the Host-header DNS-rebinding fix (GHSA-89vp-x53w-74fx).
 # `transport-streamable-http-server` feature pulls rmcp's own hyper-based server
 # transport (server-side-http + tower + the LocalSessionManager) — NO axum
 # needed: Gate-A SP1 confirmed standalone serving, and `cargo tree -d` shows no
-# http/hyper/tower/tokio skew against Tauri 2.11's stack (rmcp wants http 1.x,
+# http/hyper/tower/tokio skew against Tauri's stack (rmcp wants http 1.x,
 # hyper 1.x, tower 0.5 — the same majors the existing tree already resolves).
 # `macros` is unused by the hand-written dynamic ServerHandler but harmless;
 # `schemars` lets rmcp's tool-schema layer coexist (we pass the agent-tools
 # JSON Schema through verbatim as a serde_json::Value).
-rmcp = { version = "1.7", default-features = false, features = [
+# Pin 3.9.0 to preserve the existing structured tool-result wire format.
+rmcp = { version = "=3.9.0", default-features = false, features = [
     "server", "macros", "transport-streamable-http-server", "schemars",
 ] }
 # High-entropy bearer-token generation (app-main). CSPRNG-backed random bytes

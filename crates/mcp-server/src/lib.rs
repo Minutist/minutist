@@ -8,7 +8,7 @@
 //!
 //! # Boundaries (binding — see `architecture/components.md`)
 //!
-//! Edges: `common`, `agent-tools` (+ the rmcp SDK 1.7 and its
+//! Edges: `common`, `agent-tools` (+ the rmcp SDK 3.x and its
 //! `hyper`/`hyper-util`/`http`/`http-body-util`/`tower-service`/`tokio-util`
 //! leaf crates — [`error::app_error_to_mcp`] is the **only** place rmcp error
 //! types are constructed). SDK: `rmcp`'s own hyper-based `StreamableHttpService`
@@ -143,9 +143,8 @@ pub async fn serve(
     // allowlist (never disabled — GHSA-89vp-x53w-74fx) and stateful sessions.
     let cancel = CancellationToken::new();
     let http_config = StreamableHttpServerConfig::default()
-        // Single request-response tools: return application/json directly (no
-        // SSE framing overhead) while keeping stateful sessions for the
-        // initialize handshake + Mcp-Session-Id routing.
+        // Prefer JSON for stateless request-response tools. Stateful legacy
+        // sessions use SSE for the initialize handshake and request streams.
         .with_json_response(true)
         .with_cancellation_token(cancel.clone())
         .with_allowed_origins(loopback_origins(bound.port()));

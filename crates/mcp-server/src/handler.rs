@@ -17,13 +17,14 @@
 //! [`crate::error::app_error_to_mcp`] map turns it into an rmcp error here (the
 //! one place rmcp error types are constructed).
 
-use std::sync::Arc;
+use std::{borrow::Cow, future::Future, sync::Arc};
 
 use agent_tools::{ToolContext, ToolRegistry};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, Implementation, InitializeResult,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
+    Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
@@ -73,7 +74,7 @@ impl McpToolHandler {
                 let mut tool = Tool::new(d.name, d.description, Arc::new(schema))
                     // Human-readable title for directory listings. The title
                     // is set directly on Tool (not via ToolAnnotations.title)
-                    // because rmcp 1.7 promotes it to a top-level field on the
+                    // because rmcp promotes it to a top-level field on the
                     // Tool struct (MCP spec 2025-11-25 §tools.title).
                     .with_title(d.title);
                 // readOnlyHint advertises whether the tool mutates state. It is a
@@ -124,11 +125,17 @@ impl ServerHandler for McpToolHandler {
             )
     }
 
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        // Keep the stateful Streamable HTTP contract used by existing clients;
+        // newer protocol revisions remove sessions and require different metadata.
+        Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
+    }
+
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+    ) -> impl Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
         let tools = self.list_tools_projection();
         std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
     }
@@ -137,7 +144,7 @@ impl ServerHandler for McpToolHandler {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
+    ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
         let registry = Arc::clone(&self.registry);
         let ctx = Arc::clone(&self.ctx);
         let allow_writes = self.allow_writes;
@@ -169,9 +176,9 @@ impl ServerHandler for McpToolHandler {
                         .summary
                         .clone()
                         .unwrap_or_else(|| output.data.to_string());
-                    let mut result = CallToolResult::success(vec![Content::text(text)]);
+                    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
                     result.structured_content = Some(output.data);
-                    Ok(result)
+                    Ok(result.into())
                 }
                 Err(e) => Err(app_error_to_mcp(&e)),
             }
@@ -399,6 +406,15 @@ mod tests {
             std::mem::forget(tempdir);
             McpToolHandler::new(Arc::clone(&registry), ctx, true)
         };
+
+        assert_eq!(
+            handler.supported_protocol_versions().as_ref(),
+            ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25)
+        );
+        assert_eq!(
+            handler.get_info().protocol_version,
+            ProtocolVersion::V_2025_11_25
+        );
 
         let tools = handler.list_tools_projection();
         assert!(!tools.is_empty(), "projection must return at least one tool");

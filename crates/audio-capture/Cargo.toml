@@ -19,7 +19,7 @@ thiserror = { workspace = true }
 # See architecture/components.md (audio-capture) + the research artefact
 # planning/research/windows-mic-array-capture-2026-06.md.
 [target.'cfg(windows)'.dependencies]
-wasapi = "0.23"
+wasapi = "0.25"
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

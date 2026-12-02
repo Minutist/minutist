@@ -116,21 +116,6 @@ ignore = [
     # unlike the entries above it is not dev-only; tracked for a skrifa
     # migration.  Ignored on the same basis as the other unmaintained crates.
     "RUSTSEC-2026-0192",  # ttf-parser
-    # quick-xml <0.41 — quadratic duplicate-attribute scan (-0194) and unbounded
-    # NsReader namespace-declaration allocation (-0195), both DoS.  Every
-    # RUNTIME path is closed by upgrading its requirer to a quick-xml-0.41
-    # release, not by ignoring a reachable version:
-    #   - doc-convert's direct OOXML walk -> workspace pin raised to 0.41.
-    #   - calamine (XLSX/ODS attachments) -> 0.38.
-    #   - pdf_oxide / office_oxide (PDF/office attachments) -> 0.3.78 / 0.1.17.
-    #   - plist -> tauri-utils -> tauri runtime -> bumped plist 1.9 -> 1.10
-    #     (pulls 0.41).
-    # After those, `cargo tree -e no-dev,no-build -i quick-xml@0.36.2` is empty:
-    # the only quick-xml <0.41 left is 0.36.2, pulled solely by docx-rs, a
-    # [dev-dependencies] of doc-convert (a test-fixture .docx writer) — not in
-    # the shipped binary. Drop these ignores when the fixture writer is updated.
-    "RUSTSEC-2026-0194",  # quick-xml 0.36.2 (dev-only, docx-rs fixture writer)
-    "RUSTSEC-2026-0195",  # quick-xml 0.36.2 (dev-only, docx-rs fixture writer)
 ]
 
 [sources]
@@ -151,15 +136,3 @@ allow-git = [
 # would generate noise without actionable remediation.
 multiple-versions = "warn"
 
-# Backstop for the RUSTSEC-2026-0194/-0195 advisory ignores above.  Those
-# ignores are ID-scoped, not path-scoped, so they silently cover ANY quick-xml
-# <0.41 in the tree — they actually rest on the invariant "the only quick-xml
-# <0.41 is the dev-only docx-rs fixture writer".  This ban enforces exactly that
-# invariant: quick-xml <0.41 is denied unless its direct wrapper is docx-rs, so
-# any dependency that reintroduces a runtime (or any non-docx-rs) quick-xml <0.41
-# fails the bans leg — which the advisory ignore cannot catch.  Drop this ban
-# together with the two advisory ignores when docx-rs ships on quick-xml >=0.41.
-[[bans.deny]]
-name = "quick-xml"
-version = "<0.41"
-wrappers = ["docx-rs"]

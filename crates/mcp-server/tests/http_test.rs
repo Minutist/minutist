@@ -11,10 +11,8 @@
 //! - a request with a bad `Origin` is a 403 (rmcp's Origin validation, which we
 //!   configure to the loopback origins).
 //!
-//! The full MCP protocol round-trip (`tools/list` / `tools/call`) against a real
-//! TS SDK client is the env-gated/manual gate;
-//! the tool-projection + dispatch logic is unit-tested in `agent-tools` and the
-//! handler module.
+//! - the initialize, tools/list and tools/call round-trip retains its stateful
+//!   session and returns the shared registry's tools and structured results.
 
 use std::sync::Arc;
 
@@ -183,6 +181,77 @@ async fn raw_request(port: u16, request: &str) -> String {
     }
     let text = String::from_utf8_lossy(&buf);
     text.lines().next().unwrap_or("").to_string()
+}
+
+/// Send a JSON-RPC POST and return the entire connection-close response.
+async fn rpc_request(port: u16, body: &str, session: Option<&str>) -> String {
+    let session_header = session
+        .map(|id| format!("Mcp-Session-Id: {id}\r\nMcp-Protocol-Version: 2025-11-25\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\n{session_header}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("read");
+    String::from_utf8(response).expect("HTTP response is UTF-8")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stateful_tool_round_trip() {
+    let (port, _shutdown) = start_server(false).await;
+    let init = rpc_request(
+        port,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        None,
+    )
+    .await;
+    assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+    assert!(init.contains(r#""protocolVersion":"2025-11-25""#), "{init}");
+    let session = init
+        .split("\r\n")
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("mcp-session-id")
+                .then(|| value.trim().to_string())
+        })
+        .expect("initialize must return a session id");
+
+    let initialized = rpc_request(
+        port,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        Some(&session),
+    )
+    .await;
+    assert!(initialized.starts_with("HTTP/1.1 202"), "{initialized}");
+
+    let listing = rpc_request(
+        port,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        Some(&session),
+    )
+    .await;
+    assert!(listing.starts_with("HTTP/1.1 200"), "{listing}");
+    assert!(listing.contains(r#""name":"list_meetings""#), "{listing}");
+    assert!(!listing.contains(r#""name":"rename_meeting""#), "{listing}");
+
+    let call = rpc_request(
+        port,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_meetings","arguments":{}}}"#,
+        Some(&session),
+    )
+    .await;
+    assert!(call.starts_with("HTTP/1.1 200"), "{call}");
+    assert!(call.contains(r#""structuredContent""#), "{call}");
+    assert!(!call.contains(r#""error""#), "{call}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

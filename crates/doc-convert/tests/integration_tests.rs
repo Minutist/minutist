@@ -547,35 +547,39 @@ fn pptx_appends_speaker_notes_per_slide() {
     );
 }
 
-/// Build a minimal valid DOCX in memory using the `docx-rs` writer (a DEV-only
-/// dependency): a heading paragraph, a body paragraph, two bullet-list item
-/// paragraphs, and a 2x2 table with known cell text. Generated at test time so
-/// no opaque binary fixture is committed; the production `docx` converter never
-/// depends on `docx-rs` (it reads the OOXML with `zip` + `quick-xml`).
+/// Build a DOCX package with paragraphs and a table in memory.
 fn build_docx() -> Vec<u8> {
-    use docx_rs::{Docx, Paragraph, Run, Table, TableCell, TableRow};
-    use std::io::Cursor;
-
-    fn cell(text: &str) -> TableCell {
-        TableCell::new().add_paragraph(Paragraph::new().add_run(Run::new().add_text(text)))
-    }
-
-    let docx = Docx::new()
-        .add_paragraph(
-            Paragraph::new()
-                .style("Heading1")
-                .add_run(Run::new().add_text("Project Kickoff")),
-        )
-        .add_paragraph(Paragraph::new().add_run(Run::new().add_text("Intro body paragraph text.")))
-        .add_paragraph(Paragraph::new().add_run(Run::new().add_text("First bullet item")))
-        .add_paragraph(Paragraph::new().add_run(Run::new().add_text("Second bullet item")))
-        .add_table(Table::new(vec![
-            TableRow::new(vec![cell("Region"), cell("Owner")]),
-            TableRow::new(vec![cell("North"), cell("Alice")]),
-        ]));
+    use std::io::{Cursor, Write};
+    use zip::write::FileOptions;
+    use zip::ZipWriter;
 
     let mut buf = Cursor::new(Vec::new());
-    docx.build().pack(&mut buf).expect("pack docx");
+    let mut zip = ZipWriter::new(&mut buf);
+    let opts: FileOptions<'_, '_, ()> = FileOptions::default();
+    zip.start_file("[Content_Types].xml", opts).unwrap();
+    zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>"#).unwrap();
+    zip.start_file("_rels/.rels", opts).unwrap();
+    zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#).unwrap();
+    zip.start_file("word/document.xml", opts).unwrap();
+    zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Project Kickoff</w:t></w:r></w:p>
+<w:p><w:r><w:t>Intro body paragraph text.</w:t></w:r></w:p>
+<w:p><w:r><w:t>First bullet item</w:t></w:r></w:p>
+<w:p><w:r><w:t>Second bullet item</w:t></w:r></w:p>
+<w:tbl>
+<w:tr><w:tc><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Owner</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>North</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Alice</w:t></w:r></w:p></w:tc></w:tr>
+</w:tbl></w:body></w:document>"#).unwrap();
+    zip.finish().unwrap();
     buf.into_inner()
 }
 

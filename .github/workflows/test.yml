@@ -316,6 +316,9 @@ jobs:
           rust-version: ${{ steps.rust-version.outputs.channel }}
           command: check
           arguments: --workspace
+          # Keep unmaintained advisories visible without blocking CI; known
+          # vulnerabilities and the other checks still fail the job.
+          command-arguments: --warn unmaintained
 
   # GPU feature-graph gate. The CPU `test` job above never enables a GPU
   # feature, and build.yml only builds vulkan/metal (and only on push to main),

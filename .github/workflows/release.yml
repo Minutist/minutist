@@ -447,7 +447,7 @@ jobs:
       # tauri-windows-bundle's default `--runner cargo` shells out to
       # `cargo tauri build`, which needs the tauri-cli subcommand on PATH.
       - name: Install tauri-cli
-        run: cargo install tauri-cli --version "^2" --locked
+        run: cargo install tauri-cli --version "=2.12.6" --locked
 
       - name: Set up Node
         uses: actions/setup-node@v4

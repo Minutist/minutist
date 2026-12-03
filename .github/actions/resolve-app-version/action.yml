@@ -44,5 +44,6 @@ runs:
       run: |
         set -euo pipefail
         VERSION="${{ steps.resolve.outputs.version }}"
-        sed -i 's/"version": null,/"version": "'"$VERSION"'",/' src-tauri/tauri.conf.json
-        grep -m1 '"version"' src-tauri/tauri.conf.json
+        sed 's/"version": null,/"version": "'"$VERSION"'",/' src-tauri/tauri.conf.json > src-tauri/tauri.conf.json.tmp
+        mv src-tauri/tauri.conf.json.tmp src-tauri/tauri.conf.json
+        grep -F "\"version\": \"$VERSION\"," src-tauri/tauri.conf.json

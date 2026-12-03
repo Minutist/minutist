@@ -1,4 +1,5 @@
 [toolchain]
-# Pin the compiler so local builds and CI use the same stable toolchain.
-channel = "1.100.1"
+# Pin the compiler so local builds and CI use the same toolchain. Cargo 1.100
+# changes its internal layout, which sherpa-rs-sys 0.6.8 assumes.
+channel = "1.99.0"
 components = ["rustfmt", "clippy"]

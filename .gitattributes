@@ -1,0 +1,2 @@
+# The bindings generator emits LF on every platform.
+ui/src/ipc/bindings.ts text eol=lf

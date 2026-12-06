@@ -217,7 +217,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 # calamine: XLSX / ODS spreadsheet reader (pure Rust). The `dates` feature adds
 # `ExcelDateTime::as_datetime()` so date cells render as ISO text rather than the
 # raw serial number that `ExcelDateTime`'s Display emits.
-calamine = { version = "0.38", features = ["dates"] }
+calamine = { version = "0.39", features = ["dates"] }
 # csv: RFC-4180 CSV reader (pure Rust). Rendered as a markdown table, like the
 # spreadsheet formats.
 csv = "1"

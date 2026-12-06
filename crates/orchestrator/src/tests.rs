@@ -343,6 +343,7 @@ async fn stop_failure_still_returns_to_idle_and_emits_state_changed() {
     orch.start_with_streams(streams2)
         .await
         .expect("a new recording must be startable immediately after a failed finalise");
+    orch.stop().await.expect("stop the second recording");
 }
 
 // ---------------------------------------------------------------------------

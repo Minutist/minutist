@@ -96,8 +96,10 @@ jobs:
       - name: Install Windows system dependencies (Opus)
         shell: pwsh
         run: |
-          vcpkg install opus:x64-windows-static
+          vcpkg install opus:x64-windows-static spirv-headers:x64-windows-static
+          if ($LASTEXITCODE -ne 0) { throw 'Windows dependency installation failed' }
           $libDir = "C:\vcpkg\installed\x64-windows-static"
+          "CMAKE_PREFIX_PATH=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -145,6 +147,72 @@ jobs:
       - name: Install UI dependencies
         working-directory: ui
         run: npm ci
+      # The Store bundler only copies resources listed in tauri.conf.json and
+      # runs its own Tauri build. Build once first so its native outputs can be
+      # staged and explicitly mapped before that second, incremental build.
+      - name: Refresh native DLL staging
+        shell: pwsh
+        run: |
+          $root = 'C:\t\x86_64-pc-windows-msvc\release'
+          if (Test-Path -LiteralPath $root) {
+            Get-ChildItem -LiteralPath $root -Filter '*.dll' -File | Remove-Item -Force
+          }
+          cargo clean --target x86_64-pc-windows-msvc -p sherpa-rs-sys -p ort-sys -p transcribe-cpp-sys
+          if ($LASTEXITCODE -ne 0) { throw 'Could not refresh native dependency staging' }
+
+      - name: Build Store executable and native dependencies
+        working-directory: ui
+        shell: pwsh
+        run: |
+          cargo tauri build --target x86_64-pc-windows-msvc --features vulkan --no-bundle -c src-tauri/tauri.msix.conf.json
+          if ($LASTEXITCODE -ne 0) { throw 'Store native pre-build failed' }
+
+      - name: Stage Store runtime resources
+        shell: pwsh
+        run: |
+          $root = 'C:\t\x86_64-pc-windows-msvc\release'
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'src-tauri\.msix-payload'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Get-ChildItem -LiteralPath $root -Filter '*.dll' -File | Copy-Item -Destination $stage
+          $transcribe = @(Get-ChildItem -Path "$root\build\transcribe-cpp-sys-*\out\bin\transcribe.dll" -File)
+          if ($transcribe.Count -ne 1) { throw 'Expected one transcribe install containing transcribe.dll' }
+          Get-ChildItem -LiteralPath $transcribe[0].DirectoryName -Filter '*.dll' -File |
+            Copy-Item -Destination $stage -Force
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $vs.Count -ne 1) { throw 'Visual Studio installation not found' }
+          $redist = @(Get-ChildItem -LiteralPath (Join-Path $vs[0] 'VC\Redist\MSVC') -Directory |
+            Where-Object Name -match '^\d+(\.\d+)+$' |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1)
+          if ($redist.Count -ne 1) { throw 'Visual C++ redistributable not found' }
+          $redistDlls = @(Get-ChildItem -LiteralPath (Join-Path $redist[0].FullName 'x64') -Recurse -File -Filter '*.dll' |
+            Where-Object Name -match '^(vcruntime140.*|msvcp140.*|concrt140|vcomp140)\.dll$')
+          foreach ($dll in $redistDlls) {
+            if (@($redistDlls | Where-Object Name -eq $dll.Name).Count -ne 1) { throw "Ambiguous redistributable: $($dll.Name)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dll.FullName
+            if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
+                $sig.SignerCertificate.Subject -notmatch '(?:^|,)\s*CN=(?:"Microsoft Corporation"|Microsoft Corporation)(?:\s*,|$)') {
+              throw "Invalid Microsoft redistributable signature: $($dll.FullName)"
+            }
+            Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $stage $dll.Name) -Force
+          }
+          $dlls = @(Get-ChildItem -LiteralPath $stage -Filter '*.dll' -File)
+          foreach ($required in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
+              'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll', 'cargs.dll',
+              'onnxruntime.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            if (-not ($dlls.Name -contains $required)) { throw "Missing Store runtime DLL: $required" }
+          }
+          $configPath = Join-Path $env:GITHUB_WORKSPACE 'src-tauri\tauri.conf.json'
+          $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -AsHashtable
+          $resources = @{
+            '../resources/silero/silero_vad_v4.onnx' = '_up_/resources/silero/silero_vad_v4.onnx'
+          }
+          foreach ($dll in $dlls) { $resources[".msix-payload/$($dll.Name)"] = $dll.Name }
+          $config.bundle.resources = $resources
+          $config | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $configPath -Encoding utf8
+
 
       # Runs from ui/ so the tool's sibling-directory project discovery finds
       # src-tauri/ (this workspace has no root package.json). Uses the
@@ -194,6 +262,14 @@ jobs:
               'cargs.dll', 'onnxruntime.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path $appDir $dll) -PathType Leaf)) {
               throw "Store bundle is missing runtime DLL: $dll"
+            }
+          }
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'src-tauri\.msix-payload'
+          foreach ($dll in Get-ChildItem -LiteralPath $stage -Filter '*.dll' -File) {
+            $installed = Join-Path $appDir $dll.Name
+            if (-not (Test-Path -LiteralPath $installed -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $dll.FullName).Hash) {
+              throw "Store bundle DLL missing or mismatched: $($dll.Name)"
             }
           }
           $model = Join-Path $appDir '_up_\resources\silero\silero_vad_v4.onnx'

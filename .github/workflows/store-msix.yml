@@ -22,6 +22,7 @@ jobs:
   windows-msix:
     name: windows msix (Store submission artifact)
     runs-on: windows-latest
+    timeout-minutes: 240
     # --target x86_64-pc-windows-msvc (needed so tauri-windows-bundle's cargo
     # invocation matches its own target-triple-suffixed output dir) adds a
     # `target\x86_64-pc-windows-msvc\` segment the main release leg's plain
@@ -100,8 +101,14 @@ jobs:
           "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Read pinned Rust version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(awk -F '\"' '/^channel[[:space:]]*=/ {print $2; exit}' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
 
       # See the main release job's identically-named step: a target/-only
       # cache hit can skip re-running a build script that would otherwise

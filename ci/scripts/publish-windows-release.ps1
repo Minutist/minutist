@@ -7,6 +7,23 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($VerifyOnly -eq $PublishOnly) { throw 'Specify exactly one of -VerifyOnly or -PublishOnly' }
 
+if (-not $env:SIGNTOOL_PATH) {
+    $env:SIGNTOOL_PATH = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
+}
+if (-not (Test-Path -LiteralPath $env:SIGNTOOL_PATH -PathType Leaf)) {
+    throw 'Pinned Windows SDK SignTool is missing'
+}
+function Assert-SignedByPublisher([string]$File) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $File
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate -or
+        $null -eq $signature.SignerCertificate -or
+        $signature.SignerCertificate.Subject -notmatch '(?:^|,)\s*CN=(?:"Andrew Leech"|Andrew Leech)(?:\s*,|$)') {
+        throw "Invalid, untimestamped, or unexpected publisher signature: $File ($($signature.Status))"
+    }
+    & $env:SIGNTOOL_PATH verify /pa /all /tw $File
+    if ($LASTEXITCODE -ne 0) { throw "SignTool verification failed: $File" }
+}
+
 $version = $env:GITHUB_REF_NAME -replace '^v', ''
 $root = Join-Path $env:GITHUB_WORKSPACE 'target\release'
 $msi = @(Get-ChildItem -Path (Join-Path $root 'bundle\msi') -Filter "Minutist_${version}_x64_*.msi" -File)
@@ -16,13 +33,8 @@ if ($msi.Count -ne 1) {
 
 $installer = $msi[0]
 $path = $installer.FullName
+Assert-SignedByPublisher $path
 if ($VerifyOnly) {
-$signature = Get-AuthenticodeSignature -LiteralPath $path
-if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate) {
-    throw "Invalid or untimestamped Authenticode signature: $path ($($signature.Status))"
-}
-& $env:SIGNTOOL_PATH verify /pa /all /tw $path
-if ($LASTEXITCODE -ne 0) { throw "SignTool verification failed: $path" }
 
 # Tauri restores the unbundled EXE after signing; verify the MSI payload.
 $extractRoot = Join-Path $env:RUNNER_TEMP ('minutist-payload-' + [guid]::NewGuid().ToString('N'))
@@ -34,18 +46,15 @@ $msiexec = Start-Process -FilePath msiexec.exe -Wait -PassThru -ArgumentList @(
 if ($msiexec.ExitCode -ne 0) { throw "MSI extraction failed: $($msiexec.ExitCode)" }
 $payload = @(Get-ChildItem -LiteralPath $msiDir -Recurse -File -Filter 'minutist.exe')
 if ($payload.Count -ne 1) { throw "Expected one application executable in $msiDir" }
-$signature = Get-AuthenticodeSignature -LiteralPath $payload[0].FullName
-if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate) {
-    throw "Invalid or untimestamped executable in $msiDir ($($signature.Status))"
-}
-& $env:SIGNTOOL_PATH verify /pa /all /tw $payload[0].FullName
-if ($LASTEXITCODE -ne 0) { throw "Executable verification failed in $msiDir" }
+Assert-SignedByPublisher $payload[0].FullName
 
     # The loader resolves these next to the EXE. Match every DLL selected for
     # this bundle byte-for-byte against the build outputs, not just its name.
     $appDir = $payload[0].DirectoryName
     $dlls = @(Get-ChildItem -LiteralPath $root -Filter '*.dll' -File)
-    foreach ($required in @('sherpa-onnx-c-api.dll', 'onnxruntime.dll')) {
+    foreach ($required in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
+            'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll',
+            'cargs.dll', 'onnxruntime.dll')) {
         if (-not ($dlls.Name -contains $required)) { throw "Missing build DLL: $required" }
     }
     foreach ($dll in $dlls) {
@@ -53,6 +62,34 @@ if ($LASTEXITCODE -ne 0) { throw "Executable verification failed in $msiDir" }
         if (-not (Test-Path -LiteralPath $installed -PathType Leaf) -or
             (Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $dll.FullName).Hash) {
             throw "Missing or mismatched installer DLL: $($dll.Name)"
+        }
+        if ($dll.Name -match '^(minutist_lib|transcribe|llama|ggml.*)\.dll$') {
+            Assert-SignedByPublisher $installed
+        }
+    }
+
+    # Inspect the complete installed EXE/DLL import graph, including delay
+    # imports reported by dumpbin. Only OS/API-set and the GPU driver's Vulkan
+    # loader may resolve outside the application directory.
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'vswhere is missing' }
+    $dumpbin = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1)
+    if ($LASTEXITCODE -ne 0 -or $dumpbin.Count -ne 1) { throw 'MSVC dumpbin is missing' }
+    $peFiles = @($payload[0].FullName) + @($dlls | ForEach-Object { Join-Path $appDir $_.Name })
+    foreach ($peFile in $peFiles) {
+        $listing = @(& $dumpbin[0] /dependents $peFile)
+        if ($LASTEXITCODE -ne 0) { throw "Could not inspect PE imports: $peFile" }
+        $imports = @($listing | Where-Object { $_ -match '^\s+([A-Za-z0-9_.+-]+\.dll)\s*$' } |
+            ForEach-Object { $_.Trim() })
+        if ($imports.Count -eq 0) { throw "No PE imports found: $peFile" }
+        foreach ($dependency in $imports) {
+            if ((Test-Path -LiteralPath (Join-Path $appDir $dependency) -PathType Leaf) -or
+                $dependency -match '^(api-ms-win-|ext-ms-win-)' -or
+                $dependency -ieq 'vulkan-1.dll' -or
+                (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\$dependency") -PathType Leaf)) {
+                continue
+            }
+            throw "Missing PE dependency $dependency required by $peFile"
         }
     }
     $model = Join-Path $env:GITHUB_WORKSPACE 'resources\silero\silero_vad_v4.onnx'

@@ -32,6 +32,7 @@ permissions:
 jobs:
   create-draft:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/resolve-app-version
@@ -52,6 +53,7 @@ jobs:
     name: release (${{ matrix.platform }})
     needs: create-draft
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -89,8 +91,14 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install opus llvm
 
+      - name: Read pinned Rust version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(awk -F '\"' '/^channel[[:space:]]*=/ {print $2; exit}' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
 
       # sherpa-rs and ort download prebuilt shared libraries at build time into
       # platform-specific cache dirs outside the cargo target tree (see the
@@ -201,6 +209,7 @@ jobs:
     # Signing stays protected by the environment and OIDC permissions. The
     # expensive build need not wait for Linux/macOS release jobs.
     runs-on: windows-latest
+    timeout-minutes: 240
     environment: windows-signing
     permissions:
       contents: write
@@ -255,8 +264,14 @@ jobs:
           if (-not (Test-Path $llvm)) { $llvm = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" }
           "LIBCLANG_PATH=$llvm" >> $env:GITHUB_ENV
 
+      - name: Read pinned Rust version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(awk -F '\"' '/^channel[[:space:]]*=/ {print $2; exit}' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
 
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
@@ -287,14 +302,14 @@ jobs:
           if (Test-Path $root) {
             Get-ChildItem -LiteralPath $root -Filter '*.dll' -File | Remove-Item -Force
           }
-          cargo clean -p sherpa-rs-sys -p ort-sys
+          cargo clean -p sherpa-rs-sys -p ort-sys -p transcribe-cpp-sys
           if ($LASTEXITCODE -ne 0) { throw 'Could not refresh native dependency staging' }
 
       - name: Build Windows executable
         working-directory: src-tauri
         shell: pwsh
         run: |
-          npm install -g @tauri-apps/cli@v2
+          npm install -g @tauri-apps/cli@2.13.0
           if ($LASTEXITCODE -ne 0) { throw "Tauri CLI installation failed" }
           tauri build --features vulkan --no-bundle
           if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
@@ -356,16 +371,22 @@ jobs:
               }
             }
           }
-          # Bundle the DLLs emitted beside this build, not arbitrary cache
-          # contents. Vulkan's loader is supplied by the GPU driver; llama and
-          # ggml use static linkage in the default configuration.
+          # Transcribe's Windows build is shared; the separate llama runtime is
+          # statically linked. Stage transcribe's installed DLLs, never CMake
+          # scratch copies or arbitrary files from external cache directories.
+          $prefixes = @(Get-ChildItem -Path 'target\release\build\transcribe-cpp-sys-*\out\bin\transcribe.dll' -File)
+          if ($prefixes.Count -ne 1) { throw 'Expected one transcribe install containing transcribe.dll' }
+          Get-ChildItem -LiteralPath $prefixes[0].DirectoryName -Filter '*.dll' -File |
+            Copy-Item -Destination 'target\release' -Force
           $root = Join-Path $env:GITHUB_WORKSPACE 'target\release'
           $dlls = @(Get-ChildItem -LiteralPath $root -Filter '*.dll' -File)
-          foreach ($required in @('sherpa-onnx-c-api.dll', 'onnxruntime.dll')) {
+          foreach ($required in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
+              'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll',
+              'cargs.dll', 'onnxruntime.dll')) {
             if (-not ($dlls.Name -contains $required)) { throw "Missing runtime DLL: $required" }
           }
           foreach ($dll in $dlls) {
-            if ($dll.Name -match '^(minutist_lib|llama|ggml.*)\.dll$') {
+            if ($dll.Name -match '^(minutist_lib|transcribe|llama|ggml.*)\.dll$') {
               & ./scripts/sign-windows.ps1 -Path $dll.FullName
             }
           }
@@ -408,6 +429,7 @@ jobs:
     name: Publish verified Windows installer
     needs: [release, windows-release]
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

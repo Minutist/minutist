@@ -48,7 +48,7 @@ jobs:
           [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo "::error::Select a v* tag"; exit 1; }
           # The tag endpoint does not return drafts. Enumerate releases with
           # authentication so an API error cannot be mistaken for absence.
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s '.' > "$RUNNER_TEMP/releases.json"
           jq -e 'type == "array" and all(.[]; type == "array")' "$RUNNER_TEMP/releases.json" >/dev/null
           matches=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag)]' "$RUNNER_TEMP/releases.json")
           count=$(jq 'length' <<< "$matches")

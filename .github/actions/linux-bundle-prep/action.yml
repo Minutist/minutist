@@ -31,13 +31,20 @@ runs:
       shell: bash
       run: echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
 
+    # custom-protocol embeds frontendDist during the pre-build.
+    - name: Build UI
+      shell: bash
+      working-directory: ui
+      run: npm run build
+
     # Pre-build so the sherpa/onnxruntime libraries are downloaded into their
     # caches BEFORE the lib-path export below globs for them — on a cold
     # cache the download happens mid-build, after a too-early export step
-    # has already no-opped. The tauri-action build is incremental on top.
+    # has already no-opped. Match Tauri's package and features so its bundle
+    # build can reuse the result without compiling unrelated workspace crates.
     - name: Pre-build
       shell: bash
-      run: cargo build --release --features ${{ inputs.features }} --locked
+      run: cargo build -p minutist --bins --release --features "${{ inputs.features }},tauri/custom-protocol" --locked
 
     # linuxdeploy resolves the binary's dynamic dependencies while bundling;
     # the sherpa-onnx / onnxruntime shared libraries live in the build-time

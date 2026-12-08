@@ -7,11 +7,18 @@
 # build.yml / on hardware, per architecture/cross-cutting.md "GPU portability".
 ---
 name: test
+run-name: ${{ inputs.release_prep_nonce && format('test {0}', inputs.release_prep_nonce) || 'test' }}
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      release_prep_nonce:
+        description: Unique identifier for release preparation
+        required: false
+        type: string
 
 # Cancel superseded runs on the same ref to save runner minutes.
 concurrency:
@@ -28,12 +35,12 @@ jobs:
   # the code licence by accident).
   reuse-lint:
     name: reuse lint
-    # Fork-PR guard: keep untrusted fork PRs off the self-hosted runner (ci/runner/),
-    # which shares hosts with production. Runs for push/dispatch and same-repo PRs only.
+    # Keep the existing fork-PR gate, even on the isolated hosted runner.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,12 +54,12 @@ jobs:
   # against the checked-out commit.
   guardrails:
     name: guardrails (dep-table, tracing-targets)
-    # Fork-PR guard: keep untrusted fork PRs off the self-hosted runner (this job
-    # runs attacker-controllable scripts from the checked-out tree).
+    # Keep the existing fork-PR gate for checked-out scripts.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -72,6 +79,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -118,8 +126,14 @@ jobs:
           "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Read pinned Rust version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(awk -F '\"' '/^channel[[:space:]]*=/ {print $2; exit}' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
 
       # sherpa-rs and ort download prebuilt shared libraries at build time into
       # platform-specific cache dirs outside the cargo target tree.
@@ -296,12 +310,12 @@ jobs:
   # are skipped).
   cargo-deny:
     name: cargo deny
-    # Fork-PR guard: keep untrusted fork PRs off the self-hosted runner (this job
-    # spawns a container action through the host docker socket).
+    # Keep the existing fork-PR gate on the hosted runner.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -346,6 +360,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -399,8 +414,14 @@ jobs:
           "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Read pinned Rust version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(awk -F '\"' '/^channel[[:space:]]*=/ {print $2; exit}' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
 
       # sherpa-rs and ort download prebuilt shared libraries at build time into
       # platform-specific cache dirs outside the cargo target tree. See the

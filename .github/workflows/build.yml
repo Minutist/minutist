@@ -9,11 +9,17 @@
 # build artifacts; it does NOT create a release (see release.yml for tags).
 ---
 name: build
+run-name: ${{ inputs.release_prep_nonce && format('build {0}', inputs.release_prep_nonce) || 'build' }}
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      release_prep_nonce:
+        description: Unique identifier for release preparation
+        required: false
+        type: string
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +32,7 @@ jobs:
   build:
     name: build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -134,8 +141,14 @@ jobs:
           "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Read pinned Rust version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(awk -F '\"' '/^channel[[:space:]]*=/ {print $2; exit}' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
 
       # sherpa-rs and ort download prebuilt shared libraries at build time into
       # platform-specific cache dirs outside the cargo target tree.
@@ -320,6 +333,7 @@ jobs:
   build-free:
     name: build-free (linux)
     runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 240
     env:
       VITE_CONNECTED: ""
 
@@ -332,8 +346,14 @@ jobs:
       - name: Install Linux build dependencies
         run: ./ci/scripts/install-linux-deps.sh
 
+      - name: Read pinned Rust version
+        id: rust-version
+        shell: bash
+        run: echo "channel=$(awk -F '\"' '/^channel[[:space:]]*=/ {print $2; exit}' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-version.outputs.channel }}
 
       # See the connected `build` job's identically-named step: disambiguate
       # the cache per physical machine so one self-hosted runner's compiled
@@ -381,7 +401,7 @@ jobs:
       # Pre-build for the same cold-cache reason as the connected leg: the
       # lib-path export must run after the sherpa/onnxruntime downloads exist.
       - name: Pre-build (free)
-        run: cargo build --release --no-default-features --features vulkan --locked
+        run: cargo build -p minutist --bins --release --no-default-features --features vulkan,tauri/custom-protocol --locked
 
       # linuxdeploy resolves the binary's dynamic dependencies while bundling;
       # the sherpa-onnx / onnxruntime shared libraries live in the build-time

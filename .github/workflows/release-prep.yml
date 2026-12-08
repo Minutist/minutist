@@ -1,14 +1,10 @@
 # release-prep.yml — bump version, commit, and push a release tag.
 #
-# Automates the two-step manual process documented in RELEASING.md:
-#   1. Edit Cargo.toml (workspace root) version field.
-#   2. Push the version-bump commit + a matching v* tag.
+# Push the version bump to main, explicitly run build and test for that commit,
+# then tag and dispatch release.yml only after both runs succeed. GITHUB_TOKEN
+# pushes do not trigger the push workflows.
 #
-# Release.yml then fires on the tag and builds the signed bundles.
-#
-# The workflow updates Cargo.toml and regenerates Cargo.lock via `cargo check`.
-# It does NOT build the app or run tests (the release.yml build + the build.yml
-# CI on main already exercise those). Cargo.lock changes are committed so the
+# Cargo metadata updates Cargo.lock without building the workspace, so the
 # tag's lockfile is authoritative for that release.
 ---
 name: release-prep
@@ -23,48 +19,179 @@ on:
 
 permissions:
   contents: write
+  actions: write
+
+concurrency:
+  group: release-prep
+  cancel-in-progress: false
 
 jobs:
   bump:
     name: bump version to ${{ inputs.version }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    if: github.ref == 'refs/heads/main'
+    env:
+      VERSION: ${{ inputs.version }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # Push back to main needs a token with write access. The default
-          # GITHUB_TOKEN's push is blocked by branch-protection push-to-main
-          # rules on some repos; if that applies here, swap for a PAT with
-          # repo write scope stored as a secret.
+          ref: ${{ github.sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate version
+        shell: bash
+        run: |
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid release version: $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Check main and release tag
+        run: |
+          set -euo pipefail
+          if [[ -n $(git status --porcelain --untracked-files=normal) ]]; then
+            echo "Checkout is not clean" >&2
+            exit 1
+          fi
+          remote_main=$(git ls-remote --refs origin refs/heads/main)
+          if [[ "${remote_main%%$'\t'*}" != "$(git rev-parse HEAD)" ]]; then
+            echo "main changed since this workflow was dispatched" >&2
+            exit 1
+          fi
+          remote_tag=$(git ls-remote --refs origin "refs/tags/v${VERSION}")
+          if [[ -n "$remote_tag" ]]; then
+            echo "Release tag v${VERSION} already exists" >&2
+            exit 1
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Bump workspace version in Cargo.toml
+        id: version
         run: |
-          VERSION="${{ inputs.version }}"
-          # Validate: digits + dots only (basic semver shape).
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
-            echo "Invalid version: $VERSION"
-            exit 1
-          fi
-          # Replace the [workspace.package] version line. The sed pattern is
-          # anchored to avoid touching dependency version lines.
-          sed -i "s/^version = \".*\"$/version = \"$VERSION\"/" Cargo.toml
-          echo "Cargo.toml version set to $VERSION"
-          grep '^version = ' Cargo.toml | head -1
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("Cargo.toml")
+          text = path.read_text()
+          pattern = r'(?m)(^\[workspace\.package\][ \t]*\n(?:(?!^\[)[^\n]*\n)*?^version[ \t]*=[ \t]*")[^"]*(")'
+          updated, count = re.subn(pattern, lambda m: m[1] + os.environ["VERSION"] + m[2], text)
+          if count != 1:
+              raise SystemExit("Expected exactly one workspace.package version")
+          changed = updated != text
+          if changed:
+              path.write_text(updated)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"changed={'true' if changed else 'false'}", file=output)
+          PY
 
       - name: Regenerate Cargo.lock
-        run: cargo check --workspace
+        if: steps.version.outputs.changed == 'true'
+        run: cargo metadata --format-version 1 > /dev/null
 
-      - name: Commit + tag
+      - name: Commit and push version bump
+        id: bump
         run: |
-          VERSION="${{ inputs.version }}"
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          git commit -m "chore: bump version to ${VERSION}"
-          git tag "v${VERSION}"
-          git push origin HEAD:main "v${VERSION}"
+          set -euo pipefail
+          if ! git diff --quiet -- . ':(exclude)Cargo.toml' ':(exclude)Cargo.lock' ||
+             [[ -n $(git ls-files --others --exclude-standard) ]]; then
+            echo "Unexpected files changed during preparation" >&2
+            exit 1
+          fi
+          if [[ "${{ steps.version.outputs.changed }}" == true ]]; then
+            git config user.name  "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore: bump version to ${VERSION}"
+            git push origin HEAD:refs/heads/main
+          elif ! git diff --quiet || ! git diff --cached --quiet; then
+            echo "Unexpected changes while resuming release preparation" >&2
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Run build and test CI for the version commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUMP_SHA: ${{ steps.bump.outputs.sha }}
+        run: |
+          set -euo pipefail
+          nonce="release-prep-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for workflow in build.yml test.yml; do
+            gh workflow run "$workflow" --ref main -f "release_prep_nonce=$nonce"
+          done
+
+          deadline=$((SECONDS + 18000))
+          for workflow in build.yml test.yml; do
+            title="${workflow%.yml} $nonce"
+            completed=false
+            run_id=""
+            while (( SECONDS < deadline )); do
+              runs=$(gh api --paginate \
+                "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?event=workflow_dispatch&per_page=100" \
+                --jq ".workflow_runs[] | select(.display_title == \"$title\") | .id")
+              count=$(printf '%s\n' "$runs" | grep -c . || true)
+              if (( count > 1 )); then
+                echo "Multiple $workflow runs matched $nonce" >&2
+                exit 1
+              fi
+              if (( count == 1 )); then
+                run_id="$runs"
+                break
+              fi
+              sleep 15
+            done
+            if [[ -z "$run_id" ]]; then
+              echo "Timed out waiting for $workflow to start for $BUMP_SHA" >&2
+              exit 1
+            fi
+
+            while (( SECONDS < deadline )); do
+              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id")
+              if [[ $(jq -r .head_sha <<< "$run") != "$BUMP_SHA" ]] ||
+                 [[ $(jq -r .head_branch <<< "$run") != main ]] ||
+                 [[ $(jq -r .event <<< "$run") != workflow_dispatch ]] ||
+                 [[ $(jq -r .display_title <<< "$run") != "$title" ]]; then
+                echo "$workflow run $run_id does not match the dispatch" >&2
+                exit 1
+              fi
+              if [[ $(jq -r .status <<< "$run") == completed ]]; then
+                if [[ $(jq -r .conclusion <<< "$run") != success ]]; then
+                  echo "$workflow run $run_id did not succeed" >&2
+                  exit 1
+                fi
+                completed=true
+                break
+              fi
+              sleep 30
+            done
+            if [[ "$completed" != true ]]; then
+              echo "Timed out waiting for $workflow run $run_id" >&2
+              exit 1
+            fi
+          done
+
+      - name: Tag tested commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUMP_SHA: ${{ steps.bump.outputs.sha }}
+        run: |
+          set -euo pipefail
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$main_sha" != "$BUMP_SHA" ]]; then
+            echo "main advanced since the version bump; refusing to tag" >&2
+            exit 1
+          fi
+          git tag "v${VERSION}" "$BUMP_SHA"
+          git push origin "refs/tags/v${VERSION}"
+
+      - name: Dispatch release for pushed tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run release.yml --ref "v${VERSION}"

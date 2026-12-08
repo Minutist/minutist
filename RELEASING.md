@@ -121,6 +121,15 @@ hardcoded MSIX version of `1.0.0.0` on every prior release).
 
 ## Release steps
 
+Run the **release-prep** workflow on `main` with the new version. It updates
+the workspace version and lockfile, runs build and test CI for that exact
+commit, then tags and dispatches the release only if both pass. If a check
+fails, dispatch a new release-prep run with the same version after fixing the
+problem; don't use GitHub's Re-run button for the old run.
+
+For a manual release, confirm build and test CI passed for the exact commit
+before pushing its tag:
+
 1. **Bump the version** in `Cargo.toml` (workspace root), e.g. `0.1.0`:
 
    ```toml
@@ -144,11 +153,11 @@ hardcoded MSIX version of `1.0.0.0` on every prior release).
    git push origin main v0.1.0
    ```
 
-4. **GitHub Actions** (`release.yml`) builds Linux and macOS bundles and
-   creates a draft GitHub Release. Once those jobs finish, approve the
-   `windows-signing` environment to start the Windows build. It uses GitHub
-   OIDC and Azure Artifact Signing, then verifies the MSI and the executable
-   inside it before uploading it to the draft.
+4. **GitHub Actions** (`release.yml`) creates a draft release and builds the
+   Linux and macOS bundles. Approve the `windows-signing` environment to start
+   the Windows Vulkan build independently of those jobs. It uses GitHub OIDC
+   and Azure Artifact Signing, verifies the MSI and its executable, and saves
+   the verified installer as a workflow artifact before publishing it.
    Windows signing or verification failure stops the Windows upload.
    Apple signing still depends on its configured credentials.
 
@@ -165,17 +174,15 @@ hardcoded MSIX version of `1.0.0.0` on every prior release).
 Updater `.sig` files and `latest.json` require updater activation below.
 The current configuration has updater artifacts disabled.
 
-A separate `windows-msix` job in the same workflow builds the Microsoft
-Store submission artifact (`.msixbundle`) and uploads it as a **workflow
-artifact**, not a Release asset — it's unsigned (the Store re-signs at
-certification) and version-numbered from the same tag, so it must be
-submitted through Partner Center manually, not offered as a public direct
-download. See "Microsoft Store submission" below.
+Microsoft Store packaging is separate and optional. The manually triggered
+`store-msix.yml` workflow builds an unsigned `.msixbundle` as a workflow
+artifact; the Store re-signs it during certification. It does not gate the
+normal release or attach its output to the Release page.
 
 ## Microsoft Store submission
 
-1. Download `minutist-windows-msix` from the release run's workflow
-   artifacts (Actions tab → the run for the pushed tag → Artifacts).
+1. Run the **store-msix** workflow against the release tag, then download
+   `minutist-windows-msix` from that run's artifacts.
 2. In Partner Center, open the app's submission, upload the `.msixbundle`
    under Packages.
 3. Partner Center validates the package's declared `Package/Identity/Name`,

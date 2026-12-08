@@ -1,5 +1,11 @@
-# Publish only after verifying every Windows release binary and updater artifact.
+# Verify on the signing runner, then publish the verified workflow artifact
+# only after the other platform jobs have finished updating latest.json.
+param(
+    [switch]$VerifyOnly,
+    [switch]$PublishOnly
+)
 $ErrorActionPreference = 'Stop'
+if ($VerifyOnly -eq $PublishOnly) { throw 'Specify exactly one of -VerifyOnly or -PublishOnly' }
 
 $version = $env:GITHUB_REF_NAME -replace '^v', ''
 $root = Join-Path $env:GITHUB_WORKSPACE 'target\release'
@@ -10,6 +16,7 @@ if ($msi.Count -ne 1) {
 
 $installer = $msi[0]
 $path = $installer.FullName
+if ($VerifyOnly) {
 $signature = Get-AuthenticodeSignature -LiteralPath $path
 if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate) {
     throw "Invalid or untimestamped Authenticode signature: $path ($($signature.Status))"
@@ -33,6 +40,28 @@ if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificat
 }
 & $env:SIGNTOOL_PATH verify /pa /all /tw $payload[0].FullName
 if ($LASTEXITCODE -ne 0) { throw "Executable verification failed in $msiDir" }
+
+    # The loader resolves these next to the EXE. Match every DLL selected for
+    # this bundle byte-for-byte against the build outputs, not just its name.
+    $appDir = $payload[0].DirectoryName
+    $dlls = @(Get-ChildItem -LiteralPath $root -Filter '*.dll' -File)
+    foreach ($required in @('sherpa-onnx-c-api.dll', 'onnxruntime.dll')) {
+        if (-not ($dlls.Name -contains $required)) { throw "Missing build DLL: $required" }
+    }
+    foreach ($dll in $dlls) {
+        $installed = Join-Path $appDir $dll.Name
+        if (-not (Test-Path -LiteralPath $installed -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath $dll.FullName).Hash) {
+            throw "Missing or mismatched installer DLL: $($dll.Name)"
+        }
+    }
+    $model = Join-Path $env:GITHUB_WORKSPACE 'resources\silero\silero_vad_v4.onnx'
+    $installedModel = Join-Path $appDir '_up_\resources\silero\silero_vad_v4.onnx'
+    if (-not (Test-Path -LiteralPath $installedModel -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $installedModel).Hash -ne (Get-FileHash -LiteralPath $model).Hash) {
+        throw 'Missing or mismatched installer VAD model'
+    }
+}
 
 $updater = (Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).bundle.createUpdaterArtifacts
 $assets = @($installer.FullName)
@@ -59,13 +88,14 @@ if ($updater) {
     }
     $assets += $sig
 }
+if ($VerifyOnly) { exit 0 }
 
-# Other platform jobs finish before this job, so their latest.json cannot race
-# with this merge. Check release metadata and prepare the manifest before upload.
-$releaseJson = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:GITHUB_REF_NAME"
+# Both other platform jobs have finished before this merge, so their
+# latest.json cannot race with it. gh release view resolves draft releases.
+$releaseJson = gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --json isDraft,assets
 if ($LASTEXITCODE -ne 0) { throw 'Could not read the draft release' }
 $release = $releaseJson | ConvertFrom-Json -AsHashtable
-if (-not $release.draft) { throw 'Refusing to upload to a non-draft release' }
+if (-not $release.isDraft) { throw 'Refusing to upload to a non-draft release' }
 if (-not $updater) {
     gh release upload $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --clobber
     if ($LASTEXITCODE -ne 0) { throw 'Windows release asset upload failed' }

@@ -19,6 +19,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 concurrency:
   group: release-${{ github.workflow }}-${{ github.ref }}
@@ -29,8 +30,27 @@ permissions:
   contents: write
 
 jobs:
+  create-draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/resolve-app-version
+      - name: Create or validate draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo "::error::Select a v* tag"; exit 1; }
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft > "$RUNNER_TEMP/release.json"; then
+            jq -e '.isDraft == true' "$RUNNER_TEMP/release.json" >/dev/null || { echo "::error::Release is not a draft"; exit 1; }
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "minutist $GITHUB_REF_NAME"
+          fi
+
   release:
     name: release (${{ matrix.platform }})
+    needs: create-draft
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -90,6 +110,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ runner.os == 'Linux' && runner.name || '' }}
+          save-if: false
           cache-directories: |
             ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
@@ -177,8 +198,8 @@ jobs:
 
   windows-release:
     name: release (windows)
-    # Serialize latest.json updates after the other release legs.
-    needs: release
+    # Signing stays protected by the environment and OIDC permissions. The
+    # expensive build need not wait for Linux/macOS release jobs.
     runs-on: windows-latest
     environment: windows-signing
     permissions:
@@ -190,10 +211,15 @@ jobs:
 
       - name: Resolve app version
         uses: ./.github/actions/resolve-app-version
+      - name: Require release tag
+        shell: pwsh
+        run: |
+          if (-not $env:GITHUB_REF.StartsWith('refs/tags/v')) { throw 'Select a v* tag' }
+
 
       - name: Cache Vulkan SDK installer
         id: vulkan-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: C:\VulkanSDK
           key: windows-vulkan-sdk-1.4.309.0
@@ -235,6 +261,7 @@ jobs:
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: false
           cache-directories: |
             ~/AppData/Local/sherpa-rs
             ~/AppData/Local/ort.pyke.io
@@ -249,6 +276,19 @@ jobs:
       - name: Install UI dependencies
         working-directory: ui
         run: npm ci
+
+      # These build scripts copy DLLs only if a destination is absent. Remove
+      # restored copies and force the scripts to restage from their own pinned
+      # native dependency caches, rather than packaging a stale target DLL.
+      - name: Refresh native DLL staging
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:GITHUB_WORKSPACE 'target\release'
+          if (Test-Path $root) {
+            Get-ChildItem -LiteralPath $root -Filter '*.dll' -File | Remove-Item -Force
+          }
+          cargo clean -p sherpa-rs-sys -p ort-sys
+          if ($LASTEXITCODE -ne 0) { throw 'Could not refresh native dependency staging' }
 
       - name: Build Windows executable
         working-directory: src-tauri
@@ -316,6 +356,24 @@ jobs:
               }
             }
           }
+          # Bundle the DLLs emitted beside this build, not arbitrary cache
+          # contents. Vulkan's loader is supplied by the GPU driver; llama and
+          # ggml use static linkage in the default configuration.
+          $root = Join-Path $env:GITHUB_WORKSPACE 'target\release'
+          $dlls = @(Get-ChildItem -LiteralPath $root -Filter '*.dll' -File)
+          foreach ($required in @('sherpa-onnx-c-api.dll', 'onnxruntime.dll')) {
+            if (-not ($dlls.Name -contains $required)) { throw "Missing runtime DLL: $required" }
+          }
+          foreach ($dll in $dlls) {
+            if ($dll.Name -match '^(minutist_lib|llama|ggml.*)\.dll$') {
+              & ./scripts/sign-windows.ps1 -Path $dll.FullName
+            }
+          }
+          $resources = @{
+            '../resources/silero/silero_vad_v4.onnx' = '_up_/resources/silero/silero_vad_v4.onnx'
+          }
+          foreach ($dll in $dlls) { $resources["../target/release/$($dll.Name)"] = $dll.Name }
+          $config.bundle.resources = $resources
           $config | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 'src-tauri/tauri.ci-signing.conf.json'
 
       # rust-cache may restore bundles from a previous run. Never publish one
@@ -335,160 +393,30 @@ jobs:
           tauri bundle --features vulkan --config tauri.ci-signing.conf.json
           if ($LASTEXITCODE -ne 0) { throw "Windows bundling failed" }
 
-      - name: Verify and publish Windows bundles
+      - name: Verify Windows bundles
+        shell: pwsh
+        run: ./ci/scripts/publish-windows-release.ps1 -VerifyOnly
+
+      - name: Preserve verified signed Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: minutist-windows-signed
+          path: target/release/bundle/msi/*
+          if-no-files-found: error
+
+  publish-windows:
+    name: Publish verified Windows installer
+    needs: [release, windows-release]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: minutist-windows-signed
+          path: target/release/bundle/msi
+      - name: Publish Windows bundles
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./ci/scripts/publish-windows-release.ps1
+        run: ./ci/scripts/publish-windows-release.ps1 -PublishOnly
 
-  # Windows Store (MSIX) build — separate job from the signed-release matrix
-  # above since @choochmeque/tauri-windows-bundle drives its own `cargo tauri
-  # build` invocation with no built-in way to pass --features through. We're
-  # temporarily consuming a fork branch (see ui/package.json) carrying a
-  # --cargo-args passthrough (upstream PR pending) so this leg builds with
-  # vulkan, the same GPU backend the direct-download Windows build ships. The
-  # Microsoft Store re-signs the MSIX at certification time (its own signing
-  # step here is a no-op with no pfx/thumbprint configured in
-  # src-tauri/gen/windows/bundle.config.json), so no code-signing secret is
-  # needed for this artifact. Uploaded as a workflow artifact, NOT attached to
-  # the GitHub Release: it's unsigned (Microsoft re-signs it at certification,
-  # not before), so it needs manual submission through Partner Center, not a
-  # public direct download.
-  windows-msix:
-    name: windows msix (Store submission artifact)
-    runs-on: windows-latest
-    # --target x86_64-pc-windows-msvc (needed so tauri-windows-bundle's cargo
-    # invocation matches its own target-triple-suffixed output dir) adds a
-    # `target\x86_64-pc-windows-msvc\` segment the main release leg's plain
-    # `target\release\` doesn't have. That's enough to push
-    # llama-cpp-sys-2's vulkan-shaders-gen CMake scratch paths over Windows'
-    # 260-char MAX_PATH, which cl.exe surfaces as "fatal error C1041: cannot
-    # open program database ... vc140.pdb" during CMake's compiler-ABI
-    # TryCompile — a generic "can't open this file" message, not the
-    # concurrent-writers case its text describes (CMAKE_C_FLAGS/CFLAGS never
-    # reaches that TryCompile at all, so /FS and /Z7 both had zero effect).
-    # A short CARGO_TARGET_DIR keeps every path under the build tree well
-    # clear of the limit.
-    env:
-      CARGO_TARGET_DIR: C:\t
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # Same guard + patch as the main release job's Windows leg — makes the
-      # MSIX manifest's Package/Identity/Version match the tag instead of the
-      # tauri-windows-bundle tool's hardcoded "1.0.0" fallback.
-      - name: Resolve app version
-        uses: ./.github/actions/resolve-app-version
-
-      - name: Exclude build directory from Windows Defender
-        shell: pwsh
-        run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE"
-
-      - name: Cache Vulkan SDK installer (Windows)
-        id: vulkan-cache
-        uses: actions/cache@v4
-        with:
-          path: C:\VulkanSDK
-          key: windows-vulkan-sdk-1.4.309.0
-
-      - name: Install Vulkan SDK (Windows)
-        if: steps.vulkan-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          $version = "1.4.309.0"
-          $url = "https://sdk.lunarg.com/sdk/download/$version/windows/VulkanSDK-$version-Installer.exe"
-          $installer = "$env:TEMP\VulkanSDK-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          Start-Process -FilePath $installer -ArgumentList @(
-            "--accept-licenses", "--default-answer", "--confirm-command", "install"
-          ) -Wait
-          if (-not (Test-Path "C:\VulkanSDK\$version\Bin\glslc.exe")) {
-            Write-Error "glslc.exe not found after install; aborting"
-            exit 1
-          }
-
-      - name: Set VULKAN_SDK env (Windows)
-        shell: pwsh
-        run: |
-          $version = "1.4.309.0"
-          $sdk = "C:\VulkanSDK\$version"
-          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-
-      # See release.yml's main windows leg for why Ninja (not the MSBuild/VS
-      # generator) is required for llama.cpp's vulkan-shaders-gen sub-build.
-      - name: Set CMAKE_GENERATOR (Windows)
-        run: echo "CMAKE_GENERATOR=Ninja" >> "$env:GITHUB_ENV"
-        shell: pwsh
-
-      - name: Install Windows system dependencies (Opus)
-        shell: pwsh
-        run: |
-          vcpkg install opus:x64-windows-static
-          $libDir = "C:\vcpkg\installed\x64-windows-static"
-          "LIBOPUS_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "LIBOPUS_STATIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      # See the main release job's identically-named step: a target/-only
-      # cache hit can skip re-running a build script that would otherwise
-      # re-download these, leaving its cached link-search paths pointing at
-      # files that were never fetched on this runner.
-      - name: Cache cargo build + registry
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-directories: |
-            ~/AppData/Local/sherpa-rs
-            ~/AppData/Local/ort.pyke.io
-
-      # tauri-windows-bundle's default `--runner cargo` shells out to
-      # `cargo tauri build`, which needs the tauri-cli subcommand on PATH.
-      - name: Install tauri-cli
-        run: cargo install tauri-cli --version "=2.13.0" --locked
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-
-      - name: Set LIBCLANG_PATH (Windows)
-        shell: pwsh
-        run: |
-          $llvm = "C:\Program Files\LLVM\bin"
-          if (-not (Test-Path $llvm)) {
-            $llvm = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
-          }
-          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Install UI dependencies
-        working-directory: ui
-        run: npm ci
-
-      # Runs from ui/ so the tool's sibling-directory project discovery finds
-      # src-tauri/ (this workspace has no root package.json). Uses the
-      # lockfile-pinned devDependency (installed by npm ci above), not a
-      # fresh npx registry fetch.
-      #
-      # -c src-tauri/tauri.msix.conf.json: bare `cargo tauri build` (unlike
-      # tauri-action's JS CLI) runs beforeBuildCommand with cwd = the
-      # frontendDist-derived directory (ui/), not the app root, so the shared
-      # "cd ui && npm run build" hook fails here with "can't cd to ui" (ui/ui/
-      # doesn't exist). This override drops the "cd ui" for this one
-      # invocation path only; the shared tauri.conf.json / tauri.windows.conf.json
-      # are untouched, so every other build path is unaffected. Verified
-      # locally: reproduces on Linux too, so it's a bare-CLI-vs-tauri-action
-      # cwd difference, not a Windows quirk.
-      - name: Build MSIX bundle
-        working-directory: ui
-        run: npx tauri-windows-bundle build --arch x64 --runner cargo --cargo-args "--features vulkan -c src-tauri/tauri.msix.conf.json" --verbose
-
-      - name: Upload MSIX bundle artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: minutist-windows-msix
-          path: 'C:/t/msix/*.msixbundle'

@@ -33,21 +33,41 @@ jobs:
   create-draft:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      release-id: ${{ steps.draft.outputs.release-id }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/resolve-app-version
       - name: Create or validate draft release
+        id: draft
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/tags/v* ]] || { echo "::error::Select a v* tag"; exit 1; }
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft > "$RUNNER_TEMP/release.json"; then
-            jq -e '.isDraft == true' "$RUNNER_TEMP/release.json" >/dev/null || { echo "::error::Release is not a draft"; exit 1; }
+          # The tag endpoint does not return drafts. Enumerate releases with
+          # authentication so an API error cannot be mistaken for absence.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          jq -e 'type == "array" and all(.[]; type == "array")' "$RUNNER_TEMP/releases.json" >/dev/null
+          matches=$(jq -c --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag)]' "$RUNNER_TEMP/releases.json")
+          count=$(jq 'length' <<< "$matches")
+          [[ "$count" -le 1 ]] || { echo "::error::Multiple releases match tag"; exit 1; }
+          if [[ "$count" == 1 ]]; then
+            jq -e '.[0].draft == true and (.[0].id | type == "number" and . > 0)' <<< "$matches" >/dev/null ||
+              { echo "::error::Matching release is not a valid draft"; exit 1; }
+            expected_id=$(jq -r '.[0].id' <<< "$matches")
           else
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "minutist $GITHUB_REF_NAME"
+            expected_id=''
           fi
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft,tagName > "$RUNNER_TEMP/release.json"
+          jq -e --arg tag "$GITHUB_REF_NAME" '.isDraft == true and .tagName == $tag and (.databaseId | type == "number" and . > 0)' "$RUNNER_TEMP/release.json" >/dev/null ||
+            { echo "::error::Release lookup did not return the expected draft"; exit 1; }
+          release_id=$(jq -r '.databaseId' "$RUNNER_TEMP/release.json")
+          [[ -z "$expected_id" || "$release_id" == "$expected_id" ]] ||
+            { echo "::error::Draft lookup returned a different release"; exit 1; }
+          echo "release-id=$release_id" >> "$GITHUB_OUTPUT"
 
   release:
     name: release (${{ matrix.platform }})
@@ -157,21 +177,32 @@ jobs:
       # the build rather than silently producing an unsigned artefact.
       - name: Prepare signing env
         shell: bash
+        env:
+          INPUT_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          INPUT_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          INPUT_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          INPUT_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          INPUT_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          INPUT_APPLE_ID: ${{ secrets.APPLE_ID }}
+          INPUT_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          INPUT_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set_if_nonempty() {
             local name="$1" val="$2"
             if [ -n "$val" ]; then
-              printf '%s=%s\n' "$name" "$val" >> "$GITHUB_ENV"
+              local delimiter
+              delimiter="$(openssl rand -hex 16)"
+              printf '%s<<%s\n%s\n%s\n' "$name" "$delimiter" "$val" "$delimiter" >> "$GITHUB_ENV"
             fi
           }
-          set_if_nonempty TAURI_SIGNING_PRIVATE_KEY        "${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}"
-          set_if_nonempty TAURI_SIGNING_PRIVATE_KEY_PASSWORD "${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"
-          set_if_nonempty APPLE_CERTIFICATE                 "${{ secrets.APPLE_CERTIFICATE }}"
-          set_if_nonempty APPLE_CERTIFICATE_PASSWORD        "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}"
-          set_if_nonempty APPLE_SIGNING_IDENTITY            "${{ secrets.APPLE_SIGNING_IDENTITY }}"
-          set_if_nonempty APPLE_ID                          "${{ secrets.APPLE_ID }}"
-          set_if_nonempty APPLE_PASSWORD                    "${{ secrets.APPLE_PASSWORD }}"
-          set_if_nonempty APPLE_TEAM_ID                     "${{ secrets.APPLE_TEAM_ID }}"
+          set_if_nonempty TAURI_SIGNING_PRIVATE_KEY "$INPUT_TAURI_SIGNING_PRIVATE_KEY"
+          set_if_nonempty TAURI_SIGNING_PRIVATE_KEY_PASSWORD "$INPUT_TAURI_SIGNING_PRIVATE_KEY_PASSWORD"
+          set_if_nonempty APPLE_CERTIFICATE "$INPUT_APPLE_CERTIFICATE"
+          set_if_nonempty APPLE_CERTIFICATE_PASSWORD "$INPUT_APPLE_CERTIFICATE_PASSWORD"
+          set_if_nonempty APPLE_SIGNING_IDENTITY "$INPUT_APPLE_SIGNING_IDENTITY"
+          set_if_nonempty APPLE_ID "$INPUT_APPLE_ID"
+          set_if_nonempty APPLE_PASSWORD "$INPUT_APPLE_PASSWORD"
+          set_if_nonempty APPLE_TEAM_ID "$INPUT_APPLE_TEAM_ID"
 
       # Warm the sherpa/onnxruntime caches and export the loader path so
       # linuxdeploy embeds those libs in the published AppImage. Without this the
@@ -199,6 +230,7 @@ jobs:
           args: --features ${{ matrix.features }}
           # The pushed tag, e.g. refs/tags/v1.2.3 -> v1.2.3.
           tagName: ${{ github.ref_name }}
+          releaseId: ${{ needs.create-draft.outputs.release-id }}
           releaseName: "minutist ${{ github.ref_name }}"
           releaseDraft: true
           prerelease: false

@@ -238,6 +238,7 @@ jobs:
 
   windows-release:
     name: release (windows)
+    needs: create-draft
     # Signing stays protected by the environment and OIDC permissions. The
     # expensive build need not wait for Linux/macOS release jobs.
     runs-on: windows-latest
@@ -411,6 +412,29 @@ jobs:
           Get-ChildItem -LiteralPath $prefixes[0].DirectoryName -Filter '*.dll' -File |
             Copy-Item -Destination 'target\release' -Force
           $root = Join-Path $env:GITHUB_WORKSPACE 'target\release'
+          # Use the x64 redistributable belonging to the VS installation used
+          # by the hosted build, not a copy incidentally present in System32.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $vs.Count -ne 1) { throw 'Visual Studio installation not found' }
+          $redistRoot = Join-Path $vs[0] 'VC\Redist\MSVC'
+          $redist = @(Get-ChildItem -LiteralPath $redistRoot -Directory |
+            Where-Object Name -match '^\d+(\.\d+)+$' |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1)
+          if ($redist.Count -ne 1) { throw 'Visual C++ redistributable not found' }
+          $redistDlls = @(Get-ChildItem -LiteralPath (Join-Path $redist[0].FullName 'x64') -Recurse -File -Filter '*.dll' |
+            Where-Object Name -match '^(vcruntime140.*|msvcp140.*|concrt140|vcomp140)\.dll$')
+          if (-not ($redistDlls.Name -contains 'vcruntime140.dll') -or
+              -not ($redistDlls.Name -contains 'msvcp140.dll')) { throw 'Incomplete x64 Visual C++ redistributable' }
+          foreach ($dll in $redistDlls) {
+            if (@($redistDlls | Where-Object Name -eq $dll.Name).Count -ne 1) { throw "Ambiguous redistributable: $($dll.Name)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dll.FullName
+            if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
+                $sig.SignerCertificate.Subject -notmatch '(?:^|,)\s*CN=(?:"Microsoft Corporation"|Microsoft Corporation)(?:\s*,|$)') {
+              throw "Invalid Microsoft redistributable signature: $($dll.FullName)"
+            }
+            Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $root $dll.Name) -Force
+          }
           $dlls = @(Get-ChildItem -LiteralPath $root -Filter '*.dll' -File)
           foreach ($required in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
               'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll',
@@ -456,6 +480,7 @@ jobs:
           name: minutist-windows-signed
           path: target/release/bundle/msi/*
           if-no-files-found: error
+          retention-days: 30
 
   publish-windows:
     name: Publish verified Windows installer

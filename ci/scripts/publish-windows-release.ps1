@@ -76,6 +76,7 @@ Assert-SignedByPublisher $payload[0].FullName
     $dumpbin = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1)
     if ($LASTEXITCODE -ne 0 -or $dumpbin.Count -ne 1) { throw 'MSVC dumpbin is missing' }
     $peFiles = @($payload[0].FullName) + @($dlls | ForEach-Object { Join-Path $appDir $_.Name })
+    $verifiedSystemDlls = @{}
     foreach ($peFile in $peFiles) {
         $listing = @(& $dumpbin[0] /dependents $peFile)
         if ($LASTEXITCODE -ne 0) { throw "Could not inspect PE imports: $peFile" }
@@ -83,13 +84,23 @@ Assert-SignedByPublisher $payload[0].FullName
             ForEach-Object { $_.Trim() })
         if ($imports.Count -eq 0) { throw "No PE imports found: $peFile" }
         foreach ($dependency in $imports) {
-            if ((Test-Path -LiteralPath (Join-Path $appDir $dependency) -PathType Leaf) -or
-                $dependency -match '^(api-ms-win-|ext-ms-win-)' -or
-                $dependency -ieq 'vulkan-1.dll' -or
-                (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\$dependency") -PathType Leaf)) {
-                continue
+            if (Test-Path -LiteralPath (Join-Path $appDir $dependency) -PathType Leaf) { continue }
+            if ($dependency -match '^(vcruntime140.*|msvcp140.*|concrt140|vcomp140)\.dll$') {
+                throw "Missing app-local Visual C++ dependency $dependency required by $peFile"
             }
-            throw "Missing PE dependency $dependency required by $peFile"
+            if ($dependency -match '^(api-ms-win-|ext-ms-win-)' -or $dependency -ieq 'vulkan-1.dll') { continue }
+            $systemDll = Join-Path $env:SystemRoot "System32\$dependency"
+            if (-not $verifiedSystemDlls.ContainsKey($dependency)) {
+                if (-not (Test-Path -LiteralPath $systemDll -PathType Leaf)) {
+                    throw "Missing PE dependency $dependency required by $peFile"
+                }
+                $systemSignature = Get-AuthenticodeSignature -LiteralPath $systemDll
+                if ($systemSignature.Status -ne 'Valid' -or $null -eq $systemSignature.SignerCertificate -or
+                    $systemSignature.SignerCertificate.Subject -notmatch '(?:^|,)\s*CN=(?:"Microsoft Windows"|Microsoft Windows)(?:\s*,|$)') {
+                    throw "External PE dependency is not signed as Windows OS: $systemDll"
+                }
+                $verifiedSystemDlls[$dependency] = $true
+            }
         }
     }
     $model = Join-Path $env:GITHUB_WORKSPACE 'resources\silero\silero_vad_v4.onnx'

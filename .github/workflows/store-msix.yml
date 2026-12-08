@@ -164,6 +164,45 @@ jobs:
         working-directory: ui
         run: npx tauri-windows-bundle build --arch x64 --runner cargo --cargo-args "--features vulkan -c src-tauri/tauri.msix.conf.json" --verbose
 
+      # Store builds are independent of the direct-download release. Do not
+      # offer a submission artifact unless its actual package is self-contained.
+      - name: Verify Store package payload
+        shell: pwsh
+        run: |
+          $makeappx = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.26100.0\x64\makeappx.exe"
+          if (-not (Test-Path -LiteralPath $makeappx -PathType Leaf)) { throw 'Pinned MakeAppx is missing' }
+          $bundles = @(Get-ChildItem -Path 'C:\t\msix\*.msixbundle' -File)
+          if ($bundles.Count -ne 1) { throw 'Expected exactly one Store bundle' }
+          $out = Join-Path $env:RUNNER_TEMP 'store-payload'
+          & $makeappx unbundle /p $bundles[0].FullName /d $out
+          if ($LASTEXITCODE -ne 0) { throw 'Could not unpack Store bundle' }
+          $packages = @(Get-ChildItem -LiteralPath $out -Recurse -File | Where-Object { $_.Extension -in @('.msix', '.appx') })
+          if ($packages.Count -eq 0) { throw 'Store bundle contains no app packages' }
+          $apps = @()
+          $index = 0
+          foreach ($package in $packages) {
+            $dir = Join-Path $env:RUNNER_TEMP "store-package-$index"
+            $index++
+            & $makeappx unpack /p $package.FullName /d $dir
+            if ($LASTEXITCODE -ne 0) { throw "Could not unpack $($package.Name)" }
+            $apps += @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'minutist.exe')
+          }
+          if ($apps.Count -ne 1) { throw 'Expected exactly one application executable in Store bundle' }
+          $appDir = $apps[0].DirectoryName
+          foreach ($dll in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
+              'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll',
+              'cargs.dll', 'onnxruntime.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $appDir $dll) -PathType Leaf)) {
+              throw "Store bundle is missing runtime DLL: $dll"
+            }
+          }
+          $model = Join-Path $appDir '_up_\resources\silero\silero_vad_v4.onnx'
+          $expectedModel = Join-Path $env:GITHUB_WORKSPACE 'resources\silero\silero_vad_v4.onnx'
+          if (-not (Test-Path -LiteralPath $model -PathType Leaf) -or
+              (Get-FileHash -LiteralPath $model).Hash -ne (Get-FileHash -LiteralPath $expectedModel).Hash) {
+            throw 'Store bundle is missing the expected VAD model'
+          }
+
       - name: Upload MSIX bundle artifact
         uses: actions/upload-artifact@v4
         with:

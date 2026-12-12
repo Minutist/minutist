@@ -189,11 +189,23 @@ jobs:
           if ($redist.Count -ne 1) { throw 'Visual C++ redistributable not found' }
           $redistDlls = @(Get-ChildItem -LiteralPath (Join-Path $redist[0].FullName 'x64') -Recurse -File -Filter '*.dll' |
             Where-Object Name -match '^(vcruntime140.*|msvcp140.*|concrt140|vcomp140)\.dll$')
+          function Test-MicrosoftRedistributableSignature([System.IO.FileInfo]$File) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $File.FullName
+            if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) {
+              return $false
+            }
+
+            # Windows 11 may sign these files with the Windows Software
+            # Compatibility Publisher certificate rather than the legacy
+            # Microsoft Corporation code-signing identity.
+            return $signature.SignerCertificate.Subject -match
+              '(?:^|,\s*)CN=(?:"Microsoft Windows"|Microsoft Windows)(?:\s*,|$)' -or
+              $signature.SignerCertificate.Subject -match
+              '(?:^|,\s*)CN=(?:"Microsoft Windows Software Compatibility Publisher"|Microsoft Windows Software Compatibility Publisher)(?:\s*,|$)'
+          }
           foreach ($dll in $redistDlls) {
             if (@($redistDlls | Where-Object Name -eq $dll.Name).Count -ne 1) { throw "Ambiguous redistributable: $($dll.Name)" }
-            $sig = Get-AuthenticodeSignature -LiteralPath $dll.FullName
-            if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
-                $sig.SignerCertificate.Subject -notmatch '(?:^|,)\s*CN=(?:"Microsoft Corporation"|Microsoft Corporation)(?:\s*,|$)') {
+            if (-not (Test-MicrosoftRedistributableSignature $dll)) {
               throw "Invalid Microsoft redistributable signature: $($dll.FullName)"
             }
             Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $stage $dll.Name) -Force

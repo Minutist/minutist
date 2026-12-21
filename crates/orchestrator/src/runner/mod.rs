@@ -191,8 +191,6 @@ pub(crate) struct FlushQueue {
     /// payloads and then exits.
     pub(crate) closed: Arc<AtomicBool>,
     /// Count of payloads currently being processed by the worker.
-    /// Incremented when the worker pops a payload; decremented when processing
-    /// completes. The runner uses this + queue length = 0 to know all work is done.
     pub(crate) in_flight: Arc<AtomicUsize>,
     /// Set to `true` when the ASR worker thread has exited (either normally or
     /// due to an unrecoverable error). When this flag is set,
@@ -234,6 +232,18 @@ impl FlushQueue {
         }
     }
 
+    /// Count claimed work before stop can see an empty queue. Sample `closed`
+    /// under the same lock so a final enqueue cannot race an empty pop.
+    pub(crate) fn claim_next(&self) -> (Option<FlushPayload>, bool) {
+        let mut deque = self.deque.lock().expect("flush queue mutex poisoned");
+        let payload = deque.pop_front();
+        if payload.is_some() {
+            self.in_flight.fetch_add(1, Ordering::AcqRel);
+        }
+        let closed = self.closed.load(Ordering::Acquire);
+        (payload, closed)
+    }
+
     /// Signal the worker that no more payloads will be produced.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
@@ -260,11 +270,10 @@ impl FlushQueue {
             if self.worker_exited.load(Ordering::Acquire) {
                 return true;
             }
-            let queue_empty = {
+            let idle = {
                 let deque = self.deque.lock().expect("flush queue mutex poisoned");
-                deque.is_empty()
+                deque.is_empty() && self.in_flight.load(Ordering::Acquire) == 0
             };
-            let idle = queue_empty && self.in_flight.load(Ordering::Acquire) == 0;
             if idle {
                 return true;
             }

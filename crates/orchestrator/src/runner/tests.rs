@@ -819,6 +819,27 @@ fn writer_send_failure_sets_incomplete() {
     );
 }
 
+#[test]
+fn stop_after_last_claim_marks_timeout_before_worker_writes() {
+    let queue = FlushQueue::new();
+    let worker = queue.consumer_clone();
+    queue.deque.lock().unwrap().push_back(FlushPayload {
+        samples: vec![0.0; ms_to_samples(100)],
+        vad_segments: vec![(0, 100)],
+        speaker_ids: vec![None],
+        meeting_id: MeetingId::new(),
+    });
+    queue.close();
+
+    // Stop runs immediately after dequeue, before the worker starts inference.
+    let (payload, closed) = worker.claim_next();
+    assert!(closed && payload.is_some());
+    assert!(queue.deque.lock().unwrap().is_empty());
+    assert!(!queue.incomplete.load(Ordering::Acquire));
+    wait_for_claims(&queue, Duration::ZERO);
+    assert!(queue.incomplete.load(Ordering::Acquire));
+}
+
 // -----------------------------------------------------------------------
 // B3b: the ASR worker must drain a Notify-coalesced burst in one wakeup
 // -----------------------------------------------------------------------

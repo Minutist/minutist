@@ -222,16 +222,7 @@ pub(super) fn run_asr_worker(
         // UNRELATED later push notifies again (B3b) — instead loop popping
         // until the deque reports empty, then break out to wait again.
         loop {
-            // Pop the oldest pending payload.
-            let (payload, is_closed) = {
-                let mut deque = flush_queue
-                    .deque
-                    .lock()
-                    .expect("flush queue mutex poisoned");
-                let p = deque.pop_front();
-                let closed = flush_queue.closed.load(Ordering::Acquire);
-                (p, closed)
-            };
+            let (payload, is_closed) = flush_queue.claim_next();
 
             // Once the runner signals closed we keep draining without waiting.
             if is_closed {
@@ -239,12 +230,7 @@ pub(super) fn run_asr_worker(
             }
 
             let payload = match payload {
-                Some(p) => {
-                    // Track that we have a payload in-flight; decremented via
-                    // InFlightGuard below regardless of how this iteration exits.
-                    flush_queue.in_flight.fetch_add(1, Ordering::AcqRel);
-                    p
-                }
+                Some(p) => p,
                 None => {
                     if pending_closed {
                         // Queue is empty and runner has exited — we're done.
@@ -646,7 +632,11 @@ pub(super) fn wait_for_asr_worker_drain(
     writer_cmd_rx: &mut mpsc::Receiver<WriterCommand>,
     writer: &mut MeetingWriter,
 ) {
-    let timeout = Duration::from_secs(30);
+    wait_for_claims(flush_queue, Duration::from_secs(30));
+    drain_writer_commands(writer_cmd_rx, writer);
+}
+
+pub(super) fn wait_for_claims(flush_queue: &FlushQueue, timeout: Duration) {
     let poll_interval = Duration::from_millis(20);
     let drained = flush_queue.wait_all_processed(timeout, poll_interval);
     if !drained {
@@ -656,12 +646,10 @@ pub(super) fn wait_for_asr_worker_drain(
         flush_queue.incomplete.store(true, Ordering::Release);
         tracing::warn!(
             target: "orchestrator",
-            "ASR worker did not drain within 30 s; finalising now — a background \
+            "ASR worker did not drain within {timeout:?}; finalising now — a background \
              re-transcribe of the complete audio will repair the transcript"
         );
     }
-    // Drain any writer commands that arrived while we were waiting.
-    drain_writer_commands(writer_cmd_rx, writer);
 }
 
 /// Drain any pending `WriterCommand`s from the ASR worker and apply them.

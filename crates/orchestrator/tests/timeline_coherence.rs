@@ -34,6 +34,39 @@ const SAMPLE_RATE: u64 = 16_000;
 /// 100 ms batch, matching the live capture forwarder's granularity.
 const BATCH_SAMPLES: usize = 1600;
 
+#[tokio::test]
+async fn playback_reports_a_recovered_prefix_until_audio_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(dir.path().to_owned());
+    let id = build_meeting(dir.path(), "Recovered", &load_fixture_wav(), &[], &[]);
+    let folder = dir.path().join(id.0.to_string());
+    let path = folder.join("audio.opus");
+    let bytes = std::fs::read(&path).unwrap();
+    let eos = bytes.windows(4).rposition(|w| w == b"OggS").unwrap();
+    std::fs::write(&path, &bytes[..eos]).unwrap();
+    for start in [500, 1000] {
+        let (wav, incomplete) = orch
+            .extract_segment_wav(id, start, start + 400)
+            .await
+            .unwrap();
+        assert!(incomplete);
+        assert!(wav.starts_with(b"RIFF") && wav.len() > 44);
+    }
+    assert!(
+        persistence::read_meeting_state(&folder)
+            .unwrap()
+            .audio_incomplete
+    );
+    std::fs::write(&path, bytes).unwrap();
+    let (_, incomplete) = orch.extract_segment_wav(id, 500, 900).await.unwrap();
+    assert!(!incomplete);
+    assert!(
+        !persistence::read_meeting_state(&folder)
+            .unwrap()
+            .audio_incomplete
+    );
+}
+
 fn live_streams() -> (
     mpsc::Sender<AudioFrameBatch>,
     mpsc::Sender<minutist_common::AudioMeterFrame>,
@@ -404,7 +437,9 @@ async fn queued_pre_pause_audio_reaches_persistence_and_transcript() {
 
     // Pause pads to 20 ms, EOS adds one frame, then OpusHead trims 80 ms.
     let meeting_dir = root.join(meeting_id.0.to_string());
-    let pcm = persistence::read_audio_pcm(&meeting_dir).expect("decode audio.opus");
+    let pcm = persistence::read_audio_pcm(&meeting_dir)
+        .expect("decode audio.opus")
+        .pcm;
     let decoded_ms = (pcm.len() as u64 * 1000) / SAMPLE_RATE;
     assert_eq!(decoded_ms, fed_ms.div_ceil(20) * 20 + 20 - 80);
 

@@ -579,6 +579,11 @@ fn synthesize_metadata(folder: &Path, meeting_id: MeetingId) -> Result<(), Error
     let segments = reader::read_transcript_inner(folder).unwrap_or_default();
     let started_at = recovered_started_at(folder);
     let (duration_ms, speaker_count) = duration_and_speaker_count(&segments);
+    let duration_ms = if incomplete_audio(folder)? {
+        0
+    } else {
+        duration_ms
+    };
     let title = recovered_title(&started_at);
     let codec = match minutist_common::resolve_audio_path(folder)
         .and_then(|p| p.extension().and_then(|e| e.to_str()).map(str::to_string))
@@ -639,6 +644,35 @@ fn duration_and_speaker_count(segments: &[Segment]) -> (u64, u32) {
     (duration_ms, speaker_count)
 }
 
+// Recovery can precede the first decode. Verify Ogg pages without loading PCM.
+fn incomplete_audio(folder: &Path) -> Result<bool, Error> {
+    let marker = folder.join("audio.incomplete");
+    if marker.is_file() {
+        return Ok(true);
+    }
+    let path = folder.join("audio.opus");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let file = std::fs::File::open(path).map_err(Error::Io)?;
+    let mut packets = ogg::PacketReader::new(std::io::BufReader::new(file));
+    // Older phone recordings can contain AAC under the Opus filename.
+    if !matches!(packets.read_packet(), Ok(Some(p)) if p.data.starts_with(b"OpusHead")) {
+        return Ok(false);
+    }
+    let mut ended = false;
+    loop {
+        match packets.read_packet() {
+            Ok(Some(packet)) => ended = packet.last_in_stream(),
+            Ok(None) if ended => return Ok(false),
+            _ => {
+                std::fs::write(marker, []).map_err(Error::Io)?;
+                return Ok(true);
+            }
+        }
+    }
+}
+
 /// Backfill `duration_ms`/`speaker_count` from `transcript.json` for a
 /// meeting whose `metadata.json` already exists but is degenerate (issue
 /// 0064) — unlike [`synthesize_metadata`], `metadata.json` is present here,
@@ -683,6 +717,13 @@ fn backfill_degenerate_duration(meetings_root: &Path, meeting_id: MeetingId) -> 
     let segments = reader::read_transcript_inner(&folder)?;
     let (duration_ms, speaker_count) = duration_and_speaker_count(&segments);
     if duration_ms == 0 {
+        return Ok(false);
+    }
+    let meta = reader::read_metadata_inner(&folder)?;
+    if meta.duration_ms != 0
+        || matches!(meta.processing, minutist_common::ProcessingLifecycle::Local)
+        || incomplete_audio(&folder)?
+    {
         return Ok(false);
     }
     let applied = notes_crdt::update_metadata_if(meetings_root, meeting_id, |m| {
@@ -847,6 +888,22 @@ pub fn index_db_path(app_data_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_detects_missing_eos_before_first_playback() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("audio.opus");
+        let mut bytes = Vec::new();
+        let mut encoder = crate::opus_encoder::OggOpusEncoder::new(&mut bytes).unwrap();
+        encoder.push_samples(&[0.0; 16000]).unwrap();
+        encoder.finalise().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!incomplete_audio(folder.path()).unwrap());
+        let eos = bytes.windows(4).rposition(|w| w == b"OggS").unwrap();
+        std::fs::write(path, &bytes[..eos]).unwrap();
+        assert!(incomplete_audio(folder.path()).unwrap());
+        assert!(folder.path().join("audio.incomplete").exists());
+    }
 
     fn sample_entry(n: u32, label: &str) -> MeetingListEntry {
         MeetingListEntry {

@@ -48,7 +48,13 @@ fn find_recording(dir: &str) -> Option<PathBuf> {
     None
 }
 
-fn diarize_at(seg_path: &Path, emb_path: &Path, threshold: f32, audio: &[f32], segs: &[Segment]) -> u32 {
+fn diarize_at(
+    seg_path: &Path,
+    emb_path: &Path,
+    threshold: f32,
+    audio: &[f32],
+    segs: &[Segment],
+) -> u32 {
     // A raw threshold-only sweep: disable the temporal smoothing and the
     // post-cluster prune/cap (issue #63) so this curve shows the unpruned
     // agglomerative count vs `cluster_threshold` alone. The pruned shipped curve
@@ -102,15 +108,17 @@ fn diarize_real_recording_threshold_sweep() {
             }
             p
         }
-        None => match find_recording(&recordings) {
-            Some(m) => m,
-            None => {
-                eprintln!("no recording with audio.opus + usable transcript under {recordings}; skipping");
-                return;
+        None => {
+            match find_recording(&recordings) {
+                Some(m) => m,
+                None => {
+                    eprintln!("no recording with audio.opus + usable transcript under {recordings}; skipping");
+                    return;
+                }
             }
-        },
+        }
     };
-    let audio = read_audio_pcm(&meeting).expect("decode audio.opus");
+    let audio = read_audio_pcm(&meeting).expect("decode audio.opus").pcm;
     let segs: Vec<Segment> =
         serde_json::from_slice(&std::fs::read(meeting.join("transcript.json")).unwrap()).unwrap();
 

@@ -972,6 +972,9 @@ pub struct NotesDocument {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct MeetingState {
     pub meta: MeetingMeta,
+    // This device recovered only a prefix of the recording.
+    #[serde(default)]
+    pub audio_incomplete: bool,
     pub transcript: Vec<Segment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<NotesDocument>,
@@ -2892,6 +2895,7 @@ mod tests {
             asr: None,
         };
         let with_notes = MeetingState {
+            audio_incomplete: true,
             meta: meta.clone(),
             transcript: vec![segment.clone()],
             notes: Some(NotesDocument {
@@ -2905,6 +2909,7 @@ mod tests {
         assert_eq!(back.notes.as_ref().unwrap().notes_markdown, "# Notes");
 
         let without_notes = MeetingState {
+            audio_incomplete: false,
             meta,
             transcript: vec![segment],
             notes: None,

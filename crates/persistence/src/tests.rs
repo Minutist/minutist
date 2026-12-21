@@ -775,7 +775,12 @@ fn test_opus_pcm_round_trip_pause_including() {
     enc.push_samples(&sine_samples(5.0)).expect("post-pause");
     enc.finalise().expect("finalise");
 
-    let pcm = reader::decode_opus_ogg_for_test(&buf).expect("decode");
+    let decoded = reader::decode_opus_ogg_for_test(&buf).expect("decode");
+    let pcm = &decoded.pcm;
+    assert!(
+        !decoded.truncated,
+        "a finalised stream carries its EOS page and must decode complete"
+    );
     let decoded_secs = pcm.len() as f64 / SAMPLE_RATE as f64;
 
     // 5 + ~0 + 5 = ~10 s. Generous ±0.5 s for the zero-padded final frame.
@@ -808,7 +813,12 @@ fn test_opus_pcm_buffer_includes_pause_samples() {
 
     let folder = writer.finalise(dummy_meta(id, 5_000)).expect("finalise");
 
-    let pcm = reader::read_audio_pcm(folder.path()).expect("read pcm");
+    let decoded = reader::read_audio_pcm(folder.path()).expect("read pcm");
+    let pcm = &decoded.pcm;
+    assert!(
+        !decoded.truncated,
+        "a finalised recording must not be marked audio-incomplete"
+    );
     let decoded_secs = pcm.len() as f64 / SAMPLE_RATE as f64;
 
     // 2 + 1 (pause) + 2 = ~5 s; the pause samples must be present.
@@ -870,7 +880,12 @@ fn test_read_audio_pcm_includes_silent_gap_deterministic() {
     writer.push_samples(&speech_b).expect("post-pause speech");
     let folder = writer.finalise(dummy_meta(id, 4_000)).expect("finalise");
 
-    let pcm = reader::read_audio_pcm(folder.path()).expect("read pcm");
+    let decoded = reader::read_audio_pcm(folder.path()).expect("read pcm");
+    let pcm = &decoded.pcm;
+    assert!(
+        !decoded.truncated,
+        "a finalised recording must not be marked audio-incomplete"
+    );
     let decoded_secs = pcm.len() as f64 / sr as f64;
 
     // 1. The decoded buffer must span ~4 s — speech + the SYNTHESISED pause
@@ -950,7 +965,7 @@ fn test_multiple_pauses_do_not_accumulate_lookahead_drift() {
     }
     enc.finalise().expect("finalise");
 
-    let pcm = reader::decode_opus_ogg_for_test(&buf).expect("decode");
+    let pcm = &reader::decode_opus_ogg_for_test(&buf).expect("decode").pcm;
     let decoded = pcm.len() as u64;
 
     // Expected (exact, in samples): (PAUSES + 1) speech blocks + PAUSES pause
@@ -1022,7 +1037,9 @@ fn test_decode_trims_pre_skip_so_sample_zero_is_recorded_sample_zero() {
     enc.push_samples(&sine_samples(0.5)).expect("push tail");
     enc.finalise().expect("finalise");
 
-    let pcm = reader::decode_opus_ogg_for_test(&buf).expect("decode");
+    let pcm = &reader::decode_opus_ogg_for_test(&buf)
+        .expect("decode standard stream")
+        .pcm;
     assert!(pcm.len() > FRAME_SAMPLES * 2, "decoded buffer too short");
 
     // With the pre-skip (1280 samples) trimmed, the marker energy must appear
@@ -1094,7 +1111,7 @@ fn test_decode_opus_ogg_handles_double_header_set() {
     doubled.extend_from_slice(&base);
 
     // The magic-byte decoder must decode without error despite >2 header packets.
-    let result = reader::decode_opus_ogg_for_test(&doubled);
+    let result = reader::decode_opus_ogg_for_test(&doubled).map(|d| d.pcm);
     assert!(
         result.is_ok(),
         "magic-byte decoder must handle a double-header stream; got: {:?}",
@@ -1115,7 +1132,9 @@ fn test_decode_opus_ogg_standard_stream_decodes() {
     enc.push_samples(&sine_samples(0.2)).expect("push");
     enc.finalise().expect("finalise");
 
-    let pcm = reader::decode_opus_ogg_for_test(&buf).expect("decode standard stream");
+    let pcm = &reader::decode_opus_ogg_for_test(&buf)
+        .expect("decode standard stream")
+        .pcm;
     assert!(!pcm.is_empty(), "standard stream must produce samples");
 }
 
@@ -1159,7 +1178,7 @@ fn test_decode_opus_ogg_extra_tags_packet_skipped() {
     }
     with_extra.extend_from_slice(&base);
 
-    let result = reader::decode_opus_ogg_for_test(&with_extra);
+    let result = reader::decode_opus_ogg_for_test(&with_extra).map(|d| d.pcm);
     assert!(
         result.is_ok(),
         "extra-tags stream must decode without error; got: {:?}",
@@ -1192,11 +1211,113 @@ fn test_decode_opus_ogg_tolerates_a_truncated_final_page() {
     // EOS flag on an otherwise-complete page.
     buf.truncate(buf.len() - 50);
 
-    let pcm = reader::decode_opus_ogg_for_test(&buf)
+    let decoded = reader::decode_opus_ogg_for_test(&buf)
         .expect("a truncated-but-real stream must still decode");
+    let pcm = &decoded.pcm;
     assert!(
         !pcm.is_empty(),
         "audio decoded before the truncation point must be kept"
+    );
+    assert!(
+        decoded.truncated,
+        "a stream that never reached its EOS page must be reported truncated"
+    );
+}
+
+/// CRC damage AFTER good audio (issue 0065): a bit-flip in a trailing page
+/// trips the `ogg` crate's page checksum check mid-stream. The prefix decoded
+/// before the damage must be preserved, the decode must be reported
+/// truncated, and `read_audio_pcm` must persist the `audio.incomplete`
+/// sidecar — then a clean replacement file must clear the marker on the next
+/// verified-complete decode.
+#[test]
+fn test_read_audio_pcm_crc_damage_after_audio_keeps_prefix_and_marks_incomplete() {
+    use crate::opus_encoder::OggOpusEncoder;
+
+    let root = TempDir::new().unwrap();
+    let meeting_dir = root.path().join("55555555-5555-5555-5555-555555555555");
+    std::fs::create_dir_all(&meeting_dir).unwrap();
+
+    // 20 s forces the encoder to flush complete audio pages on its own, so a
+    // bit-flip late in the file lands on a page whose header is already on
+    // disk — the same shape a real bit-rot/damaged-copy file has.
+    let mut buf = Vec::<u8>::new();
+    let mut enc = OggOpusEncoder::new(Cursor::new(&mut buf)).expect("encoder");
+    enc.push_samples(&sine_samples(20.0)).expect("push");
+    enc.finalise().expect("finalise");
+
+    // Flip a bit in the last ~1 KB of the file (trailing EOS page region):
+    // enough real audio decodes before the damaged page's checksum fails.
+    let damaged_at = buf.len() - 512;
+    buf[damaged_at] ^= 0x01;
+    std::fs::write(meeting_dir.join("audio.opus"), &buf).unwrap();
+
+    let decoded = reader::read_audio_pcm(&meeting_dir).expect("prefix decode must succeed");
+    assert!(
+        !decoded.pcm.is_empty(),
+        "audio decoded before the damaged page must be preserved"
+    );
+    assert!(
+        decoded.truncated,
+        "CRC damage after real audio must be reported as a truncated prefix"
+    );
+    assert!(
+        meeting_dir.join("audio.incomplete").is_file(),
+        "a truncated decode must persist the audio.incomplete marker"
+    );
+
+    // Clean replacement: a freshly finalised stream decodes complete, and the
+    // stale marker must be removed by the verified-complete decode.
+    let mut clean = Vec::<u8>::new();
+    let mut enc = OggOpusEncoder::new(Cursor::new(&mut clean)).expect("encoder");
+    enc.push_samples(&sine_samples(1.0)).expect("push");
+    enc.finalise().expect("finalise");
+    std::fs::write(meeting_dir.join("audio.opus"), &clean).unwrap();
+
+    let decoded = reader::read_audio_pcm(&meeting_dir).expect("clean decode");
+    assert!(!decoded.truncated, "a clean file must decode complete");
+    assert!(
+        !meeting_dir.join("audio.incomplete").exists(),
+        "a verified-complete decode must clear a stale audio.incomplete marker"
+    );
+}
+
+#[tokio::test]
+async fn incomplete_audio_never_backfills_duration_from_a_partial_transcript() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path();
+
+    let id = MeetingId::new();
+    let folder_dir = root.join(id.0.to_string());
+    std::fs::create_dir_all(&folder_dir).expect("create folder");
+    let mut meta = dummy_meta(id, 0);
+    meta.title = "Tagged incomplete".to_string();
+    meta.processing = minutist_common::ProcessingLifecycle::PendingProcessing;
+    notes_crdt::write_metadata(&folder_dir, &meta).expect("write placeholder metadata");
+    // The sidecar a truncated decode leaves behind.
+    std::fs::write(folder_dir.join("audio.incomplete"), b"").expect("marker");
+
+    let index = MeetingIndex::open(":memory:").await.expect("open");
+    assert_eq!(index.rebuild_from_disk(root).await.expect("seed"), 1);
+    assert_eq!(index.list_meetings().await.expect("list")[0].duration_ms, 0);
+
+    crate::write_transcript(
+        &folder_dir,
+        &[
+            make_segment(0, 1_000, "hello"),
+            make_segment(1_000, 4_500, "world"),
+        ],
+    )
+    .expect("write transcript.json");
+    index.reconcile_orphans(root).await.unwrap();
+    assert_eq!(reader::read_metadata(&folder_dir).unwrap().duration_ms, 0);
+    assert_eq!(index.list_meetings().await.unwrap()[0].duration_ms, 0);
+    meta.duration_ms = 9_000;
+    notes_crdt::write_metadata(&folder_dir, &meta).unwrap();
+    index.reconcile_orphans(root).await.unwrap();
+    assert_eq!(
+        reader::read_metadata(&folder_dir).unwrap().duration_ms,
+        9_000
     );
 }
 
@@ -1939,7 +2060,10 @@ async fn test_reconcile_orphans_never_backfills_a_still_recording_local_meeting(
     // exactly as it would mid-recording.
     crate::write_transcript(
         &folder_dir,
-        &[make_segment(0, 1_000, "hello"), make_segment(1_000, 4_500, "world")],
+        &[
+            make_segment(0, 1_000, "hello"),
+            make_segment(1_000, 4_500, "world"),
+        ],
     )
     .expect("write transcript.json");
 
@@ -2156,9 +2280,18 @@ async fn test_sweep_expired_deletions_purges_only_past_ttl() {
     let tempdir = TempDir::new().expect("tempdir");
     let root = tempdir.path();
 
-    let stale = write_synthetic_meeting(root, "Stale trash", "2026-06-01T09:00:00Z", &[], None, None);
-    let fresh = write_synthetic_meeting(root, "Fresh trash", "2026-06-01T09:00:00Z", &[], None, None);
-    let kept = write_synthetic_meeting(root, "Never deleted", "2026-06-01T09:00:00Z", &[], None, None);
+    let stale =
+        write_synthetic_meeting(root, "Stale trash", "2026-06-01T09:00:00Z", &[], None, None);
+    let fresh =
+        write_synthetic_meeting(root, "Fresh trash", "2026-06-01T09:00:00Z", &[], None, None);
+    let kept = write_synthetic_meeting(
+        root,
+        "Never deleted",
+        "2026-06-01T09:00:00Z",
+        &[],
+        None,
+        None,
+    );
 
     let index = MeetingIndex::open(":memory:").await.expect("open");
     index.rebuild_from_disk(root).await.expect("rebuild");
@@ -2183,10 +2316,13 @@ async fn test_sweep_expired_deletions_purges_only_past_ttl() {
     stale_entry.deleted_at = Some((chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339());
     index.upsert(&stale_entry).await.expect("backdate stale");
 
-    let voiceprints = crate::VoiceprintStore::open(":memory:").await.expect("open voiceprints");
-    let purged = crate::meeting_ops::sweep_expired_deletions(root, root, &index, Some(&voiceprints), 7)
+    let voiceprints = crate::VoiceprintStore::open(":memory:")
         .await
-        .expect("sweep");
+        .expect("open voiceprints");
+    let purged =
+        crate::meeting_ops::sweep_expired_deletions(root, root, &index, Some(&voiceprints), 7)
+            .await
+            .expect("sweep");
 
     assert_eq!(purged, vec![stale]);
     assert!(!root.join(stale.0.to_string()).exists(), "stale folder must be purged");
@@ -2211,9 +2347,18 @@ async fn test_sweep_expired_deletions_no_index_purges_only_past_ttl() {
     let tempdir = TempDir::new().expect("tempdir");
     let root = tempdir.path();
 
-    let stale = write_synthetic_meeting(root, "Stale trash", "2026-06-01T09:00:00Z", &[], None, None);
-    let fresh = write_synthetic_meeting(root, "Fresh trash", "2026-06-01T09:00:00Z", &[], None, None);
-    let kept = write_synthetic_meeting(root, "Never deleted", "2026-06-01T09:00:00Z", &[], None, None);
+    let stale =
+        write_synthetic_meeting(root, "Stale trash", "2026-06-01T09:00:00Z", &[], None, None);
+    let fresh =
+        write_synthetic_meeting(root, "Fresh trash", "2026-06-01T09:00:00Z", &[], None, None);
+    let kept = write_synthetic_meeting(
+        root,
+        "Never deleted",
+        "2026-06-01T09:00:00Z",
+        &[],
+        None,
+        None,
+    );
 
     let by = minutist_common::HostRef("hub".to_string());
     notes_crdt::update_metadata(root, stale, |meta| {
@@ -2309,8 +2454,17 @@ fn test_read_audio_pcm_dispatches_to_aac_for_m4a_meeting() {
     std::fs::create_dir_all(&meeting_dir).unwrap();
     std::fs::write(meeting_dir.join("audio.m4a"), AAC_FIXTURE).unwrap();
 
-    let pcm = reader::read_audio_pcm(&meeting_dir).expect("read_audio_pcm on an m4a meeting");
+    let decoded = reader::read_audio_pcm(&meeting_dir).expect("read_audio_pcm on an m4a meeting");
+    let pcm = &decoded.pcm;
     assert!(!pcm.is_empty(), "decoded pcm buffer is empty");
+    assert!(
+        !decoded.truncated,
+        "a clean AAC decode is complete — no truncation verdict"
+    );
+    assert!(
+        !meeting_dir.join("audio.incomplete").exists(),
+        "a complete decode must not leave an audio.incomplete marker"
+    );
 }
 
 #[test]
@@ -2320,7 +2474,14 @@ fn test_read_audio_pcm_errors_cleanly_when_no_audio_file_present() {
     std::fs::create_dir_all(&meeting_dir).unwrap();
 
     let result = reader::read_audio_pcm(&meeting_dir);
-    assert!(result.is_err(), "no audio file present must be an error, not a panic");
+    assert!(
+        result.is_err(),
+        "no audio file present must be an error, not a panic"
+    );
+    assert!(
+        !meeting_dir.join("audio.incomplete").exists(),
+        "a failed decode must not write the audio.incomplete marker"
+    );
 }
 
 /// A pre-0047 phone recording: AAC bytes stored under the literal name
@@ -2334,9 +2495,18 @@ fn test_read_audio_pcm_falls_back_to_aac_for_legacy_mislabelled_opus() {
     std::fs::create_dir_all(&meeting_dir).unwrap();
     std::fs::write(meeting_dir.join("audio.opus"), AAC_FIXTURE).unwrap();
 
-    let pcm = reader::read_audio_pcm(&meeting_dir)
+    let decoded = reader::read_audio_pcm(&meeting_dir)
         .expect("read_audio_pcm must fall back to AAC for a mislabelled audio.opus");
+    let pcm = &decoded.pcm;
     assert!(!pcm.is_empty(), "decoded pcm buffer is empty");
+    assert!(
+        !decoded.truncated,
+        "the AAC fallback is a complete decode — not a truncated prefix"
+    );
+    assert!(
+        !meeting_dir.join("audio.incomplete").exists(),
+        "a complete AAC-fallback decode must not leave an audio.incomplete marker"
+    );
 }
 
 /// Genuinely corrupt data under `audio.opus` (neither valid Opus nor valid
@@ -2353,6 +2523,10 @@ fn test_read_audio_pcm_still_errors_on_genuinely_corrupt_opus() {
     assert!(
         result.is_err(),
         "genuinely corrupt data must not be rescued by the AAC fallback"
+    );
+    assert!(
+        !meeting_dir.join("audio.incomplete").exists(),
+        "a hard decode failure is not a recoverable prefix — no marker"
     );
 }
 

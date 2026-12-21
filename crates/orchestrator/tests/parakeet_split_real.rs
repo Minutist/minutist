@@ -138,7 +138,7 @@ fn parakeet_split_on_real_recording() {
             }
         },
     };
-    let pcm = read_audio_pcm(&meeting).expect("decode audio.opus");
+    let pcm = read_audio_pcm(&meeting).expect("decode audio.opus").pcm;
     eprintln!(
         "recording {:?}: {:.1}s audio",
         meeting.file_name().unwrap(),

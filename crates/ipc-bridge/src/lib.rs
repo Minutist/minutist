@@ -692,7 +692,7 @@ pub const MEETING_RECORDING_SCHEME: &str = "meetingrecording";
 pub async fn resolve_recording_slice(
     orchestrator: &Orchestrator,
     request_path: &str,
-) -> Result<Vec<u8>, minutist_common::AppError> {
+) -> Result<(Vec<u8>, bool), minutist_common::AppError> {
     let (meeting_id, start_ms, end_ms) = parse_recording_request(request_path)?;
     orchestrator
         .extract_segment_wav(meeting_id, start_ms, end_ms)

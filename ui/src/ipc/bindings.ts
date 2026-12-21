@@ -2017,7 +2017,7 @@ deletion?: DeletionState; app_version: string }
  * `open_meeting`: metadata, transcript segments, and the notes document
  * (absent when the meeting has no saved notes yet).
  */
-export type MeetingState = { meta: MeetingMeta; transcript: Segment[]; notes?: NotesDocument | null }
+export type MeetingState = { meta: MeetingMeta; audio_incomplete?: boolean; transcript: Segment[]; notes?: NotesDocument | null }
 export type ModelDescriptor = { name: string; quantisation: string | null; version: string }
 /**
  * Stable identifier for a model in the registry.

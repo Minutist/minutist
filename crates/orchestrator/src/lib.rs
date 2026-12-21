@@ -263,21 +263,24 @@ pub struct Orchestrator {
     /// Single-entry decoded-PCM cache for the transcript "play segment" /
     /// re-listen path ([`Self::extract_segment_wav`]). Holds the most-recently-
     /// played meeting's pause-INCLUDING f32 PCM **plus its pause-excluding
-    /// kept-region table**, so rapid clicking through a meeting's segments (the
-    /// manual-labelling workflow, #0023) decodes `audio.opus` AND runs the
-    /// O(samples) pause scan once rather than once per click — each clip request
-    /// then does only the cheap region→slice math. Single-entry bounds it to one
-    /// meeting's PCM; `audio.opus` is never rewritten by reprocess, so an entry
-    /// stays valid for its meeting id (UUIDs are never reused). A
-    /// `std::sync::Mutex` because every access is a brief, non-awaiting
-    /// check/insert.
-    #[allow(clippy::type_complexity)]
-    relisten_pcm_cache: StdMutex<Option<(MeetingId, Arc<Vec<f32>>, Arc<Vec<runner::KeptRegion>>)>>,
+    /// kept-region table and the decode's truncation flag**, so rapid clicking
+    /// through a meeting's segments (the manual-labelling workflow, #0023)
+    /// decodes `audio.opus` AND runs the O(samples) pause scan once rather than
+    /// once per click — each clip request then does only the cheap region→slice
+    /// math. The source stamp invalidates cached prefixes after audio replacement.
+    relisten_pcm_cache: StdMutex<Option<Arc<PlaybackAudio>>>,
     /// Caps concurrent whole-file decodes on the re-listen cache-miss path so a
     /// flood of `meetingrecording:` requests for distinct meetings cannot pile up
     /// unbounded full-file PCM allocations (defence-in-depth — the normal UI uses
     /// a single shared `<audio>`).
     relisten_decode_sem: Semaphore,
+}
+
+struct PlaybackAudio {
+    meeting_id: MeetingId,
+    source: Option<(u64, std::time::SystemTime)>,
+    audio: persistence::DecodedAudio,
+    regions: Vec<runner::KeptRegion>,
 }
 
 struct OrchestratorInner {
@@ -1164,8 +1167,10 @@ impl Orchestrator {
         let segments: Vec<Segment> = match tokio::time::timeout(
             budget,
             tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-                // Decode pause-INCLUDING PCM.
-                let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?;
+                // Decode pause-INCLUDING PCM. `persistence` owns the
+                // `audio.incomplete` sidecar marking for a truncated prefix; a
+                // partial transcript never supplies a duration (0065).
+                let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?.pcm;
 
                 // Build the production ASR backend for the routed engine.
                 // `init_asr_backend` is async; drive it on a current-thread runtime
@@ -1376,7 +1381,9 @@ impl Orchestrator {
 
                 let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
 
-                let pcm = persistence::read_audio_pcm(&meeting_dir)?;
+                // `persistence` owns the `audio.incomplete` sidecar marking for a
+                // truncated prefix; the enrolment path consumes the PCM as-is.
+                let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
                 let segments = persistence::read_transcript(&meeting_dir)?;
 
                 // §2.3.1 cleanliness filter: speaker_id == label, shared_speakers empty,
@@ -1984,7 +1991,7 @@ impl Orchestrator {
         match tokio::time::timeout(
             budget,
             tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-                let pcm = persistence::read_audio_pcm(&meeting_dir)?;
+                let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
 
                 // Build the production ASR backend for the routed engine on a
                 // current-thread runtime (model resolution is the only async step),
@@ -2063,7 +2070,7 @@ impl Orchestrator {
         meeting_id: MeetingId,
         start_ms: u64,
         end_ms: u64,
-    ) -> AppResult<Vec<u8>> {
+    ) -> AppResult<(Vec<u8>, bool)> {
         if end_ms <= start_ms {
             return Err(AppError::InvalidInput {
                 context: format!(
@@ -2099,20 +2106,20 @@ impl Orchestrator {
             });
         }
 
-        // Reuse the cached decode + pause-region table for this meeting (the
-        // rapid-click labelling path); else decode `audio.opus` once under the
-        // decode-concurrency semaphore, run the O(samples) pause scan once, and
-        // cache both (single-entry, so memory is bounded to one meeting's PCM).
-        // The lock is held only for the brief check/insert, never across the
-        // decode or `.await`.
-        let cached = {
-            let guard = self.relisten_pcm_cache.lock().unwrap();
-            guard
-                .as_ref()
-                .filter(|(id, _, _)| *id == meeting_id)
-                .map(|(_, pcm, regions)| (Arc::clone(pcm), Arc::clone(regions)))
-        };
-        let (pcm, regions) =
+        let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
+        let source = minutist_common::resolve_audio_path(&meeting_dir)
+            .and_then(|path| path.metadata().ok())
+            .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+        let cached = self
+            .relisten_pcm_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|entry| {
+                entry.meeting_id == meeting_id && source.is_some() && entry.source == source
+            })
+            .cloned();
+        let playback =
             match cached {
                 Some(hit) => hit,
                 None => {
@@ -2121,38 +2128,43 @@ impl Orchestrator {
                             context: format!("relisten decode semaphore closed: {e}"),
                         }
                     })?;
-                    let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-                    // Decode + the O(samples) pause scan together off the async
-                    // threads; both are cached so subsequent clips skip them.
-                    let (pcm, regions) = tokio::task::spawn_blocking(move || {
-                        persistence::read_audio_pcm(&meeting_dir).map(|pcm| {
-                            let regions = runner::pause_excluding_segments(&pcm);
-                            (pcm, regions)
+                    let (decoded, regions) = tokio::task::spawn_blocking(move || {
+                        persistence::read_audio_pcm(&meeting_dir).map(|audio| {
+                            let regions = runner::pause_excluding_segments(&audio.pcm);
+                            (audio, regions)
                         })
                     })
                     .await
                     .map_err(|e| AppError::Internal {
                         context: format!("extract_segment_wav decode join failed: {e}"),
                     })??;
-                    let pcm = Arc::new(pcm);
-                    let regions = Arc::new(regions);
-                    *self.relisten_pcm_cache.lock().unwrap() =
-                        Some((meeting_id, Arc::clone(&pcm), Arc::clone(&regions)));
-                    (pcm, regions)
+                    let entry = Arc::new(PlaybackAudio {
+                        meeting_id,
+                        source,
+                        audio: decoded,
+                        regions,
+                    });
+                    *self.relisten_pcm_cache.lock().unwrap() = Some(entry.clone());
+                    entry
                 }
             };
 
         // Map the window + encode the WAV off the async threads. The per-request
         // region→slice math is cheap; the O(samples) pause scan was done at decode
         // time (and cached). The mapped slice is ≤ the requested span, hence bounded.
-        tokio::task::spawn_blocking(move || -> AppResult<Vec<u8>> {
-            let range = runner::excluding_range_to_pcm_slice(&regions, start_ms, end_ms)
+        // The truncation flag rides along: `app-main` surfaces it as the
+        // `X-Audio-Incomplete` response header for the transcript pane's warning.
+        tokio::task::spawn_blocking(move || -> AppResult<(Vec<u8>, bool)> {
+            let range = runner::excluding_range_to_pcm_slice(&playback.regions, start_ms, end_ms)
                 .ok_or_else(|| AppError::InvalidInput {
-                    context: format!(
-                        "segment window [{start_ms}, {end_ms}) ms is outside the recording"
-                    ),
-                })?;
-            Ok(runner::pcm16_wav(&pcm[range]))
+                context: format!(
+                    "segment window [{start_ms}, {end_ms}) ms is outside the recording"
+                ),
+            })?;
+            Ok((
+                runner::pcm16_wav(&playback.audio.pcm[range]),
+                playback.audio.truncated,
+            ))
         })
         .await
         .map_err(|e| AppError::Internal {
@@ -2924,7 +2936,7 @@ impl Orchestrator {
                     std::path::Path::new(&emb_dir),
                 )?;
                 let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
-                let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?;
+                let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?.pcm;
                 // ONE pause scan for the whole meeting (B2), shared across every label.
                 let regions = runner::pause_excluding_segments(&pcm);
 
@@ -3262,7 +3274,7 @@ impl Orchestrator {
 
             let emb_onnx = runner::diarizer_weights(registry.model_entry(&emb_id)?, std::path::Path::new(&emb_dir))?;
             let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
-            let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?;
+            let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?.pcm;
             // ONE pause scan for the whole meeting (B2), shared across both loops
             // below (old labels, then fresh labels).
             let regions = runner::pause_excluding_segments(&pcm);
@@ -3895,7 +3907,7 @@ impl Orchestrator {
         let meeting_dir_for_blocking = meeting_dir.to_path_buf();
 
         tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-            let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?;
+            let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?.pcm;
             let mut backend = backend;
             runner::re_transcribe_buffer(&pcm, backend.as_mut(), &event_tx, meeting_id)
         })
@@ -4084,7 +4096,7 @@ impl Orchestrator {
         }
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
         tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-            let pcm = persistence::read_audio_pcm(&meeting_dir)?;
+            let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
             let mut backend = backend;
             transcribe_pcm_window_blocking(&pcm, backend.as_mut(), start_ms, end_ms)
         })

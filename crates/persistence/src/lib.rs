@@ -365,6 +365,7 @@ pub use purged::{purged_path, PurgedStore};
 pub use rag::{meeting_db_path, NewChunk, RagStore, RetrievedChunk};
 pub use reader::{
     read_audio_pcm, read_meeting_state, read_metadata, read_note_blocks, read_transcript,
+    DecodedAudio,
 };
 pub use summary::{read_summary, summary_blurb, write_summary};
 pub use transcript::{write_transcript, TranscriptWriter};

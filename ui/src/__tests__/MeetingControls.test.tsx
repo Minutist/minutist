@@ -125,6 +125,7 @@ describe("MeetingControls", () => {
       useMeetingsStore.setState({
         openMeetingId: "draft-uuid",
         openMeetingState: {
+          audio_incomplete: false,
           meta: { uuid: "draft-uuid", recording_started: false } as never,
           transcript: [],
         },
@@ -156,6 +157,7 @@ describe("MeetingControls", () => {
       useMeetingsStore.setState({
         openMeetingId: "draft-uuid",
         openMeetingState: {
+          audio_incomplete: false,
           meta: { uuid: "draft-uuid", recording_started: false } as never,
           transcript: [],
         },
@@ -248,6 +250,7 @@ describe("MeetingControls", () => {
       useMeetingsStore.setState({
         openMeetingId: "draft-uuid",
         openMeetingState: {
+          audio_incomplete: false,
           meta: {
             uuid: "draft-uuid",
             recording_started: false,

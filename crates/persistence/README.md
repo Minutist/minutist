@@ -22,7 +22,7 @@ them via `tokio::task::spawn_blocking`.
 |---|---|
 | `read_metadata(meeting_dir)` | `AppResult<MeetingMeta>` |
 | `read_transcript(meeting_dir)` | `AppResult<Vec<Segment>>` (absent file → empty) |
-| `read_audio_pcm(meeting_dir)` | `AppResult<Vec<f32>>` — graduated Opus decoder; **pause-INCLUDING** 16 kHz mono buffer (diarization + re-transcribe source) |
+| `read_audio_pcm(meeting_dir)` | `AppResult<DecodedAudio>`: pause-including 16 kHz mono PCM and a `truncated` flag. A recoverable prefix sets the local `audio.incomplete` marker until a complete decode. |
 | `read_meeting_state(meeting_dir)` | `AppResult<MeetingState>` — meta + transcript + optional notes (`open_meeting` payload) |
 
 ## libsql index (`index` + `migrations` modules)

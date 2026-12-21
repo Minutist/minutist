@@ -27,9 +27,7 @@ use std::path::Path;
 
 use audiopus::coder::Decoder;
 use audiopus::{Channels, SampleRate};
-use minutist_common::{
-    AppResult, MeetingMeta, MeetingState, NoteBlock, NotesDocument, Segment,
-};
+use minutist_common::{AppResult, MeetingMeta, MeetingState, NoteBlock, NotesDocument, Segment};
 use notes_crdt::{note_blocks_from_json, NotesStore};
 use ogg::PacketReader;
 
@@ -85,6 +83,34 @@ pub(crate) fn read_transcript_inner(meeting_dir: &Path) -> Result<Vec<Segment>, 
     Ok(segments)
 }
 
+/// The result of decoding a meeting's audio file — the PCM buffer plus the
+/// decode's completeness verdict.
+///
+/// `truncated` is `true` when the decoder recovered only a **prefix** of the
+/// recording: the stream ended without its final EOS-flagged page (a crash or
+/// force-quit mid-write), or a CRC/page-level damage error surfaced after real
+/// audio had already decoded. In both cases everything decoded up to that
+/// point is kept (ffmpeg's demuxer tolerates exactly this), but the caller
+/// must treat the buffer as a partial recording — [`read_audio_pcm`] persists
+/// an `audio.incomplete` marker beside the audio file and
+/// [`read_meeting_state`] surfaces the flag on [`MeetingState`].
+///
+/// Errors out of the decoder are *never* reported as `truncated`: an
+/// unresolvable or undecodable file is a hard failure (with the legacy AAC
+/// fallback — see [`read_audio_pcm`]), not a recoverable prefix.
+pub struct DecodedAudio {
+    /// The decoded 16 kHz mono f32 samples, pre-skip-trimmed.
+    pub pcm: Vec<f32>,
+    /// `true` when only a prefix of the recording could be recovered.
+    pub truncated: bool,
+}
+
+/// The sidecar marker [`read_audio_pcm`] persists when a decode recovered
+/// only a prefix of the recording, and [`read_meeting_state`] reads to set
+/// [`MeetingState::audio_incomplete`]. An empty file; its presence is the
+/// signal, not its contents.
+const AUDIO_INCOMPLETE_MARKER: &str = "audio.incomplete";
+
 /// Decode a meeting's audio file into a 16 kHz mono f32 PCM buffer.
 ///
 /// Resolves the file via [`minutist_common::resolve_audio_path`] (0047/0048)
@@ -113,7 +139,20 @@ pub(crate) fn read_transcript_inner(meeting_dir: &Path) -> Result<Vec<Segment>, 
 /// it only engages after the primary decoder has already failed, and
 /// [`decode_aac_m4a`] does its own container probe, so genuinely-corrupt
 /// data fails cleanly on both attempts rather than being masked.
-pub fn read_audio_pcm(meeting_dir: &Path) -> AppResult<Vec<f32>> {
+///
+/// **Prefix preservation + the `audio.incomplete` marker (issue 0065).** A
+/// stream that ended without its final EOS page, or that hit a page-level
+/// (CRC) error after real audio had already decoded, is a truncated
+/// recording: [`decode_opus_ogg`] keeps the decoded prefix and reports
+/// [`DecodedAudio::truncated`] instead of discarding the whole file or
+/// failing outright. On a truncated decode this function persists an empty
+/// `audio.incomplete` sidecar in the meeting folder (atomic write) and
+/// [`read_meeting_state`] surfaces it as [`MeetingState::audio_incomplete`];
+/// on a verified-complete decode any such marker is removed, so a clean
+/// replacement file clears a stale flag. A decode that fails entirely (both
+/// Opus and the AAC fallback) never writes the marker — a hard failure is
+/// not a recoverable prefix.
+pub fn read_audio_pcm(meeting_dir: &Path) -> AppResult<DecodedAudio> {
     let not_found = || {
         Error::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -128,9 +167,9 @@ pub fn read_audio_pcm(meeting_dir: &Path) -> AppResult<Vec<f32>> {
     // log. A missing or unresolvable audio file is a real failure that must
     // stay at `AppError::Io`'s severity, matching what a literal missing
     // `audio.opus` produced before this function resolved the path itself.
-    match path.extension().and_then(|e| e.to_str()) {
+    let decoded = match path.extension().and_then(|e| e.to_str()) {
         Some("opus") => match decode_opus_ogg(&data) {
-            Ok(pcm) => Ok(pcm),
+            Ok(decoded) => decoded,
             // Legacy fallback (issue 0051): recordings made before phoneapp's
             // honest-format fix stored AAC bytes under the literal name
             // `audio.opus` (the bug 0047 exists to fix, on the write side).
@@ -149,12 +188,19 @@ pub fn read_audio_pcm(meeting_dir: &Path) -> AppResult<Vec<f32>> {
                         opus_error = %opus_err,
                         "audio.opus failed Ogg/Opus decode but succeeded as AAC — a pre-0047 mislabelled phone recording (issue 0051); its pause-timeline parity with wall-clock is not guaranteed (issue 0050)"
                     );
-                    Ok(pcm)
+                    // The AAC path has no EOS/prefix notion: a clean decode
+                    // of a mislabelled legacy file is complete.
+                    DecodedAudio {
+                        pcm,
+                        truncated: false,
+                    }
                 }
-                Err(aac_err) => Err(Error::AudioDecode(format!(
-                    "opus decode failed ({opus_err}); AAC fallback also failed ({aac_err})"
-                ))
-                .into()),
+                Err(aac_err) => {
+                    return Err(Error::AudioDecode(format!(
+                        "opus decode failed ({opus_err}); AAC fallback also failed ({aac_err})"
+                    ))
+                    .into())
+                }
             },
         },
         Some("m4a") => {
@@ -168,14 +214,36 @@ pub fn read_audio_pcm(meeting_dir: &Path) -> AppResult<Vec<f32>> {
                 path = %path.display(),
                 "decoding a phone-recorded .m4a meeting — pause-timeline parity with wall-clock is not guaranteed (0047 follow-up: issue 0050)"
             );
-            decode_aac_m4a(data).map_err(|e| Error::AudioDecode(e).into())
+            DecodedAudio {
+                pcm: decode_aac_m4a(data).map_err(Error::AudioDecode)?,
+                truncated: false,
+            }
         }
-        _ => Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("unsupported audio file extension: {}", path.display()),
-        ))
-        .into()),
+        _ => {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported audio file extension: {}", path.display()),
+            ))
+            .into())
+        }
+    };
+
+    // Local audio can differ between peers. Do not sync the marker.
+    let marker = meeting_dir.join(AUDIO_INCOMPLETE_MARKER);
+    if decoded.truncated {
+        minutist_common::fs::write_atomic(&marker, b"")?;
+    } else if marker.exists() {
+        if let Err(e) = std::fs::remove_file(&marker) {
+            tracing::warn!(
+                target: "persistence",
+                path = %marker.display(),
+                error = %e,
+                "verified-complete audio decode but could not remove the stale audio.incomplete marker"
+            );
+        }
     }
+
+    Ok(decoded)
 }
 
 /// Assemble the full restorable [`MeetingState`] for a meeting: metadata +
@@ -237,6 +305,7 @@ pub fn read_meeting_state(meeting_dir: &Path) -> AppResult<MeetingState> {
 
     Ok(MeetingState {
         meta,
+        audio_incomplete: meeting_dir.join(AUDIO_INCOMPLETE_MARKER).is_file(),
         transcript,
         notes,
     })
@@ -263,7 +332,7 @@ pub fn read_note_blocks(meeting_dir: &Path) -> AppResult<Vec<NoteBlock>> {
     Ok(blocks)
 }
 
-/// Decode an Ogg/Opus byte buffer into a 16 kHz mono f32 PCM vector.
+/// Decode an Ogg/Opus byte buffer into its PCM plus a completeness verdict.
 ///
 /// Header packets (`OpusHead`, `OpusTags`) are identified by their RFC 7845
 /// magic-byte prefixes and skipped regardless of position in the stream. This
@@ -283,7 +352,20 @@ pub fn read_note_blocks(meeting_dir: &Path) -> AppResult<Vec<NoteBlock>> {
 /// aligns with recorded sample 0. Without this trim every decoded buffer is
 /// pre-skip-many samples offset and over-long, biasing the diarizer overlay and
 /// the offline re-transcribe timeline.
-fn decode_opus_ogg(data: &[u8]) -> Result<Vec<f32>, String> {
+///
+/// # Truncation verdict (issue 0065)
+///
+/// A recording killed mid-write (crash, force-quit) never gets its final
+/// EOS-flagged page, and a bit-flipped page trips the `ogg` crate's CRC
+/// check — both surface as a read error mid-stream. When real audio has
+/// already decoded, either is treated as an abrupt-but-recoverable end of
+/// stream: the decoded prefix is preserved and [`DecodedAudio::truncated`]
+/// is set (ffmpeg's demuxer tolerates exactly this). Before any audio has
+/// decoded, both stay fatal — that is a genuinely unreadable file, not a
+/// recoverable prefix, and keeping the pre-audio tolerance would mask a
+/// mislabelled AAC-under-`.opus` file (issue 0051) as a zero-length
+/// "successful" Opus decode, cutting off [`read_audio_pcm`]'s AAC fallback.
+fn decode_opus_ogg(data: &[u8]) -> Result<DecodedAudio, String> {
     let cursor = std::io::Cursor::new(data);
     let mut reader = PacketReader::new(cursor);
 
@@ -293,27 +375,37 @@ fn decode_opus_ogg(data: &[u8]) -> Result<Vec<f32>, String> {
     let mut pcm = Vec::<f32>::new();
     let mut frame_buf = vec![0.0f32; MAX_FRAME_SAMPLES];
     let mut decoded_any_packet = false;
+    // The last packet that reported itself as the final packet of its logical
+    // bitstream. A stream whose final page carries the EOS flag ends cleanly
+    // here; a stream that stops mid-write (no EOS page) or trips a page-level
+    // error after this point is truncated.
+    let mut saw_eos = false;
+    let mut truncated = false;
 
     // Pre-skip samples (16 kHz) still to be trimmed off the head of the audio.
     let mut pre_skip_remaining: u64 = 0;
 
     loop {
         let pkt = match reader.read_packet() {
-            Ok(Some(p)) => p,
+            Ok(Some(p)) => {
+                saw_eos = p.last_in_stream();
+                p
+            }
             Ok(None) => break,
             // A recording killed mid-write (crash, force-quit) never gets its
             // final EOS-flagged page, which trips the `ogg` crate's own I/O
-            // error here even though everything up to this point decoded fine
-            // (ffmpeg's demuxer tolerates exactly this). Once real audio has
-            // already decoded, treat this as an abrupt-but-recoverable end of
-            // stream rather than discarding the whole recording; before any
-            // audio has decoded this is a genuinely unreadable file and stays
-            // fatal.
+            // error here even though everything up to this point decoded fine;
+            // the same applies to a CRC/page-level damage error surfacing
+            // after real audio. Once real audio has already decoded, keep the
+            // prefix and record the truncation verdict (issue 0065). Before
+            // any audio has decoded this is a genuinely unreadable file and
+            // stays fatal.
             Err(e) if decoded_any_packet => {
+                truncated = true;
                 tracing::warn!(
                     target: "persistence",
                     error = %e,
-                    "ogg stream ended without a final EOS page (recording likely crashed mid-write); keeping the audio decoded so far"
+                    "ogg stream ended without a final EOS page or hit a page error after real audio (recording likely crashed mid-write or the file is damaged); keeping the audio decoded so far and marking the meeting audio incomplete"
                 );
                 break;
             }
@@ -355,7 +447,12 @@ fn decode_opus_ogg(data: &[u8]) -> Result<Vec<f32>, String> {
         pcm.extend_from_slice(frame);
     }
 
-    Ok(pcm)
+    if !decoded_any_packet {
+        return Err("no Opus audio packets".into());
+    }
+    truncated |= !saw_eos;
+
+    Ok(DecodedAudio { pcm, truncated })
 }
 
 /// Parse the `pre_skip` field from an `OpusHead` packet and convert it from the
@@ -421,7 +518,12 @@ fn decode_aac_m4a(data: Vec<u8>) -> Result<Vec<f32>, String> {
     hint.with_extension("m4a");
 
     let mut format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
         .map_err(|e| format!("probing container: {e}"))?;
 
     let track = format
@@ -556,7 +658,7 @@ fn resample_mono_to_16k(input: &[f32], native_rate: u32) -> Result<Vec<f32>, Str
 }
 
 #[cfg(test)]
-pub(crate) fn decode_opus_ogg_for_test(data: &[u8]) -> Result<Vec<f32>, String> {
+pub(crate) fn decode_opus_ogg_for_test(data: &[u8]) -> Result<DecodedAudio, String> {
     decode_opus_ogg(data)
 }
 

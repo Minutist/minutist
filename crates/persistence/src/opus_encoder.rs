@@ -414,10 +414,10 @@ mod tests {
         enc.push_samples(&samples).expect("push");
 
         // Inspect what the BufWriter has handed to the sink so far.
-        let visible = enc.writer.inner().get_ref().to_vec();
-        let pcm = crate::reader::decode_opus_ogg_for_test(&visible)
+        let decoded = crate::reader::decode_opus_ogg_for_test(enc.writer.inner().get_ref())
             .expect("tolerant decode of flushed prefix");
-        let secs = pcm.len() as f64 / SAMPLE_RATE as f64;
+        assert!(decoded.truncated);
+        let secs = decoded.pcm.len() as f64 / SAMPLE_RATE as f64;
         assert!(
             (secs - 2.0).abs() <= 0.5,
             "flushed prefix decoded {secs:.3} s; expected ~2 s (frame-100 flush point)"

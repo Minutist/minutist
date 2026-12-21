@@ -407,6 +407,7 @@ surface and is embedded in both build variants; only the sync transport is
 (`MeetingWriter`), the notes CRDT (`notes.ydoc`, authoritative) plus its
 derived `notes.json`/`notes.md` projections, note-image assets,
 attachments, chat sessions, translations, and `summary.md`.
+`read_audio_pcm` returns PCM and truncation status. Persistence records incomplete local audio in `audio.incomplete`, outside synced metadata. `MeetingState.audio_incomplete` and the recording playback response expose the warning to the transcript pane. A partial transcript cannot supply a missing recording duration.
 
 **Read/index surface:** the folder readers (including the audio decoder and
 the `MeetingState` assembler), the libsql `index.db` meeting index with a

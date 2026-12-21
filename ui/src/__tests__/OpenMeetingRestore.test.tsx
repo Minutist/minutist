@@ -108,6 +108,7 @@ const RESTORED_NOTES_JSON = JSON.stringify({
 });
 
 const RESTORED_STATE: MeetingState = {
+  audio_incomplete: false,
   meta: {
     uuid: "saved-meeting-0001",
     title: "Saved meeting",

@@ -1559,6 +1559,7 @@ change.
 │                               rebuildable cache" for the contrast)
 ├── meetings/{uuid}/            owned by `persistence` (and nobody else)
 │   ├── audio.opus
+│   ├── audio.incomplete           local marker for a recovered audio prefix
 │   ├── transcript.json
 │   ├── notes.ydoc                 Yjs/yrs CRDT state (authoritative when present)
 │   ├── notes.json                 ProseMirror JSON (derived from notes.ydoc)

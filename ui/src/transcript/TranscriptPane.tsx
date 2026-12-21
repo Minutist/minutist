@@ -808,6 +808,7 @@ export function TranscriptPane() {
   );
   const setSpeakerName = useMeetingsStore((s) => s.setSpeakerName);
   const openMeetingId = useMeetingsStore((s) => s.openMeetingId);
+  const audioIncomplete = useMeetingsStore((s) => s.openMeetingState?.audio_incomplete);
 
   // Translation state.
   const selectedLanguage = useTranslationsStore((s) => s.selectedLanguage);
@@ -895,6 +896,18 @@ export function TranscriptPane() {
         );
         const resp = await fetch(url);
         if (!resp.ok) throw new Error(`recording slice HTTP ${resp.status}`);
+        if (playTokenRef.current !== token) return;
+        const incomplete = resp.headers.get("X-Audio-Incomplete");
+        const { openMeetingState } = useMeetingsStore.getState();
+        if (
+          incomplete !== null &&
+          openMeetingState?.meta.uuid === openMeetingId &&
+          Boolean(openMeetingState.audio_incomplete) !== (incomplete === "true")
+        ) {
+          useMeetingsStore.setState({
+            openMeetingState: { ...openMeetingState, audio_incomplete: incomplete === "true" },
+          });
+        }
         const bytes = await resp.arrayBuffer();
         if (playTokenRef.current !== token) return; // superseded mid-fetch
         const buffer = await ctx.decodeAudioData(bytes);
@@ -1007,6 +1020,11 @@ export function TranscriptPane() {
         </div>
       )}
       <TranscriptToolbar />
+      {audioIncomplete && !isLive && (
+        <p role="status" className="transcript-pane__audio-warning">
+          Recording incomplete. Only the recovered audio is available for playback.
+        </p>
+      )}
       <VoiceprintSuggestionBanner />
       <div
         className="transcript-pane__scroll"

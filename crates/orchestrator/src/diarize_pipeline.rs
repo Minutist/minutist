@@ -191,61 +191,65 @@ pub(crate) async fn run_diarization_blocking(
     event_tx: broadcast::Sender<AppEvent>,
     meeting_id: MeetingId,
 ) -> AppResult<(Vec<Segment>, u32, Vec<(String, String)>)> {
-    tokio::task::spawn_blocking(move || -> AppResult<(Vec<Segment>, u32, Vec<(String, String)>)> {
-        let pcm = persistence::read_audio_pcm(&meeting_dir)?;
-        let segments = persistence::read_transcript(&meeting_dir)?;
+    tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<Segment>, u32, Vec<(String, String)>)> {
+            // `persistence` owns the `audio.incomplete` sidecar marking when the
+            // decode is a truncated prefix; the diarizer consumes the PCM as-is.
+            let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
+            let segments = persistence::read_transcript(&meeting_dir)?;
 
-        let (turns, config, backend): (
-            Vec<SpeakerTurn>,
-            diarizer::DiarizerConfig,
-            Option<Box<dyn minutist_common::AsrBackend + Send>>,
-        ) = match job {
-            DiarizationJob::Production { diarizer, backend } => {
-                // `compute_turns` runs over the pause-INCLUDING PCM → turn ms are
-                // on the INCLUDING clock the split funnel maps onto.
-                let turns = diarizer.compute_turns(&pcm, 16_000)?;
-                (turns, diarizer.config().clone(), backend)
-            }
-            #[cfg(any(test, feature = "test-source"))]
-            DiarizationJob::Stub {
-                turns,
-                backend,
-                config,
-            } => (turns, config, backend),
-        };
-
-        // §2.5 prune-veto + #0023 library-informed merge: when the embedding model
-        // is available, run a single extractor pass over all clusters to build
-        // centroids and match against the gallery. The pass produces:
-        // - veto_verdicts: low-share clusters that match an enrolled identity (rescued
-        //   from the prune), passed to diarize_split_merge as veto_ids.
-        // - merge_map: (source→canonical) pairs for clusters that both match the same
-        //   enrolled identity; passed to overlay_speakers so the prune/cap sees the
-        //   combined speech mass.
-        let (veto_verdicts, merge_map): (Vec<(i32, String)>, Vec<(i32, i32)>) =
-            if let Some(extractor) = prune_veto_extractor {
-                compute_prune_veto_verdicts(
-                    &turns, &pcm, &config, &extractor, &gallery, meeting_id,
-                )
-            } else {
-                (Vec::new(), Vec::new())
+            let (turns, config, backend): (
+                Vec<SpeakerTurn>,
+                diarizer::DiarizerConfig,
+                Option<Box<dyn minutist_common::AsrBackend + Send>>,
+            ) = match job {
+                DiarizationJob::Production { diarizer, backend } => {
+                    // `compute_turns` runs over the pause-INCLUDING PCM → turn ms are
+                    // on the INCLUDING clock the split funnel maps onto.
+                    let turns = diarizer.compute_turns(&pcm, 16_000)?;
+                    (turns, diarizer.config().clone(), backend)
+                }
+                #[cfg(any(test, feature = "test-source"))]
+                DiarizationJob::Stub {
+                    turns,
+                    backend,
+                    config,
+                } => (turns, config, backend),
             };
-        // Drop the extractor before the split: its VRAM is freed before the Qwen
-        // backend enters (§2.5 VRAM sequencing note above).
-        // (prune_veto_extractor is moved into `extractor` above or already None)
 
-        // `Box<dyn AsrBackend + Send>` → `Box<dyn AsrBackend>` for the core (the
-        // split runs on this one thread; the `Send` bound is only needed to move
-        // the backend into the closure).
-        let backend = backend.map(|b| b as Box<dyn minutist_common::AsrBackend>);
-        let ctx = SplitMergeContext {
-            turns: &turns,
-            pcm: &pcm,
-            event_tx: &event_tx,
-            meeting_id,
-        };
-        diarize_split_merge(&ctx, segments, backend, &config, &veto_verdicts, &merge_map)
-    })
+            // §2.5 prune-veto + #0023 library-informed merge: when the embedding model
+            // is available, run a single extractor pass over all clusters to build
+            // centroids and match against the gallery. The pass produces:
+            // - veto_verdicts: low-share clusters that match an enrolled identity (rescued
+            //   from the prune), passed to diarize_split_merge as veto_ids.
+            // - merge_map: (source→canonical) pairs for clusters that both match the same
+            //   enrolled identity; passed to overlay_speakers so the prune/cap sees the
+            //   combined speech mass.
+            let (veto_verdicts, merge_map): (Vec<(i32, String)>, Vec<(i32, i32)>) =
+                if let Some(extractor) = prune_veto_extractor {
+                    compute_prune_veto_verdicts(
+                        &turns, &pcm, &config, &extractor, &gallery, meeting_id,
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+            // Drop the extractor before the split: its VRAM is freed before the Qwen
+            // backend enters (§2.5 VRAM sequencing note above).
+            // (prune_veto_extractor is moved into `extractor` above or already None)
+
+            // `Box<dyn AsrBackend + Send>` → `Box<dyn AsrBackend>` for the core (the
+            // split runs on this one thread; the `Send` bound is only needed to move
+            // the backend into the closure).
+            let backend = backend.map(|b| b as Box<dyn minutist_common::AsrBackend>);
+            let ctx = SplitMergeContext {
+                turns: &turns,
+                pcm: &pcm,
+                event_tx: &event_tx,
+                meeting_id,
+            };
+            diarize_split_merge(&ctx, segments, backend, &config, &veto_verdicts, &merge_map)
+        },
+    )
     .await
     .map_err(|e| AppError::Internal {
         context: format!("diarization spawn_blocking join failed: {e}"),
@@ -459,7 +463,10 @@ const MIN_CLEAN_VOICEPRINT_DURATION_MS: u64 = 1000;
 /// segments and any shorter than [`MIN_CLEAN_VOICEPRINT_DURATION_MS`] (the
 /// §2.3.1 cleanliness filter every voiceprint-extraction call site applies
 /// before mapping segments to PCM windows).
-pub(crate) fn clean_segments_for_label<'a>(segments: &'a [Segment], label: &str) -> Vec<&'a Segment> {
+pub(crate) fn clean_segments_for_label<'a>(
+    segments: &'a [Segment],
+    label: &str,
+) -> Vec<&'a Segment> {
     segments
         .iter()
         .filter(|seg| {
@@ -724,7 +731,9 @@ fn compute_prune_veto_verdicts(
     // Build identity → Vec<cluster_id> groups from accept-band matches.
     let mut identity_groups: Vec<(VoiceprintIdentityId, Vec<i32>)> = Vec::new();
     for (label, matched) in &per_cluster {
-        let Some((identity_id, _)) = matched else { continue };
+        let Some((identity_id, _)) = matched else {
+            continue;
+        };
         let cluster_id: i32 = match label.parse() {
             Ok(id) => id,
             Err(_) => continue,

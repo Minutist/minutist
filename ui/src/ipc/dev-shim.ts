@@ -326,6 +326,7 @@ function devMeetingState(meetingId: MeetingId): MeetingState {
   const entry =
     DEV_MEETINGS.find((m) => m.id === meetingId) ?? DEV_MEETINGS[0];
   return {
+    audio_incomplete: entry.id === "dev-meeting-0004",
     meta: {
       uuid: entry.id,
       title: entry.title,

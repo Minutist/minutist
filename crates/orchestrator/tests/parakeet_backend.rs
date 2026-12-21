@@ -75,7 +75,9 @@ fn parakeet_backend_transcribes_real_recording_with_timestamps() {
     };
 
     // Decode to 16 kHz mono f32 (what Parakeet expects) via the app's reader.
-    let samples = persistence::read_audio_pcm(&meeting_dir).expect("read_audio_pcm");
+    let samples = persistence::read_audio_pcm(&meeting_dir)
+        .expect("read_audio_pcm")
+        .pcm;
     let secs = samples.len() as f32 / 16_000.0;
     let chunk = AudioChunk {
         samples,

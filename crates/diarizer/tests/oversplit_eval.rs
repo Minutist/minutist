@@ -118,7 +118,9 @@ fn oversplit_count_vs_knob_sweep() {
     };
 
     // Decode the full pause-including PCM, then take the leading slice.
-    let full = persistence::read_audio_pcm(&meeting_dir).expect("decode audio.opus");
+    let full = persistence::read_audio_pcm(&meeting_dir)
+        .expect("decode audio.opus")
+        .pcm;
     let slice_samples = (secs * SAMPLE_RATE as u64) as usize;
     let pcm: Vec<f32> = full.iter().take(slice_samples).copied().collect();
     let slice_ms = (pcm.len() as u64 * 1000) / SAMPLE_RATE as u64;

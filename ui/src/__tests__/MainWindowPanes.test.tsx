@@ -139,6 +139,7 @@ describe("MainWindow workspace columns", () => {
       useMeetingsStore.setState({
         openMeetingId: "draft-uuid",
         openMeetingState: {
+          audio_incomplete: false,
           meta: { uuid: "draft-uuid", recording_started: false } as never,
           transcript: [],
         },

@@ -67,6 +67,7 @@ describe("meetings store — terminal-event refreshes (T6 / T3)", () => {
     useMeetingsStore.setState({
       openMeetingId: "m1",
       openMeetingState: {
+        audio_incomplete: false,
         meta: { recording_started: false } as never,
         transcript: [],
       },

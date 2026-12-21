@@ -1730,7 +1730,7 @@ fn serve_recording_slice(
 
     tauri::async_runtime::spawn(async move {
         let response = match ipc_bridge::resolve_recording_slice(&orchestrator, &path).await {
-            Ok(wav) => {
+            Ok((wav, truncated)) => {
                 tracing::info!(
                     target: "app-main",
                     path = %path,
@@ -1738,7 +1738,17 @@ fn serve_recording_slice(
                     range = ?range,
                     "meetingrecording served"
                 );
-                audio_wav_response(wav, range.as_deref())
+                let mut response = audio_wav_response(wav, range.as_deref());
+                let headers = response.headers_mut();
+                headers.insert(
+                    "Access-Control-Expose-Headers",
+                    "X-Audio-Incomplete".parse().unwrap(),
+                );
+                headers.insert(
+                    "X-Audio-Incomplete",
+                    if truncated { "true" } else { "false" }.parse().unwrap(),
+                );
+                response
             }
             Err(e) => {
                 tracing::info!(

@@ -730,6 +730,21 @@ describe("TranscriptPane row context menu (#0034)", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("warns when only part of a saved recording is available", () => {
+    act(() => {
+      useMeetingsStore.setState({
+        openMeetingId: "partial",
+        openMeetingState: {
+          audio_incomplete: true,
+          transcript: SEGMENTS,
+          meta: { speaker_names: {} },
+        } as unknown as MeetingState,
+      });
+    });
+    render(<TranscriptPane />);
+    expect(screen.getByText(/Recording incomplete/)).toBeInTheDocument();
+  });
+
   it("offers Play this segment’s audio on a saved, idle meeting", () => {
     act(() => {
       useMeetingsStore.setState({

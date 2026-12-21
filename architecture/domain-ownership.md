@@ -64,7 +64,7 @@ in git log and `planning/journal.md`, not here.
   own module doc.
 - **VRAM-aware GPU placement and ASR selection.** `common`
   (architecture-owner) owns the probe, pure `resolve_gpu_plan()`,
-  `AsrModelSelection`, and language-first `asr_engine_for_selection()`.
+  `AsrModelSelection` (Auto, forced and routed variants), and language-first `asr_engine_for_selection()`.
   `settings` persists the selection; `orchestrator` resolves it with model
   availability and transcribe.cpp placement. See `cross-cutting.md` — "ASR
   engine routing" and "GPU portability".
@@ -108,8 +108,9 @@ back-pressure model for the live pipeline.
 
 ### `ml-runtime-engineer`
 
-Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp` for Parakeet
-and Qwen), the legacy A5 deletion target (`asr-parakeet`), diarization
+Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp` for Parakeet,
+Cohere, Qwen and VoxLingua107 language ID), the legacy A5 deletion target
+(`asr-parakeet`), diarization
 (`diarizer`), summarisation (`summariser`), model registry, RAG retrieval
 (`rag-retrieval`, `embedder`), and the chat-agent turn engine (`chat-agent`) —
 see the domain table above for the authoritative list.

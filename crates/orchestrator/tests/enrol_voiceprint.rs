@@ -43,6 +43,7 @@ fn seg(start_ms: u64, end_ms: u64, label: &str) -> Segment {
         confidence: None,
         words: Vec::new(),
         shared_speakers: Vec::new(),
+        asr: None,
     }
 }
 
@@ -192,6 +193,7 @@ async fn enrol_voiceprint_skips_when_reprocess_claim_held() {
                 confidence: None,
                 words: Vec::new(),
                 shared_speakers: Vec::new(),
+                asr: None,
             }])
         }
     }

@@ -288,6 +288,7 @@ fn write_synthetic_meeting(
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         }];
         let seg_json = serde_json::to_vec_pretty(&segments).expect("serialise transcript");
         std::fs::write(folder.transcript_path(), seg_json).expect("write transcript.json");
@@ -945,6 +946,7 @@ fn translate_meeting_blocking_writes_all_segments_to_sidecar() {
             confidence: None,
             words: vec![],
             shared_speakers: vec![],
+            asr: None,
         },
         Segment {
             start_ms: 1000,
@@ -954,6 +956,7 @@ fn translate_meeting_blocking_writes_all_segments_to_sidecar() {
             confidence: None,
             words: vec![],
             shared_speakers: vec![],
+            asr: None,
         },
         Segment {
             start_ms: 2000,
@@ -963,6 +966,7 @@ fn translate_meeting_blocking_writes_all_segments_to_sidecar() {
             confidence: None,
             words: vec![],
             shared_speakers: vec![],
+            asr: None,
         },
     ];
     let seg_json = serde_json::to_vec_pretty(&segments).expect("serialise");

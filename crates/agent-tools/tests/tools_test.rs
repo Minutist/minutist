@@ -205,6 +205,7 @@ fn seg(start_ms: u64, end_ms: u64, text: &str, speaker: Option<&str>) -> Segment
         confidence: None,
         words: vec![],
         shared_speakers: Vec::new(),
+        asr: None,
     }
 }
 

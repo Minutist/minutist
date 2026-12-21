@@ -22,7 +22,7 @@
 use std::path::PathBuf;
 
 use diarizer::SpeakerTurn;
-use minutist_common::{AppError, AppEvent, AppResult, MeetingId, Segment};
+use minutist_common::{AppError, AppEvent, AppResult, MeetingId, Segment, WordTimestamp};
 use tokio::sync::broadcast;
 
 use crate::runner;
@@ -885,28 +885,65 @@ fn split_mixed_qwen_segment(
                 .map(|(_, l)| l.clone())
         });
 
-        let text: String = re_asr
-            .iter()
-            .map(|s| s.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let sub = Segment {
-            start_ms: excl_start_ms,
-            // The sub-clip's excluding end is the next slice's excluding start;
-            // compute it from `hi` directly (the inverse clamps a trailing edge).
-            end_ms: runner::excluding_ms_for_pcm_sample_in_regions(regions, hi),
-            text,
-            speaker_id: letter,
-            confidence: seg.confidence,
-            words: Vec::new(),
-            shared_speakers: Vec::new(),
+        // One output per re-ASR segment, each carrying its own text, provenance and
+        // word timings; every output keeps the sub-clip's speaker. A single returned
+        // segment keeps the sub-clip's excluding bounds; several take their own,
+        // mapped from the INCLUDING clock the backend reports word and segment times on.
+        let excl_end_ms = runner::excluding_ms_for_pcm_sample_in_regions(regions, hi);
+        let excl_at = |incl_ms: u64| {
+            runner::excluding_ms_for_pcm_sample_in_regions(regions, (incl_ms * 16) as usize)
         };
-        let _ = ctx.event_tx.send(AppEvent::TranscriptSegment {
-            meeting_id: ctx.meeting_id,
-            segment: sub.clone(),
-        });
-        sub_segments.push(sub);
+        let single = re_asr.len() <= 1;
+        let mut outputs: Vec<Segment> = re_asr
+            .into_iter()
+            .map(|s| {
+                let (start_ms, end_ms) = if single {
+                    (excl_start_ms, excl_end_ms)
+                } else {
+                    (excl_at(s.start_ms), excl_at(s.end_ms))
+                };
+                let words = s
+                    .words
+                    .into_iter()
+                    .map(|w| WordTimestamp {
+                        start_ms: excl_at(w.start_ms),
+                        end_ms: excl_at(w.end_ms),
+                        text: w.text,
+                    })
+                    .collect();
+                Segment {
+                    start_ms,
+                    end_ms,
+                    text: s.text,
+                    speaker_id: letter.clone(),
+                    confidence: seg.confidence,
+                    words,
+                    shared_speakers: Vec::new(),
+                    asr: s.asr,
+                }
+            })
+            .collect();
+        if outputs.is_empty() {
+            // The backend returned nothing for this sub-clip: keep its slice as an
+            // empty-text row on the same bounds, as before.
+            outputs.push(Segment {
+                start_ms: excl_start_ms,
+                end_ms: excl_end_ms,
+                text: String::new(),
+                speaker_id: letter.clone(),
+                confidence: seg.confidence,
+                words: Vec::new(),
+                shared_speakers: Vec::new(),
+                asr: None,
+            });
+        }
+        for sub in outputs {
+            let _ = ctx.event_tx.send(AppEvent::TranscriptSegment {
+                meeting_id: ctx.meeting_id,
+                segment: sub.clone(),
+            });
+            sub_segments.push(sub);
+        }
     }
 
     if sub_segments.is_empty() {

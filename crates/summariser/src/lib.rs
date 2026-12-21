@@ -1626,6 +1626,7 @@ mod tests {
             confidence: None,
             words: vec![],
             shared_speakers: Vec::new(),
+            asr: None,
         }
     }
 
@@ -1896,6 +1897,7 @@ mod tests {
                 confidence: None,
                 words: vec![],
                 shared_speakers: Vec::new(),
+                asr: None,
             });
         }
         segments

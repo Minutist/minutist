@@ -46,7 +46,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use minutist_common::{
-    AppError, AudioFormat, DeletionState, MeetingId, MeetingMeta, ProcessingLifecycle, Segment,
+    AppError, AsrProvenance, AudioFormat, DeletionState, MeetingId, MeetingMeta,
+    ProcessingLifecycle, Segment,
 };
 use notes_crdt::{MeetingFolder, NotesStore};
 use sync::{
@@ -178,6 +179,29 @@ impl From<ProcessingLifecycle> for FfiLifecycle {
     }
 }
 
+/// ASR provenance for one segment, mirroring [`minutist_common::AsrProvenance`].
+/// Language fields are only the values the recogniser or user actually supplied.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAsrProvenance {
+    pub model_id: String,
+    pub user_language: Option<String>,
+    pub routing_language: Option<String>,
+    pub requested_language: Option<String>,
+    pub detected_language: Option<String>,
+}
+
+impl From<&AsrProvenance> for FfiAsrProvenance {
+    fn from(p: &AsrProvenance) -> Self {
+        Self {
+            model_id: p.model_id.clone(),
+            user_language: p.user_language.clone(),
+            routing_language: p.routing_language.clone(),
+            requested_language: p.requested_language.clone(),
+            detected_language: p.detected_language.clone(),
+        }
+    }
+}
+
 /// One transcript segment in the phone's view of a synced meeting. Mirrors the
 /// mobile `TranscriptSegment`: `speaker_index` is 1-based into
 /// [`FfiMeeting::Synced`]'s `speakers` palette (`0` when the segment carries no
@@ -188,6 +212,7 @@ pub struct FfiSegment {
     pub start_ms: i64,
     pub end_ms: i64,
     pub text: String,
+    pub asr: Option<FfiAsrProvenance>,
 }
 
 /// The capture-lifecycle sub-state of a [`FfiMeeting::Captured`] meeting — the two
@@ -1109,6 +1134,7 @@ fn project_speakers(
             start_ms: seg.start_ms as i64,
             end_ms: seg.end_ms as i64,
             text: seg.text.clone(),
+            asr: seg.asr.as_ref().map(FfiAsrProvenance::from),
         });
     }
     let speakers = labels
@@ -1357,6 +1383,7 @@ mod tests {
             text: text.into(),
             speaker_id: label.map(String::from),
             confidence: None,
+            asr: None,
             words: vec![],
             shared_speakers: vec![],
         }
@@ -1559,6 +1586,35 @@ mod tests {
                 );
                 assert_eq!(transcript[0].text, "hi");
                 assert_eq!(summary.as_deref(), Some("# Summary"));
+            }
+            other => panic!("expected Synced, got {other:?}"),
+        }
+    }
+
+    /// ASR provenance survives projection verbatim; segments without it project to `None`.
+    #[test]
+    fn projection_retains_asr_provenance_verbatim() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let mut tagged = seg(Some("A"), 0, "bonjour");
+        tagged.asr = Some(AsrProvenance {
+            model_id: "asr-test-model".into(),
+            user_language: Some("fr".into()),
+            routing_language: Some("en".into()),
+            requested_language: None,
+            detected_language: Some("de".into()),
+        });
+        let segs = vec![tagged, seg(Some("A"), 500, "plain")];
+        let id = write_processed_meeting(root, &segs, &[], None);
+        match project_meeting(root, id).expect("present") {
+            FfiMeeting::Synced { transcript, .. } => {
+                let asr = transcript[0].asr.as_ref().expect("provenance projected");
+                assert_eq!(asr.model_id, "asr-test-model");
+                assert_eq!(asr.user_language.as_deref(), Some("fr"));
+                assert_eq!(asr.routing_language.as_deref(), Some("en"));
+                assert_eq!(asr.requested_language, None);
+                assert_eq!(asr.detected_language.as_deref(), Some("de"));
+                assert!(transcript[1].asr.is_none());
             }
             other => panic!("expected Synced, got {other:?}"),
         }

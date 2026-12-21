@@ -409,45 +409,29 @@ profile is unacceptable.
 
 ## ASR engine routing
 
-There are two ASR engines behind `common::AsrBackend`: NVIDIA Parakeet TDT v3
-(English + 24 European languages, native word timestamps) and Qwen3-ASR (0.6B
-and 1.7B, broad-language auto-detect, no word timestamps). Both are implemented
-by `asr-transcribe-cpp` through `transcribe.cpp` and use one self-contained,
-single-file GGUF per model tier. `asr-parakeet` remains only as a legacy
-workspace crate pending A5 deletion.
+Three ASR families sit behind `common::AsrBackend`. `asr-transcribe-cpp` runs all of them through `transcribe.cpp`, each model from one self-contained single-file GGUF:
 
-`settings.asr_model_selection: AsrModelSelection` is the persistent model
-contract. Its JSON / IPC values are `auto`, `parakeet_tdt_v3`, `qwen_06b`, and
-`qwen_17b`. The Qwen variants have explicit Serde names to match the frontend
-bindings, since automatic snake_case conversion produces different names
-around the tier digits. It is resolved once at recording start and for every
-offline ASR entry point by `runner::resolve_asr_config`; its pure language route
-is `common::asr_engine_for_selection`:
+- **NVIDIA Parakeet TDT v3**: English and 24 European languages, with native word timestamps.
+- **Cohere Transcribe 2 Nano and full** (opt-in): `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`, `vi`, `ar`. Verbatim output with native word timing.
+- **Qwen3-ASR 0.6B and 1.7B**: broad-language auto-detect. Qwen produces text for Arabic, but it has no word timing for any language.
 
-- **Auto** (default): an explicitly selected Parakeet-supported language routes
-  to Parakeet. `Auto-detect`, Arabic, and every other language route to Qwen
-  1.7B only when `GpuPlan::effective_prefer_large` is true, otherwise Qwen
-  0.6B.
-- **Parakeet TDT v3**, **Qwen 0.6B**, and **Qwen 1.7B** force that engine.
-  Forced Parakeet outside its language set remains selected and the UI warns;
-  it is not silently replaced.
+`asr-parakeet` is the legacy sherpa-onnx int8 Parakeet crate, pending A5 deletion. It is not selectable.
 
-Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet to
-transcribe.cpp's CPU backend and gives Qwen zero llama.cpp GPU layers. `On`
-requests Parakeet's automatic GPU backend and offloads all Qwen layers. In
-`Auto`, Qwen uses GPU only when `GpuPlan::asr_gpu` permits it, while Parakeet
-requests it whenever the shared probe found a GPU. GPU availability never changes
-a supported-language Auto route from Parakeet to Qwen.
+VoxLingua107 ECAPA (`lang-id-voxlingua107-ecapa-q8_0`) is a language-identification model, not a recogniser. Its output is a routing estimate only and is never reported as a detected language.
 
-Model availability is separate again. The UI computes the current selection's
-permitted model IDs before enabling Start and shows a download card for its
-first compatible candidate when none is available. An explicit selection permits
-only that model. Only Auto keeps the historical available-model fallback order:
-Qwen 0.6B, Parakeet, then Qwen 1.7B, skipping its routed engine. If all permitted
-models disappear after a recording starts, the worker emits one
-`AppError::ModelLoad` and retries later flushes so a completed download can
-recover transcription. The automatic Qwen-1.7B prewarm is retained only when
-Auto resolves to that tier; explicit selections are downloaded through Models.
+`settings.asr_model_selection: AsrModelSelection` is the persistent model contract. Its variants are Auto, Parakeet TDT v3, Qwen 0.6B, Qwen 1.7B, Cohere Nano, Cohere Full, Routed Nano, and Routed Full. The Qwen variants have explicit Serde names to match the frontend bindings, since automatic snake_case conversion produces different names around the tier digits. It is resolved once at recording start and for every offline ASR entry point by `runner::resolve_asr_config`; its pure route is `common::asr_engine_for_selection`:
+
+- **Auto** (default): unchanged. An explicitly selected Parakeet-supported language routes to Parakeet. `Auto-detect`, Arabic, and every other language route to Qwen 1.7B only when `GpuPlan::effective_prefer_large` is true, otherwise Qwen 0.6B.
+- **Parakeet TDT v3**, **Cohere Nano**, **Cohere Full**, **Qwen 0.6B**, and **Qwen 1.7B** force that engine and never switch. Forced Parakeet outside its language set remains selected and the UI warns; it is not silently replaced.
+- **Routed Nano** and **Routed Full** pair the matching Cohere size with Qwen 1.7B. Routing switches between those two engines only at speech boundaries, using the VoxLingua107 estimate as evidence. An explicit transcription language bypasses identification and never switches on routing evidence.
+
+Each segment carries `Segment.asr: Option<AsrProvenance>`, with `model_id`, `user_language`, `routing_language`, `requested_language`, and `detected_language`. Each language field is an `Option<String>`. An unknown field is absent, never guessed. `detected_language` is set only from the language the recogniser returned; the VoxLingua107 estimate goes only to `routing_language`.
+
+Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet to transcribe.cpp's CPU backend and places Qwen on CPU. `On` requests transcribe.cpp's automatic GPU backend and offloads all Qwen layers. In `Auto`, Qwen uses GPU only when `GpuPlan::asr_gpu` permits it, while Parakeet requests it whenever the shared probe found a GPU. GPU availability never changes a supported-language Auto route from Parakeet to Qwen.
+
+Model availability is separate again. The UI computes the current selection's permitted model IDs before enabling Start and shows a download card for its first compatible candidate when none is available. A forced engine permits only its own model. A routed selection permits both the matching Cohere size and Qwen 1.7B, because routing can switch between them. Only Auto keeps the historical available-model fallback order: Qwen 0.6B, Parakeet, then Qwen 1.7B, skipping its routed engine. If all permitted models disappear after a recording starts, the worker emits one `AppError::ModelLoad` and retries later flushes so a completed download can recover transcription. The automatic Qwen-1.7B prewarm is retained only when Auto resolves to that tier; explicit selections are downloaded through Models.
+
+Once the permitted models are cached, recognition runs on-device without network access. No recognition of every language is guaranteed: each engine has its own language list, and audio outside all of them is not guaranteed to be recognised.
 
 ## FFI null-safety at C-API boundaries
 
@@ -797,7 +781,7 @@ is the only model file that bypasses the registry.
 
 ## ASR prewarm (live-test UX)
 
-The FIRST record lazy-loads the routed ASR backend (the cold Parakeet/Qwen model
+The FIRST record lazy-loads the routed ASR backend (the cold ASR model
 load is ~29 s) on the ASR-worker thread's first flush, which looks dead and makes
 the live transcript fall behind (forcing the post-stop re-transcribe). To remove
 that cold path the orchestrator exposes `prewarm_asr()`: it resolves the engine
@@ -807,7 +791,7 @@ backend together with its resolved inference configuration in a process cache.
 The first `start()` whose model, language and placement match **takes** that
 backend and hands it to the runner; a mismatch or empty cache uses lazy worker
 initialisation, dropping stale model memory before loading a replacement. This
-prevents a language change from reusing the old Qwen hint even when the model tier
+prevents a language change from reusing the old language hint even when the model tier
 is unchanged. Prewarm is **idempotent** and
 **non-blocking-at-start** (no download — a not-yet-downloaded model warms
 nothing) and **best-effort** (a build failure is logged and swallowed). It is
@@ -2565,7 +2549,7 @@ SDK installed. Feature names match the backend they enable:
 
 - `vulkan` / `metal` / `cuda` / `rocm` forward to
   `llama-cpp-2/<backend>` (summariser, chat, embeddings, and document VLM), plus
-  `asr-transcribe-cpp/<backend>` (Parakeet and Qwen ASR).
+  `asr-transcribe-cpp/<backend>` (Parakeet, Cohere and Qwen ASR).
 - `cuda` also forwards to `diarizer/cuda`. There is no Vulkan/Metal
   diarization backend, so diarization stays on the ONNX Runtime CPU EP on those
   platforms. No `directml` feature is exposed until diarizer provider selection

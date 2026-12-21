@@ -83,6 +83,7 @@ pub(crate) use diarizer_build::*;
 pub(crate) use drain_loop::*;
 pub(crate) use pause_clock::*;
 pub(crate) use retranscribe::*;
+#[cfg(test)]
 pub(crate) use word_allocation::*;
 
 // ---------------------------------------------------------------------------

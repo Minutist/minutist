@@ -55,6 +55,7 @@ impl AsrBackend for DelayingStubBackend {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         }])
     }
 }
@@ -86,6 +87,7 @@ fn stale_seg(s: u64, e: u64, text: &str) -> Segment {
         confidence: None,
         words: Vec::new(),
         shared_speakers: Vec::new(),
+        asr: None,
     }
 }
 

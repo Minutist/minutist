@@ -1062,6 +1062,7 @@ fn split_segment_by_words(
             confidence: seg.confidence,
             words: words.to_vec(),
             shared_speakers: Vec::new(),
+            asr: seg.asr.clone(),
         };
         (sub, cluster)
     };
@@ -1132,6 +1133,7 @@ fn seconds_to_ms(seconds: f32) -> u64 {
 /// - the inter-segment gap `next.start_ms - cur.end_ms` is `<= gap_threshold_ms`
 ///   (`saturating_sub`, so an abutting/overlapping force-split pair gaps to `0`
 ///   and always folds).
+/// - both segments carry equal `asr` provenance, so a fold never drops one side's ASR attribution;
 ///
 /// Fold mechanics: `text` joins with a single space (an empty side contributes
 /// nothing, so no stray padding); `words` concatenate in order (Qwen segments
@@ -1176,7 +1178,7 @@ pub fn merge_adjacent_speakers(segments: &mut Vec<Segment>, gap_threshold_ms: u6
         let same_speaker =
             matches!((&cur.speaker_id, &next.speaker_id), (Some(a), Some(b)) if a == b);
         let gap = next.start_ms.saturating_sub(cur.end_ms);
-        if same_speaker && gap <= gap_threshold_ms {
+        if same_speaker && cur.asr == next.asr && gap <= gap_threshold_ms {
             // Fold `next` into the running segment.
             let head = cur.text.trim_end();
             let tail = next.text.trim_start();
@@ -1307,6 +1309,7 @@ mod tests {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         }
     }
 
@@ -2088,6 +2091,7 @@ mod tests {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         }
     }
     fn word(start_ms: u64, end_ms: u64, text: &str) -> minutist_common::WordTimestamp {
@@ -2217,6 +2221,75 @@ mod tests {
         assert_eq!(segs[0].shared_speakers, vec!["B".to_string(), "C".to_string()]);
     }
 
+    fn prov(model_id: &str) -> minutist_common::AsrProvenance {
+        minutist_common::AsrProvenance {
+            model_id: model_id.to_string(),
+            user_language: None,
+            routing_language: None,
+            requested_language: None,
+            detected_language: None,
+        }
+    }
+
+    #[test]
+    fn merge_keeps_incompatible_provenance_apart() {
+        // Same speaker and gap, but different ASR models: folding would drop one
+        // side's provenance, so the two segments stay separate.
+        let mut first = seg_sp(0, 1_000, "one", Some("A"));
+        first.asr = Some(prov("cohere_nano"));
+        let mut second = seg_sp(1_000, 2_000, "two", Some("A"));
+        second.asr = Some(prov("qwen"));
+        let mut segs = vec![first, second];
+        merge_adjacent_speakers(&mut segs, 1500);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(
+            segs[0].asr.as_ref().map(|p| p.model_id.as_str()),
+            Some("cohere_nano")
+        );
+        assert_eq!(
+            segs[1].asr.as_ref().map(|p| p.model_id.as_str()),
+            Some("qwen")
+        );
+        assert_eq!(segs[0].speaker_id.as_deref(), Some("A"));
+        assert_eq!(segs[1].speaker_id.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn merge_folds_matching_provenance_and_keeps_it() {
+        let mut segs = vec![
+            seg_sp(0, 1_000, "one", Some("A")),
+            seg_sp(1_000, 2_000, "two", Some("A")),
+        ];
+        for s in &mut segs {
+            s.asr = Some(prov("cohere_nano"));
+        }
+        merge_adjacent_speakers(&mut segs, 1500);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(
+            segs[0].asr.as_ref().map(|p| p.model_id.as_str()),
+            Some("cohere_nano")
+        );
+        assert_eq!(segs[0].speaker_id.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn split_propagates_source_asr_to_every_run() {
+        // Same geometry as `split_three_runs_a_a_b_b_a`: three runs, each must
+        // carry the source segment's provenance.
+        let turns = vec![turn(0.0, 0.2, 0), turn(0.2, 0.4, 1), turn(0.4, 0.5, 0)];
+        let mut seg = seg_words(vec![
+            word(0, 100, "a1"),
+            word(100, 200, "a2"),
+            word(200, 300, "b1"),
+            word(300, 400, "b2"),
+            word(400, 500, "a3"),
+        ]);
+        seg.asr = Some(prov("cohere_full"));
+        let runs = split_segment_by_words(&seg, &turns, &[0, 1]);
+        assert_eq!(runs.len(), 3);
+        assert!(runs.iter().all(|(s, _)| s.asr == seg.asr));
+    }
+
     #[test]
     fn merge_confidence_duration_weighted_mean() {
         // None + None stays None (the only case live backends produce).
@@ -2332,6 +2405,7 @@ mod tests {
             confidence: None,
             words,
             shared_speakers: Vec::new(),
+            asr: None,
         }
     }
 

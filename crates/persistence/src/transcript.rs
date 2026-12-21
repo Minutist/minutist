@@ -150,6 +150,11 @@ impl TranscriptWriter {
         Ok(())
     }
 
+    /// Segments accumulated in the buffer so far, in write order.
+    pub(crate) fn segments(&self) -> &[Segment] {
+        &self.buffer
+    }
+
     // ----- Private helpers -----
 
     /// Serialise `self.buffer` and atomically overwrite `self.path` — the same
@@ -187,6 +192,7 @@ mod tests {
             text: text.to_string(),
             speaker_id: None,
             confidence: None,
+            asr: None,
             words: vec![],
             shared_speakers: Vec::new(),
         }

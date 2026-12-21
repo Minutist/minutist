@@ -44,6 +44,7 @@ impl AsrBackend for StubAsr {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         }])
     }
 }
@@ -71,6 +72,7 @@ fn seg(start_ms: u64, end_ms: u64, label: &str) -> Segment {
         confidence: None,
         words: Vec::new(),
         shared_speakers: Vec::new(),
+        asr: None,
     }
 }
 

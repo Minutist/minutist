@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use minutist_common::{
-    AppError, AppEvent, AppResult, AsrBackend, AudioChunk, AudioFormat, MeetingId, MeetingMeta,
-    Segment,
+    AppError, AppEvent, AppResult, AsrBackend, AsrProvenance, AudioChunk, AudioFormat, MeetingId,
+    MeetingMeta, Segment,
 };
 use model_registry::ModelRegistry;
 use persistence::MeetingWriter;
@@ -220,6 +220,9 @@ pub struct StubAsrBackend {
 }
 
 impl StubAsrBackend {
+    /// Model id stamped into every segment's `asr` provenance.
+    pub const MODEL_ID: &str = "stub-asr";
+
     /// Create a stub that returns `text` in every segment with no artificial delay.
     pub fn new(text: impl Into<String>) -> Self {
         Self {
@@ -250,6 +253,13 @@ impl AsrBackend for StubAsrBackend {
             confidence: None,
             words: vec![],
             shared_speakers: Vec::new(),
+            asr: Some(AsrProvenance {
+                model_id: StubAsrBackend::MODEL_ID.into(),
+                user_language: None,
+                routing_language: None,
+                requested_language: None,
+                detected_language: None,
+            }),
         }])
     }
 }
@@ -310,6 +320,7 @@ impl AsrBackend for FailingAsrBackend {
                 confidence: None,
                 words: vec![],
                 shared_speakers: Vec::new(),
+                asr: None,
             }])
         }
     }
@@ -369,6 +380,7 @@ impl AsrBackend for PanickingAsrBackend {
             confidence: None,
             words: vec![],
             shared_speakers: Vec::new(),
+            asr: None,
         }])
     }
 }

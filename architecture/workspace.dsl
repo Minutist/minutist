@@ -94,10 +94,8 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
                 audioCapture = component "audio-capture" "cpal-backed capture loop. Owns the audio device, sample-rate negotiation, ring buffer. Produces f32 frames at a fixed internal sample rate." "Rust crate: crates/audio-capture"
 
                 vadChunker = component "vad-chunker" "Silero VAD via vad-rs, plus the smoothing wrapper. Converts a frame stream into silence-bounded AudioChunks with start_ms / end_ms." "Rust crate: crates/vad-chunker"
-                asrTranscribeCpp = component "asr-transcribe-cpp" "Production transcribe.cpp ASR implementation for Parakeet TDT v3 and Qwen3-ASR 0.6B / 1.7B single-file GGUFs. Owns ASR model sessions and transcript mapping." "Rust crate: crates/asr-transcribe-cpp"
-                asrParakeet = component "asr-parakeet" "Legacy sherpa-onnx Parakeet TDT v3 implementation, retained until migration phase A5 deletes it. No production orchestrator dependency." "Rust crate: crates/asr-parakeet"
-
-                asrTranscribeCpp = component "asr-transcribe-cpp" "Production transcribe-cpp binding hosting Parakeet TDT v3 (GGUF Q8_0, native word timestamps). Implements AsrBackend; orchestrator resolves model selection, language routing, availability, and placement." "Rust crate: crates/asr-transcribe-cpp"
+                asrTranscribeCpp = component "asr-transcribe-cpp" "Parakeet, Qwen3-ASR and Cohere Transcribe 2. Owns local sessions, optional language routing and transcript provenance." "Rust crate: crates/asr-transcribe-cpp"
+                asrParakeet = component "asr-parakeet" "Legacy sherpa-onnx Parakeet implementation. No production orchestrator dependency." "Rust crate: crates/asr-parakeet"
 
                 diarizer = component "diarizer" "sherpa-onnx integration. Offline SherpaDiarizer (implements Diarizer) is the authoritative post-hoc pass on buffered audio after stop. Additive live OnlineDiarizer labels VAD segments during recording via embedding + a pure online clusterer (orchestrator-wired in Phase B, best-effort, overwritten by the on-stop pass)." "Rust crate: crates/diarizer"
 
@@ -142,7 +140,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
                 tags "Container" "Native"
             }
 
-            transcribeCppNative = container "transcribe.cpp" "Bundled native library hosting the production Parakeet and Qwen ASR GGUF models with CPU and GPU backends." "C++ / Vulkan / Metal / CUDA / ROCm" {
+            transcribeCppNative = container "transcribe.cpp" "Native CPU and GPU inference for Parakeet, Qwen, Cohere and VoxLingua107." "C++ / Vulkan / Metal / CUDA / ROCm" {
                 tags "Container" "Native"
             }
 
@@ -226,7 +224,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         minutist.core.audioCapture -> microphone "Captures audio" "cpal"
         minutist.core.orchestrator -> minutist.core.audioCapture "Starts/stops capture; consumes frames"
         minutist.core.orchestrator -> minutist.core.vadChunker "Feeds frames; consumes AudioChunks"
-        minutist.core.orchestrator -> minutist.core.asrTranscribeCpp "Dispatches chunks via AsrBackend trait (Parakeet and Qwen)"
+        minutist.core.orchestrator -> minutist.core.asrTranscribeCpp "Dispatches speech chunks via AsrBackend"
         minutist.core.orchestrator -> minutist.core.persistence "Streams audio + segments to disk"
         minutist.core.orchestrator -> minutist.core.diarizer "On stop: assigns speakers via Diarizer trait (authoritative); during recording: live per-segment labels via OnlineDiarizer (additive)"
         minutist.core.orchestrator -> minutist.core.ipcBridge "Emits transcript / meter / state events"

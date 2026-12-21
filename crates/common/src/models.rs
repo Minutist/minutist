@@ -149,9 +149,36 @@ impl ModelManifestEntry {
     }
 }
 
+/// Whether the catalogue language list for `purpose` accepts `language`.
+///
+/// Blank and `auto` are never supported: their language is unknown before
+/// transcription.
+pub(crate) fn purpose_supports_language(purpose: ModelPurpose, language: &str) -> bool {
+    let lang = language.trim();
+    !lang.is_empty()
+        && !lang.eq_ignore_ascii_case("auto")
+        && model_for_purpose(purpose)
+            .languages
+            .iter()
+            .any(|candidate| asr_language_code(candidate) == asr_language_code(lang))
+}
+
+/// Whether Cohere Transcribe 2 accepts `code` (ISO code or catalogue name).
+/// Nano and full share one language list.
+pub fn cohere_supports(code: &str) -> bool {
+    purpose_supports_language(ModelPurpose::CohereNano, code)
+}
+
+/// Whether Qwen3-ASR 1.7B accepts `code` (ISO code or catalogue name).
+pub fn qwen_supports(code: &str) -> bool {
+    purpose_supports_language(ModelPurpose::Qwen17b, code)
+}
+
 #[cfg(test)]
 mod language_tests {
-    use super::asr_language_code;
+    use super::{asr_language_code, cohere_supports, model_for_purpose, qwen_supports};
+    use crate::ModelPurpose;
+
     #[test]
     fn explicit_language_names_and_codes_are_normalised_without_losing_unknowns() {
         assert_eq!(asr_language_code(" English "), Some("en"));
@@ -161,5 +188,23 @@ mod language_tests {
         assert_eq!(asr_language_code("unsupported"), Some("unsupported"));
         assert_eq!(asr_language_code(" AUTO "), None);
         assert_eq!(asr_language_code(" "), None);
+    }
+
+    #[test]
+    fn blank_and_auto_are_never_supported_by_cohere_or_qwen() {
+        for language in ["", " ", "auto", " AUTO "] {
+            assert!(!cohere_supports(language));
+            assert!(!qwen_supports(language));
+        }
+    }
+
+    #[test]
+    fn catalogued_languages_are_supported_by_their_own_model() {
+        for language in &model_for_purpose(ModelPurpose::CohereNano).languages {
+            assert!(cohere_supports(language), "{language} should be Cohere");
+        }
+        for language in &model_for_purpose(ModelPurpose::Qwen17b).languages {
+            assert!(qwen_supports(language), "{language} should be Qwen 1.7B");
+        }
     }
 }

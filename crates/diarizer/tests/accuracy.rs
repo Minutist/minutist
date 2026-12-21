@@ -91,6 +91,7 @@ fn build_segments(total_ms: u64) -> (Vec<Segment>, Vec<&'static str>) {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         });
         truth.push(label);
         start = end;
@@ -197,6 +198,7 @@ fn single_speaker_control_one_label() {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         });
         start += SEGMENT_MS;
     }

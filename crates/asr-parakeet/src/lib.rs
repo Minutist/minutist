@@ -34,7 +34,7 @@ use std::ffi::{CStr, CString};
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use minutist_common::{AppError, AppResult, AudioChunk, Segment, WordTimestamp};
+use minutist_common::{AppError, AppResult, AsrProvenance, AudioChunk, Segment, WordTimestamp};
 use sherpa_rs::sherpa_rs_sys as sys;
 
 /// Sample rate Parakeet (and our pipeline) operates at; sherpa does not resample.
@@ -367,6 +367,13 @@ impl minutist_common::AsrBackend for ParakeetBackend {
             text,
             speaker_id: None,
             confidence: None,
+            asr: Some(AsrProvenance {
+                model_id: MODEL_ID.into(),
+                user_language: None,
+                routing_language: None,
+                requested_language: None,
+                detected_language: None,
+            }),
             words,
             shared_speakers: Vec::new(),
         }])

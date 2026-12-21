@@ -105,6 +105,154 @@ fn asr_model_availability_falls_back_only_in_auto_mode() {
     );
 }
 
+#[test]
+fn asr_config_forced_cohere_never_falls_back() {
+    let config = resolve_asr_config(
+        "English",
+        AsrModelSelection::CohereNano,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(config.engine, AsrEngine::CohereNano);
+    assert_eq!(config.route, AsrRoute::Direct);
+    assert!(!config.allow_fallback);
+    assert_eq!(
+        select_available_asr_engine(config.engine, config.allow_fallback, |_| false),
+        None
+    );
+}
+
+#[test]
+fn asr_config_forced_cohere_rejects_unsupported_language() {
+    let config = resolve_asr_config(
+        "xx",
+        AsrModelSelection::CohereFull,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(config.engine, AsrEngine::CohereFull);
+    assert_eq!(config.route, AsrRoute::Rejected);
+}
+
+#[test]
+fn asr_config_routed_auto_identifies_between_models() {
+    let config = resolve_asr_config(
+        "Auto",
+        AsrModelSelection::RoutedFull,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(config.engine, AsrEngine::CohereFull);
+    assert_eq!(config.route, AsrRoute::Identify);
+    assert!(!config.allow_fallback);
+}
+
+#[test]
+fn asr_config_routed_manual_language_bypasses_identification() {
+    let config = resolve_asr_config(
+        "English",
+        AsrModelSelection::RoutedNano,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(config.engine, AsrEngine::CohereNano);
+    assert_eq!(config.route, AsrRoute::Direct);
+}
+
+#[test]
+fn asr_config_routed_unsupported_language_is_rejected() {
+    let config = resolve_asr_config(
+        "xx",
+        AsrModelSelection::RoutedNano,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(config.route, AsrRoute::Rejected);
+}
+
+#[test]
+fn asr_config_cohere_placement_follows_gpu_setting() {
+    let off = resolve_asr_config(
+        "English",
+        AsrModelSelection::CohereNano,
+        GpuAcceleration::Off,
+        true,
+        GpuPlan {
+            asr_gpu: true,
+            ..cpu_plan()
+        },
+    );
+    assert!(matches!(
+        off.backend_for(off.engine),
+        asr_transcribe_cpp::Backend::Cpu
+    ));
+
+    let on = resolve_asr_config(
+        "English",
+        AsrModelSelection::CohereNano,
+        GpuAcceleration::On,
+        false,
+        cpu_plan(),
+    );
+    assert!(matches!(
+        on.backend_for(on.engine),
+        asr_transcribe_cpp::Backend::Auto
+    ));
+
+    let auto_without_gpu = resolve_asr_config(
+        "English",
+        AsrModelSelection::CohereNano,
+        GpuAcceleration::Auto,
+        true,
+        cpu_plan(),
+    );
+    assert!(matches!(
+        auto_without_gpu.backend_for(auto_without_gpu.engine),
+        asr_transcribe_cpp::Backend::Cpu
+    ));
+}
+
+/// Routed Auto with no models installed must resolve offline: the registry is
+/// empty, so init returns `Ok(None)` (the one-time actionable error path)
+/// instead of attempting a download or failing with a raw model error.
+#[test]
+fn routed_missing_models_resolve_offline_without_downloading() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (event_tx, _event_rx) = broadcast::channel::<AppEvent>(16);
+    let registry =
+        ModelRegistry::new(tmp.path().to_path_buf(), Vec::new(), event_tx).expect("registry");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    for language in ["English", "Auto"] {
+        let config = resolve_asr_config(
+            language,
+            AsrModelSelection::RoutedFull,
+            GpuAcceleration::Off,
+            false,
+            cpu_plan(),
+        );
+        let backend = runtime
+            .block_on(init_asr_backend(&registry, config.clone()))
+            .expect("missing routed models are not an init error");
+        assert!(
+            backend.is_none(),
+            "no backend without installed models ({language})"
+        );
+        assert!(
+            missing_model_context(&config).contains("download"),
+            "missing-model context must tell the user what to do"
+        );
+    }
+}
+
 // -----------------------------------------------------------------------
 // re_transcribe_fraction — the determinate progress mapping (pure, T4(a))
 // -----------------------------------------------------------------------
@@ -262,16 +410,31 @@ fn accumulator_flush_triggers_on_latency() {
 // Test 5: proportional word allocation
 // -----------------------------------------------------------------------
 
-/// `emit_segments_proportional` must produce N segments matching the VAD
-/// segment count, and the total word count across all segments must equal
-/// the word count of the input text.
+/// Untimed ASR output: one `Segment` with no word timestamps spanning the VAD
+/// bounds, so `allocate_asr_segments` takes its proportional-by-duration path.
+fn untimed_asr_chunk(text: &str, vad: &[(u64, u64)]) -> Vec<Segment> {
+    vec![Segment {
+        start_ms: vad.first().map_or(0, |v| v.0),
+        end_ms: vad.last().map_or(0, |v| v.1),
+        text: text.to_owned(),
+        speaker_id: None,
+        confidence: None,
+        words: Vec::new(),
+        shared_speakers: Vec::new(),
+        asr: None,
+    }]
+}
+
+/// Untimed allocation must produce N segments matching the VAD segment count,
+/// and the total word count across all segments must equal the input text's.
 #[test]
 fn proportional_allocation_matches_vad_count_and_total_words() {
     let vad_segments = vec![(0u64, 1000u64), (1000, 3000), (3000, 4000)];
     let text = "alpha beta gamma delta epsilon zeta";
     let word_count = text.split_whitespace().count(); // 6
 
-    let segments = emit_segments_proportional(text, &vad_segments, &[None, None, None]);
+    let chunk = untimed_asr_chunk(text, &vad_segments);
+    let segments = allocate_asr_segments(chunk, &vad_segments, &[None, None, None]);
 
     assert_eq!(
         segments.len(),
@@ -293,14 +456,22 @@ fn proportional_allocation_matches_vad_count_and_total_words() {
 // Test 6: empty text still produces one Segment per VAD segment
 // -----------------------------------------------------------------------
 
-/// When the ASR produces empty text, `emit_segments_proportional` must
-/// still return one `Segment` per VAD segment (timestamps preserved).
+/// When the ASR produces empty text, allocation must still return one `Segment`
+/// per VAD segment (timestamps preserved).
 #[test]
 fn proportional_allocation_empty_text_preserves_segment_count() {
     let vad_segments = vec![(0u64, 1000u64), (1000, 2000)];
-    let segments = emit_segments_proportional("", &vad_segments, &[None, None]);
+    let chunk = untimed_asr_chunk("", &vad_segments);
+    let segments = allocate_asr_segments(chunk, &vad_segments, &[None, None]);
     assert_eq!(segments.len(), 2);
     assert!(segments.iter().all(|s| s.text.is_empty()));
+}
+
+/// No VAD segments means no output segments, whatever the ASR text.
+#[test]
+fn allocation_empty_vad_yields_no_segments() {
+    let chunk = untimed_asr_chunk("alpha beta", &[]);
+    assert!(allocate_asr_segments(chunk, &[], &[]).is_empty());
 }
 
 // -----------------------------------------------------------------------
@@ -319,7 +490,8 @@ fn proportional_allocation_carries_live_labels_positionally() {
         Some("B".to_string()),
         Some("A".to_string()),
     ];
-    let segments = emit_segments_proportional("alpha beta gamma delta", &vad_segments, &labels);
+    let chunk = untimed_asr_chunk("alpha beta gamma delta", &vad_segments);
+    let segments = allocate_asr_segments(chunk, &vad_segments, &labels);
     assert_eq!(segments.len(), 3);
     assert_eq!(segments[0].speaker_id.as_deref(), Some("A"));
     assert_eq!(segments[1].speaker_id.as_deref(), Some("B"));
@@ -331,7 +503,8 @@ fn proportional_allocation_carries_live_labels_positionally() {
 #[test]
 fn proportional_allocation_all_none_labels_yields_all_none() {
     let vad_segments = vec![(0u64, 1000u64), (1000, 2000)];
-    let segments = emit_segments_proportional("alpha beta", &vad_segments, &[None, None]);
+    let chunk = untimed_asr_chunk("alpha beta", &vad_segments);
+    let segments = allocate_asr_segments(chunk, &vad_segments, &[None, None]);
     assert_eq!(segments.len(), 2);
     assert!(segments.iter().all(|s| s.speaker_id.is_none()));
 }
@@ -343,7 +516,8 @@ fn proportional_allocation_short_labels_yields_none_tail_no_panic() {
     let vad_segments = vec![(0u64, 1000u64), (1000, 2000), (2000, 3000)];
     // Only one label supplied for three segments.
     let labels = vec![Some("A".to_string())];
-    let segments = emit_segments_proportional("a b c", &vad_segments, &labels);
+    let chunk = untimed_asr_chunk("a b c", &vad_segments);
+    let segments = allocate_asr_segments(chunk, &vad_segments, &labels);
     assert_eq!(segments.len(), 3);
     assert_eq!(segments[0].speaker_id.as_deref(), Some("A"));
     assert_eq!(segments[1].speaker_id, None);
@@ -355,7 +529,8 @@ fn proportional_allocation_short_labels_yields_none_tail_no_panic() {
 fn proportional_allocation_mixed_labels_preserved() {
     let vad_segments = vec![(0u64, 1000u64), (1000, 2000), (2000, 3000)];
     let labels = vec![Some("A".to_string()), None, Some("B".to_string())];
-    let segments = emit_segments_proportional("x y z", &vad_segments, &labels);
+    let chunk = untimed_asr_chunk("x y z", &vad_segments);
+    let segments = allocate_asr_segments(chunk, &vad_segments, &labels);
     assert_eq!(segments[0].speaker_id.as_deref(), Some("A"));
     assert_eq!(segments[1].speaker_id, None);
     assert_eq!(segments[2].speaker_id.as_deref(), Some("B"));

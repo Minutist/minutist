@@ -115,6 +115,7 @@ fn write_synthetic_meeting(root: &Path, title: &str, first_text: &str) -> Meetin
         confidence: None,
         words: Vec::new(),
         shared_speakers: Vec::new(),
+        asr: None,
     }];
     std::fs::write(
         folder.join("transcript.json"),
@@ -444,6 +445,12 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
         rewritten.iter().any(|s| !s.text.trim().is_empty()),
         "rewritten transcript must carry real text"
     );
+    assert!(
+        rewritten
+            .iter()
+            .all(|s| s.asr.as_ref().is_some_and(|a| !a.model_id.is_empty())),
+        "re_transcribe must persist ASR provenance on every segment"
+    );
 
     // At least one TranscriptSegment event must have been emitted by re_transcribe.
     let mut got_retranscribe_event = false;
@@ -549,6 +556,12 @@ async fn re_transcribe_with_stub_backend_rewrites_transcript_over_fixture() {
         rewritten.iter().any(|s| s.text.contains("stub")),
         "rewritten transcript must carry the stub text; got: {rewritten:?}"
     );
+    assert!(
+        rewritten
+            .iter()
+            .all(|s| s.asr.as_ref().map(|a| a.model_id.as_str()) == Some(StubAsrBackend::MODEL_ID)),
+        "re_transcribe_with_backend must persist the backend's ASR provenance"
+    );
 
     // 2. At least one TranscriptSegment event for this meeting was emitted.
     let mut got_event = false;
@@ -633,6 +646,12 @@ async fn transcribe_pcm_window_returns_segments_without_rewriting_transcript() {
     assert!(
         segments.iter().all(|s| s.text.contains("relisten")),
         "returned segments must carry the stub text; got: {segments:?}"
+    );
+    assert!(
+        segments
+            .iter()
+            .all(|s| s.asr.as_ref().map(|a| a.model_id.as_str()) == Some(StubAsrBackend::MODEL_ID)),
+        "returned window segments must carry the backend's ASR provenance; got: {segments:?}"
     );
     // The returned segments sit on the requested window (the chunk start was
     // 200 ms), proving the timestamps are mapped onto the meeting timeline.

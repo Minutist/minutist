@@ -3,14 +3,30 @@
 use super::drain_loop::*;
 use super::*;
 
-use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig, QwenBackend, QwenConfig};
+use asr_transcribe_cpp::{
+    Backend, ParakeetBackend, ParakeetConfig, QwenBackend, QwenConfig, RoutingConfig,
+    SpeechBackend, SpeechConfig,
+};
+
+/// How a resolved selection reaches its backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsrRoute {
+    /// Load the engine alone.
+    Direct,
+    /// Routed Auto without a manual language: Cohere primary, switching to
+    /// Qwen 1.7B or VoxLingua107 identification at speech boundaries.
+    Identify,
+    /// Explicit language that the selected model family cannot transcribe.
+    Rejected,
+}
 
 /// Fully resolved ASR configuration shared by every live and offline entry
 /// point. `Auto` alone may fall back to another available model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedAsrConfig {
     pub(crate) engine: AsrEngine,
-    qwen_backend: Backend,
+    pub(crate) route: AsrRoute,
+    large_backend: Backend,
     parakeet_backend: Backend,
     pub(crate) allow_fallback: bool,
     pub(crate) language: Option<String>,
@@ -20,14 +36,26 @@ impl ResolvedAsrConfig {
     pub(crate) fn backend_for(&self, engine: AsrEngine) -> Backend {
         match engine {
             AsrEngine::ParakeetEuV3 => self.parakeet_backend.clone(),
-            AsrEngine::Qwen06B | AsrEngine::Qwen17B => self.qwen_backend.clone(),
+            AsrEngine::Qwen06B
+            | AsrEngine::Qwen17B
+            | AsrEngine::CohereNano
+            | AsrEngine::CohereFull => self.large_backend.clone(),
         }
     }
 }
 
-/// Resolve model selection and execution placement. GPU availability changes
-/// placement only; in `Auto`, it never changes a supported-language route from
-/// Parakeet to Qwen.
+fn placement(gpu: GpuAcceleration, available: bool) -> Backend {
+    match gpu {
+        GpuAcceleration::Off => Backend::Cpu,
+        GpuAcceleration::On => Backend::Auto,
+        GpuAcceleration::Auto if available => Backend::Auto,
+        GpuAcceleration::Auto => Backend::Cpu,
+    }
+}
+
+/// Resolve model selection and execution placement. Engine choice comes from
+/// the shared `asr_engine_for_selection`; GPU availability changes placement
+/// only, never the engine.
 pub(crate) fn resolve_asr_config(
     transcription_language: &str,
     model_selection: AsrModelSelection,
@@ -40,28 +68,45 @@ pub(crate) fn resolve_asr_config(
         model_selection,
         gpu_plan.effective_prefer_large,
     );
-    let qwen_backend = match gpu_acceleration {
-        GpuAcceleration::Off => Backend::Cpu,
-        GpuAcceleration::On => Backend::Auto,
-        GpuAcceleration::Auto if gpu_plan.asr_gpu => Backend::Auto,
-        GpuAcceleration::Auto => Backend::Cpu,
-    };
-    let parakeet_backend = match gpu_acceleration {
-        GpuAcceleration::Off => Backend::Cpu,
-        GpuAcceleration::On => Backend::Auto,
-        GpuAcceleration::Auto if gpu_detected => Backend::Auto,
-        GpuAcceleration::Auto => Backend::Cpu,
+    let language = minutist_common::asr_language_code(transcription_language).map(str::to_owned);
+    let routed = matches!(
+        model_selection,
+        AsrModelSelection::RoutedNano | AsrModelSelection::RoutedFull
+    );
+    let route = match &language {
+        None if routed => AsrRoute::Identify,
+        Some(code)
+            if matches!(engine, AsrEngine::CohereNano | AsrEngine::CohereFull)
+                && !minutist_common::cohere_supports(code) =>
+        {
+            AsrRoute::Rejected
+        }
+        _ => AsrRoute::Direct,
     };
 
     ResolvedAsrConfig {
         engine,
-        qwen_backend,
-        parakeet_backend,
-        language: minutist_common::asr_language_code(transcription_language).map(str::to_owned),
+        route,
+        large_backend: placement(gpu_acceleration, gpu_plan.asr_gpu),
+        parakeet_backend: placement(gpu_acceleration, gpu_detected),
+        language,
         allow_fallback: model_selection == AsrModelSelection::Auto,
     }
 }
 
+/// Actionable text for the worker's one-time "model unavailable" error.
+pub(crate) fn missing_model_context(config: &ResolvedAsrConfig) -> &'static str {
+    match config.route {
+        AsrRoute::Identify => {
+            "routed Auto needs the selected Cohere model, Qwen 1.7B and VoxLingua107 downloaded; download them or choose a manual language"
+        }
+        AsrRoute::Rejected => {
+            "selected ASR model does not support the chosen language; pick a supported language or another model"
+        }
+        _ if config.allow_fallback => "no permitted Auto ASR model is downloaded",
+        _ => "selected ASR model is not downloaded",
+    }
+}
 /// The ASR worker runs as a dedicated `spawn_blocking` task. It drains
 /// `FlushPayload`s from the flush queue, transcribes each with transcribe.cpp,
 /// emits `AppEvent::TranscriptSegment` events, and sends transcript segments
@@ -210,11 +255,7 @@ pub(super) fn run_asr_worker(
                             if !unavailable_error_emitted {
                                 let error = AppError::ModelLoad {
                                     model_id: engine_model(asr_config.engine).id.0.as_str().into(),
-                                    context: if asr_config.allow_fallback {
-                                        "no permitted Auto ASR model is downloaded".into()
-                                    } else {
-                                        "selected ASR model is not downloaded".into()
-                                    },
+                                    context: missing_model_context(&asr_config).into(),
                                 };
                                 tracing::warn!(
                                     target: "orchestrator",
@@ -300,6 +341,8 @@ pub(crate) fn engine_model(engine: AsrEngine) -> &'static minutist_common::Model
         AsrEngine::ParakeetEuV3 => ModelPurpose::ParakeetTdtV3,
         AsrEngine::Qwen06B => ModelPurpose::Qwen06b,
         AsrEngine::Qwen17B => ModelPurpose::Qwen17b,
+        AsrEngine::CohereNano => ModelPurpose::CohereNano,
+        AsrEngine::CohereFull => ModelPurpose::CohereFull,
     })
 }
 
@@ -329,20 +372,18 @@ pub(crate) fn select_available_asr_engine(
 
 /// Lazily initialise the ASR backend selected at recording start.
 ///
-/// A missing model falls back only for `Auto`; an explicit selection returns
-/// `Ok(None)` so the caller uses the normal selected-model download/error path.
+/// Model resolution is offline: a model counts only when the registry reports
+/// it `Available`, and its weights are read from that local directory. Missing
+/// models return `Ok(None)` so the caller emits the one-time actionable error.
 pub(super) async fn init_asr_backend(
     model_registry: &ModelRegistry,
     asr_config: ResolvedAsrConfig,
 ) -> AppResult<Option<Box<dyn AsrBackend + Send>>> {
-    let is_available = |id: &ModelId| -> bool {
-        model_registry
-            .list_models()
-            .into_iter()
-            .find(|status| &status.id == id)
-            .map(|status| matches!(status.status, ModelStatusState::Available { .. }))
-            .unwrap_or(false)
-    };
+    if asr_config.route == AsrRoute::Rejected {
+        return Ok(None);
+    }
+
+    let is_available = |id: &ModelId| -> bool { local_weights_dir(model_registry, id).is_some() };
 
     let engine = match select_available_asr_engine(
         asr_config.engine,
@@ -364,6 +405,15 @@ pub(super) async fn init_asr_backend(
             return Ok(None);
         }
     };
+    if asr_config.route == AsrRoute::Identify
+        && !(is_available(&engine_model(AsrEngine::Qwen17B).id) && is_available(&lid_model().id))
+    {
+        tracing::debug!(
+            target: "orchestrator",
+            "routed Auto needs Qwen 1.7B and VoxLingua107 downloaded; skipping flush"
+        );
+        return Ok(None);
+    }
     if engine != asr_config.engine {
         tracing::warn!(
             target: "orchestrator",
@@ -373,12 +423,88 @@ pub(super) async fn init_asr_backend(
         );
     }
     let model_id = engine_model(engine).id.clone();
+    let model_path = local_weights(model_registry, &model_id)?;
 
-    let model_dir = model_registry.ensure(&model_id).await.map_err(|error| {
-        tracing::warn!(target: "orchestrator", "model ensure failed: {error}");
-        error
-    })?;
-    let entry = model_registry.model_entry(&model_id)?;
+    let backend: Box<dyn AsrBackend + Send> = if asr_config.route == AsrRoute::Identify {
+        let qwen_id = engine_model(AsrEngine::Qwen17B).id.clone();
+        let lid_id = lid_model().id.clone();
+        let qwen_path = local_weights(model_registry, &qwen_id)?;
+        let lid_path = local_weights(model_registry, &lid_id)?;
+        Box::new(SpeechBackend::new(SpeechConfig {
+            model_path,
+            model_id: model_id.0.clone(),
+            backend: asr_config.backend_for(engine),
+            language: None,
+            routing: Some(RoutingConfig {
+                lid_path,
+                qwen_path,
+                qwen_id: qwen_id.0.clone(),
+                qwen_backend: asr_config.backend_for(AsrEngine::Qwen17B),
+            }),
+        })?)
+    } else {
+        match engine {
+            AsrEngine::ParakeetEuV3 => {
+                let mut config = ParakeetConfig::new(model_path);
+                config.backend = asr_config.backend_for(engine);
+                config.user_language = asr_config.language.clone();
+                Box::new(ParakeetBackend::new(config)?)
+            }
+            AsrEngine::CohereNano | AsrEngine::CohereFull => {
+                Box::new(SpeechBackend::new(SpeechConfig {
+                    model_path,
+                    model_id: model_id.0.clone(),
+                    backend: asr_config.backend_for(engine),
+                    language: asr_config.language.clone(),
+                    routing: None,
+                })?)
+            }
+            AsrEngine::Qwen06B | AsrEngine::Qwen17B => {
+                let mut config = QwenConfig::new(model_path, model_id.0.clone());
+                config.backend = asr_config.backend_for(engine);
+                config.language = asr_config.language.clone();
+                Box::new(QwenBackend::new(config)?)
+            }
+        }
+    };
+    tracing::info!(
+        target: "orchestrator",
+        model = model_id.0.as_str(),
+        route = ?asr_config.route,
+        "ASR backend initialised"
+    );
+    Ok(Some(backend))
+}
+
+/// Resolve the VoxLingua107 language-identification model used by routed Auto.
+fn lid_model() -> &'static minutist_common::ModelManifestEntry {
+    minutist_common::model_for_purpose(minutist_common::ModelPurpose::Voxlingua107)
+}
+
+/// Weights path for an installed model, read from the registry's local status.
+/// Returns `None` unless the model is `Available`; never downloads.
+fn local_weights_dir(
+    model_registry: &ModelRegistry,
+    model_id: &ModelId,
+) -> Option<std::path::PathBuf> {
+    match model_registry.get_status(model_id).ok()?.status {
+        ModelStatusState::Available { local_dir } => Some(std::path::PathBuf::from(local_dir)),
+        _ => None,
+    }
+}
+
+/// Resolve an installed model's weights file. Callers must confirm availability
+/// first; a model that is not installed is never fetched here.
+fn local_weights(
+    model_registry: &ModelRegistry,
+    model_id: &ModelId,
+) -> AppResult<std::path::PathBuf> {
+    let model_dir =
+        local_weights_dir(model_registry, model_id).ok_or_else(|| AppError::ModelLoad {
+            model_id: model_id.0.clone(),
+            context: "model is not downloaded".into(),
+        })?;
+    let entry = model_registry.model_entry(model_id)?;
     if entry.runtime.as_ref().map(|runtime| runtime.format)
         != Some(minutist_common::ModelFormat::TranscribeGguf)
     {
@@ -387,34 +513,7 @@ pub(super) async fn init_asr_backend(
             context: "ASR requires declared transcribe_gguf runtime".into(),
         });
     }
-    let model_path = entry.weights_path(&model_dir)?;
-    let backend = asr_config.backend_for(engine);
-
-    match engine {
-        AsrEngine::ParakeetEuV3 => {
-            let mut config = ParakeetConfig::new(model_path);
-            config.backend = backend;
-            let backend = ParakeetBackend::new(config)?;
-            tracing::info!(
-                target: "orchestrator",
-                "Parakeet ASR initialised from {}",
-                model_dir.display()
-            );
-            Ok(Some(Box::new(backend)))
-        }
-        AsrEngine::Qwen06B | AsrEngine::Qwen17B => {
-            let mut config = QwenConfig::new(model_path, model_id.0.clone());
-            config.backend = backend;
-            config.language = asr_config.language;
-            let backend = QwenBackend::new(config)?;
-            tracing::info!(
-                target: "orchestrator",
-                "Qwen ASR initialised through transcribe.cpp from {}",
-                model_dir.display()
-            );
-            Ok(Some(Box::new(backend)))
-        }
-    }
+    entry.weights_path(&model_dir)
 }
 
 /// Process one flush payload with the provided ASR backend.
@@ -444,19 +543,13 @@ pub(super) fn process_flush_with_backend(
         }
     };
 
-    // Combine all returned segment text into one string for proportional split.
-    let combined_text: String = chunk_segments
-        .iter()
-        .map(|s| s.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    // Re-split proportionally across the VAD sub-segments. Each emitted
-    // sub-Segment inherits the live speaker label of its originating VAD
-    // segment (Phase B) — the proportional re-split preserves one output
-    // Segment per input vad_segment in order, so the 1:1 label mapping holds.
-    let sub_segments =
-        emit_segments_proportional(&combined_text, &payload.vad_segments, &payload.speaker_ids);
+    // Each emitted sub-Segment inherits the live speaker label of its
+    // originating VAD segment; the allocation keeps one output per VAD segment.
+    let sub_segments = super::word_allocation::allocate_asr_segments(
+        chunk_segments,
+        &payload.vad_segments,
+        &payload.speaker_ids,
+    );
 
     for seg in sub_segments {
         // Emit broadcast event.
@@ -609,7 +702,8 @@ pub(super) fn finalise_on_stop(
     // Drain any remaining transcript write commands.
     drain_writer_commands(writer_cmd_rx, &mut writer);
 
-    let unboxed = *meta;
+    let mut unboxed = *meta;
+    unboxed.asr_model = crate::transcript_asr_model(writer.transcript_segments());
     let result = writer.finalise(unboxed.clone()).map(|_| unboxed);
     let _ = reply.send(result);
     tracing::info!(target: "orchestrator", "runner: exiting cleanly");

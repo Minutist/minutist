@@ -54,6 +54,7 @@ fn seg(start_ms: u64, end_ms: u64) -> Segment {
         confidence: None,
         words: Vec::new(),
         shared_speakers: Vec::new(),
+        asr: None,
     }
 }
 

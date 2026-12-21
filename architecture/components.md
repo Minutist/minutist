@@ -211,19 +211,14 @@ only until A5 deletes it; production orchestrator code no longer depends on it.
 
 `transcribe-cpp` binding hosting NVIDIA Parakeet TDT 0.6B v3 (GGUF Q8_0, the
 European-language engine with native word-level timestamps) and Qwen3-ASR 0.6B
-and 1.7B (single-file GGUFs, broad-language auto-detect). It provides both
-production `AsrBackend` implementations.
+and 1.7B (single-file GGUFs, broad-language auto-detect). Opt-in Cohere Transcribe 2 Nano and full use verbatim output with native word timing. Language routing pairs either size with Qwen 1.7B and VoxLingua107. Existing Auto settings retain their original selection policy.
 
 **Owns:** each model/session lifecycle, mapping
 `transcribe_cpp::result::{Transcript, Segment, Word}` to
-`common::{Segment, WordTimestamp}`, and native Parakeet word timestamps. The
-backend holds one `transcribe_cpp::Session` for its lifetime rather than
-reconstructing one per call.
+`common::{Segment, WordTimestamp}`, and per-segment ASR provenance. A session is reused until the engine changes. Only the recogniser's returned language is a detected language. User choice, routing evidence and requested language stay separate through persistence and display.
 
 **Boundary:** the orchestrator resolves model availability and `Backend` placement
-before constructing the config. The crate receives a resolved GGUF path and CPU
-or automatic backend request; it does not inspect settings, probe hardware, or
-choose a fallback model.
+before constructing the config. The crate receives resolved local GGUF paths and placement, never settings or a downloader. A routed selection can switch only between the requested Cohere size and Qwen 1.7B at speech boundaries. A manual language bypasses identification. A forced engine cannot switch.
 
 **Native runtime:** Windows builds link transcribe.cpp/GGML as shared DLLs,
 separate from the statically linked llama.cpp text-inference runtime. Portable

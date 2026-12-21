@@ -62,6 +62,7 @@ fn seg_s(text: String) -> minutist_common::Segment {
         confidence: None,
         words: Vec::new(),
         shared_speakers: Vec::new(),
+        asr: None,
     }
 }
 

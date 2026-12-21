@@ -272,13 +272,8 @@ fn transcribe_one_flush(
 
     let chunk_segments = backend.transcribe_chunk(&chunk)?;
 
-    let combined_text: String = chunk_segments
-        .iter()
-        .map(|s| s.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-
-    let sub_segments = emit_segments_proportional(&combined_text, &vad_segments, &speaker_ids);
+    let sub_segments =
+        super::word_allocation::allocate_asr_segments(chunk_segments, &vad_segments, &speaker_ids);
 
     for seg in sub_segments {
         let _ = event_tx.send(AppEvent::TranscriptSegment {

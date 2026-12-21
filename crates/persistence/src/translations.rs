@@ -245,6 +245,7 @@ mod tests {
             text: "Hello world".to_string(),
             speaker_id: None,
             confidence: None,
+            asr: None,
             words: vec![],
             shared_speakers: Vec::new(),
         }];

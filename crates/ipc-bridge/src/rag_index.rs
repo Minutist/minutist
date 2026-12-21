@@ -334,6 +334,7 @@ mod tests {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         }
     }
 

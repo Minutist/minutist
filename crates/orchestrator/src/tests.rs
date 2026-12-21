@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use audio_capture::test_source::DummyAudioSource;
-use minutist_common::{AppError, AppEvent, RecordingState};
+use minutist_common::{AppError, AppEvent, AsrProvenance, RecordingState};
 use tempfile::TempDir;
 
 use crate::test_support::test_orchestrator;
@@ -536,6 +536,7 @@ mod diarization {
     use diarizer::{DiarizerConfig, SpeakerTurn};
     use minutist_common::{
         AppResult, AsrBackend, AudioChunk, AudioFormat, MeetingId, MeetingMeta, Segment,
+        WordTimestamp,
     };
     use persistence::{MeetingIndex, MeetingWriter};
 
@@ -561,6 +562,13 @@ mod diarization {
                 confidence: None,
                 words: Vec::new(),
                 shared_speakers: Vec::new(),
+                asr: Some(AsrProvenance {
+                    model_id: "recording-stub".into(),
+                    user_language: None,
+                    routing_language: None,
+                    requested_language: None,
+                    detected_language: None,
+                }),
             }])
         }
     }
@@ -643,6 +651,7 @@ mod diarization {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         }
     }
 
@@ -846,6 +855,13 @@ mod diarization {
         assert!(after[1].shared_speakers.is_empty());
         assert!(after[0].text.starts_with("reasr["));
         assert!(after[1].text.starts_with("reasr["));
+        // Re-ASR'd sub-clips carry the backend's provenance into the transcript.
+        for sub in &after[..2] {
+            assert_eq!(
+                sub.asr.as_ref().map(|a| a.model_id.as_str()),
+                Some("recording-stub")
+            );
+        }
 
         // Two re-ASR passes, one per split sub-clip (the solo-B row is untouched).
         assert_eq!(chunks.lock().unwrap().len(), 2);
@@ -861,6 +877,137 @@ mod diarization {
         );
 
         assert_eq!(meta_speaker_count(&meeting_dir), 2);
+    }
+
+    /// Returns two segments per chunk, split at the chunk midpoint. Each carries its
+    /// own provenance and one word on the chunk's INCLUDING clock, so a split test can
+    /// check each output keeps its own text, model and word times.
+    struct TwoSegmentStubBackend;
+
+    impl AsrBackend for TwoSegmentStubBackend {
+        fn transcribe_chunk(&mut self, chunk: &AudioChunk) -> AppResult<Vec<Segment>> {
+            let (s, e) = (chunk.start_ms, chunk.end_ms);
+            let m = (s + e) / 2;
+            let provenance = |model: &str| {
+                Some(AsrProvenance {
+                    model_id: model.into(),
+                    user_language: None,
+                    routing_language: None,
+                    requested_language: None,
+                    detected_language: None,
+                })
+            };
+            Ok(vec![
+                Segment {
+                    start_ms: s,
+                    end_ms: m,
+                    text: format!("first[{s}-{m}]"),
+                    speaker_id: None,
+                    confidence: None,
+                    words: vec![WordTimestamp {
+                        start_ms: s,
+                        end_ms: m,
+                        text: "first".into(),
+                    }],
+                    shared_speakers: Vec::new(),
+                    asr: provenance("model-first"),
+                },
+                Segment {
+                    start_ms: m,
+                    end_ms: e,
+                    text: format!("second[{m}-{e}]"),
+                    speaker_id: None,
+                    confidence: None,
+                    words: vec![WordTimestamp {
+                        start_ms: m,
+                        end_ms: e,
+                        text: "second".into(),
+                    }],
+                    shared_speakers: Vec::new(),
+                    asr: provenance("model-second"),
+                },
+            ])
+        }
+    }
+
+    /// Each re-ASR segment of a split sub-clip becomes its own row: its text, its
+    /// provenance and its word times stay together, and every row keeps the
+    /// sub-clip's speaker. Rows are never stamped from the first segment.
+    #[tokio::test]
+    async fn rediarize_split_attributes_each_reasr_segment_to_its_own_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let orch = test_orchestrator(root.clone());
+
+        let samples = two_speaker_pcm(2_000, 6_000);
+        let segs = vec![
+            qwen_seg(0, 4_000, "alpha beta"),
+            qwen_seg(5_600, 6_000, "tail"),
+        ];
+        let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
+        let meeting_dir = root.join(meeting_id.0.to_string());
+        let turns = vec![
+            SpeakerTurn {
+                start_ms: 0,
+                end_ms: 2_000,
+                cluster: 5,
+            },
+            SpeakerTurn {
+                start_ms: 2_000,
+                end_ms: 6_000,
+                cluster: 9,
+            },
+        ];
+
+        let index = MeetingIndex::open(":memory:").await.expect("open index");
+        index.rebuild_from_disk(&root).await.expect("seed index");
+
+        let backend = Box::new(TwoSegmentStubBackend);
+        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
+            .await
+            .expect("split must succeed");
+
+        // Two sub-clips, each yielding a `first` and a `second` row, plus the solo-B
+        // tail: first-half A, second-half A, then B, B, B.
+        let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
+        let speakers: Vec<_> = after.iter().map(|s| s.speaker_id.as_deref()).collect();
+        assert_eq!(
+            speakers,
+            [Some("A"), Some("A"), Some("B"), Some("B"), Some("B")]
+        );
+
+        assert!(after[0].text.starts_with("first["));
+        assert!(after[1].text.starts_with("second["));
+        assert!(after[2].text.starts_with("first["));
+        assert!(after[3].text.starts_with("second["));
+        assert_eq!(
+            after[0].asr.as_ref().map(|a| a.model_id.as_str()),
+            Some("model-first")
+        );
+        assert_eq!(
+            after[1].asr.as_ref().map(|a| a.model_id.as_str()),
+            Some("model-second")
+        );
+        assert_eq!(
+            after[2].asr.as_ref().map(|a| a.model_id.as_str()),
+            Some("model-first")
+        );
+        assert_eq!(
+            after[3].asr.as_ref().map(|a| a.model_id.as_str()),
+            Some("model-second")
+        );
+
+        // Word times ride with their own segment: the single word of each row spans
+        // exactly that row, and the two halves of a sub-clip meet at the midpoint.
+        for row in &after[..4] {
+            assert_eq!(row.words.len(), 1, "one word per returned segment");
+            assert_eq!(row.words[0].start_ms, row.start_ms);
+            assert_eq!(row.words[0].end_ms, row.end_ms);
+        }
+        assert_eq!(after[0].end_ms, after[1].start_ms);
+        assert_eq!(after[2].end_ms, after[3].start_ms);
+        assert_eq!(after[0].words[0].text, "first");
+        assert_eq!(after[1].words[0].text, "second");
     }
 
     /// Keep-whole when the backend is `None` (no re-ASR model): the mixed Qwen
@@ -1094,6 +1241,7 @@ mod diarization {
                 confidence: None,
                 words: Vec::new(),
                 shared_speakers: Vec::new(),
+                asr: None,
             })
             .collect();
         persistence::write_transcript(&meeting_dir, &seeded).expect("seed transcript");

@@ -324,4 +324,13 @@ impl MeetingWriter {
     pub fn format(&self) -> &AudioFormat {
         &self.format
     }
+
+    /// Segments written to the transcript so far, in write order. Lets live
+    /// finalise derive the transcript model before the writer is consumed.
+    pub fn transcript_segments(&self) -> &[Segment] {
+        self.transcript_writer
+            .as_ref()
+            .expect("transcript_writer is present until finalise consumes self")
+            .segments()
+    }
 }

@@ -371,6 +371,7 @@ fn make_segment(start_ms: u64, end_ms: u64, text: &str) -> Segment {
         text: text.to_string(),
         speaker_id: None,
         confidence: None,
+        asr: None,
         words: vec![],
         shared_speakers: Vec::new(),
     }
@@ -2422,3 +2423,137 @@ fn test_finalise_seeds_the_meta_crdt_for_sync_convergence() {
 }
 
 const SAMPLE_RATE_16K: u32 = 16_000;
+// ---------------------------------------------------------------------------
+// ASR provenance: legacy/current roundtrips, corrections, conflicting estimates
+// ---------------------------------------------------------------------------
+
+mod asr_provenance_roundtrip {
+    use super::*;
+    use crate::{read_transcript, write_transcript};
+    use minutist_common::AsrProvenance;
+
+    fn provenance(
+        user: Option<&str>,
+        routing: Option<&str>,
+        requested: Option<&str>,
+        detected: Option<&str>,
+    ) -> AsrProvenance {
+        AsrProvenance {
+            model_id: "asr-test-model".into(),
+            user_language: user.map(String::from),
+            routing_language: routing.map(String::from),
+            requested_language: requested.map(String::from),
+            detected_language: detected.map(String::from),
+        }
+    }
+
+    fn with_asr(mut segment: Segment, asr: AsrProvenance) -> Segment {
+        segment.asr = Some(asr);
+        segment
+    }
+
+    /// A transcript written before provenance existed (no `asr` key) still reads,
+    /// and every segment reports no provenance rather than an invented one.
+    #[test]
+    fn legacy_transcript_without_asr_reads_as_none() {
+        let dir = TempDir::new().expect("tempdir");
+        let legacy = serde_json::json!([
+            { "start_ms": 0, "end_ms": 500, "text": "hello", "words": [] },
+            { "start_ms": 500, "end_ms": 900, "text": "world", "speaker_id": "A", "confidence": 0.9 }
+        ]);
+        std::fs::write(dir.path().join("transcript.json"), legacy.to_string())
+            .expect("write legacy");
+
+        let segments = read_transcript(dir.path()).expect("read legacy");
+        assert_eq!(segments.len(), 2);
+        assert!(segments.iter().all(|s| s.asr.is_none()));
+        assert_eq!(segments[1].speaker_id.as_deref(), Some("A"));
+    }
+
+    /// A segment without provenance is written in the legacy shape: no `asr`
+    /// key appears on disk.
+    #[test]
+    fn absent_provenance_is_not_serialised() {
+        let dir = TempDir::new().expect("tempdir");
+        write_transcript(dir.path(), &[make_segment(0, 500, "hello")]).expect("write");
+        let raw = std::fs::read_to_string(dir.path().join("transcript.json")).expect("read raw");
+        assert!(
+            !raw.contains("\"asr\""),
+            "legacy-shaped segment gained an asr key: {raw}"
+        );
+    }
+
+    /// Current provenance written through `write_transcript` reads back field for field.
+    #[test]
+    fn current_provenance_roundtrips_through_write_transcript() {
+        let dir = TempDir::new().expect("tempdir");
+        let written = with_asr(
+            make_segment(0, 500, "bonjour"),
+            provenance(Some("fr"), Some("fr"), Some("fr"), Some("fr")),
+        );
+        write_transcript(dir.path(), &[written]).expect("write");
+
+        let segments = read_transcript(dir.path()).expect("read");
+        let asr = segments[0]
+            .asr
+            .as_ref()
+            .expect("provenance survives roundtrip");
+        assert_eq!(asr.model_id, "asr-test-model");
+        assert_eq!(asr.user_language.as_deref(), Some("fr"));
+        assert_eq!(asr.routing_language.as_deref(), Some("fr"));
+        assert_eq!(asr.requested_language.as_deref(), Some("fr"));
+        assert_eq!(asr.detected_language.as_deref(), Some("fr"));
+    }
+
+    /// A correction rewrites the segment: the new provenance replaces the superseded
+    /// estimate outright, so the earlier detected language does not survive.
+    #[test]
+    fn correction_replaces_superseded_provenance() {
+        let dir = TempDir::new().expect("tempdir");
+        let first = with_asr(
+            make_segment(0, 500, "hallo"),
+            provenance(None, Some("en"), None, Some("de")),
+        );
+        write_transcript(dir.path(), &[first]).expect("first write");
+
+        let corrected = with_asr(
+            make_segment(0, 500, "hello"),
+            provenance(Some("en"), Some("en"), None, None),
+        );
+        write_transcript(dir.path(), &[corrected]).expect("correction write");
+
+        let segments = read_transcript(dir.path()).expect("read");
+        let asr = segments[0].asr.as_ref().expect("provenance");
+        assert_eq!(segments[0].text, "hello");
+        assert_eq!(asr.user_language.as_deref(), Some("en"));
+        assert_eq!(
+            asr.detected_language, None,
+            "superseded detection must not survive a correction"
+        );
+    }
+
+    /// User choice, routing evidence, requested language and recogniser detection stay
+    /// separate fields through the streaming `TranscriptWriter` flush, even when they disagree.
+    #[test]
+    fn conflicting_estimates_stay_separate_through_flush() {
+        use notes_crdt::MeetingFolder;
+
+        let tempdir = TempDir::new().expect("tempdir");
+        let folder =
+            MeetingFolder::create(tempdir.path(), MeetingId::new()).expect("create folder");
+        let mut tw = TranscriptWriter::open(&folder).expect("open");
+        tw.append(with_asr(
+            make_segment(0, 500, "conflict"),
+            provenance(Some("es"), Some("fr"), None, Some("en")),
+        ))
+        .expect("append");
+        tw.flush().expect("flush");
+
+        let segments = read_transcript(folder.path()).expect("read");
+        let asr = segments[0].asr.as_ref().expect("provenance");
+        assert_eq!(asr.user_language.as_deref(), Some("es"));
+        assert_eq!(asr.routing_language.as_deref(), Some("fr"));
+        assert_eq!(asr.requested_language, None);
+        assert_eq!(asr.detected_language.as_deref(), Some("en"));
+    }
+}

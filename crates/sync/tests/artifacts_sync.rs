@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 use iroh::EndpointAddr;
-use minutist_common::{HostRef, MeetingId, ProcessingLifecycle};
+use minutist_common::{AsrProvenance, HostRef, MeetingId, ProcessingLifecycle, Segment};
 use notes_crdt::MeetingFolder;
 use sync::identity::DeviceIdentity;
 use sync::ContentKey;
@@ -93,7 +93,27 @@ async fn artifacts_round_trip_transcript_and_summary() {
 
     // A produced the meeting; B has only the (empty) meeting folder.
     let meeting = MeetingId::new();
-    let transcript = br#"[{"speaker_id":"A","text":"hello"}]"#.repeat(4);
+    // One span carries per-span ASR provenance: the model, the user's language
+    // choice, and a routing estimate. `detected_language` stays genuinely absent
+    // (routing evidence is never a recogniser output), and it must survive the
+    // sync as written.
+    let segments = vec![Segment {
+        start_ms: 0,
+        end_ms: 1200,
+        text: "hello".to_string(),
+        speaker_id: Some("A".to_string()),
+        confidence: None,
+        words: Vec::new(),
+        shared_speakers: Vec::new(),
+        asr: Some(AsrProvenance {
+            model_id: "parakeet-tdt-0.6b-v3".to_string(),
+            user_language: Some("en".to_string()),
+            routing_language: Some("fr".to_string()),
+            requested_language: None,
+            detected_language: None,
+        }),
+    }];
+    let transcript = serde_json::to_vec(&segments).expect("serialise transcript");
     let summary = b"# Summary\n\nThe meeting happened.".repeat(4);
     seed_processed(
         root_a,
@@ -123,6 +143,15 @@ async fn artifacts_round_trip_transcript_and_summary() {
         read_artifact(root_b, meeting, "summary.md"),
         summary,
         "B's summary must be byte-identical to A's"
+    );
+
+    // The received raw artifact still carries the span's ASR provenance intact.
+    let received: Vec<Segment> =
+        serde_json::from_slice(&read_artifact(root_b, meeting, "transcript.json"))
+            .expect("B's transcript.json parses as segments");
+    assert_eq!(
+        received[0].asr, segments[0].asr,
+        "B's received span must retain its ASR provenance (no estimate promoted to detected)"
     );
 
     a.shutdown().await.expect("shutdown a");

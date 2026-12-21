@@ -1643,6 +1643,10 @@ impl Orchestrator {
             .re_transcribe_segments(meeting_id, &meeting_dir)
             .await?;
 
+        // ASR provenance of the fresh transcript, stamped into metadata only once
+        // the whole reprocess succeeds (see `stamp_asr_model`).
+        let asr_model = transcript_asr_model(&segments);
+
         // (b) Persist the fresh transcript so the diarize funnel — which re-reads
         // `transcript.json` from disk in `run_diarization_blocking` — diarizes the
         // re-transcribed text, not the stale one. This intermediate write is the
@@ -1690,7 +1694,8 @@ impl Orchestrator {
             pre_snapshot,
             Vec::new(),
         )
-        .await
+        .await?;
+        self.stamp_asr_model(meeting_id, asr_model).await
     }
 
     /// Capture an optional pre-reprocess snapshot of `(old_speaker_names, old_segments)`.
@@ -1831,6 +1836,10 @@ impl Orchestrator {
         meeting_dir: &std::path::Path,
         segments: Vec<Segment>,
     ) -> AppResult<()> {
+        // Derive the ASR descriptor from the fresh segments before they move into
+        // the blocking task (provenance is read from `Segment.asr`, never guessed).
+        let asr_model = transcript_asr_model(&segments);
+
         // Read the existing transcript (prior diarization) and apply its labels
         // onto the new segments before writing. All done in one blocking task to
         // avoid two round-trips.
@@ -1881,12 +1890,14 @@ impl Orchestrator {
                 // reverts the other's field. Returns the post-write meta for the entry.
                 let meta = persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
                     meta.speaker_count = speaker_count;
+                    meta.asr_model = asr_model.clone();
                     meta.clone()
                 })?;
                 // Mirror into the meta CRDT (issue 0052) — after the RMW, un-nested
                 // (see `meeting_ops::rename_meeting`'s lock-ordering note).
                 persistence::meeting_ops::meta_crdt::edit_meta_ydoc(&root, meeting_id, |doc| {
                     persistence::meeting_ops::meta_crdt::set_speaker_count(doc, speaker_count);
+                    persistence::meeting_ops::meta_crdt::set_asr_model(doc, asr_model.as_ref());
                 })?;
                 let transcript = persistence::read_transcript(&meeting_dir_for_meta)?;
                 Ok(MeetingListEntry {
@@ -1923,6 +1934,37 @@ impl Orchestrator {
         );
 
         Ok(())
+    }
+
+    /// Reconcile `meta.asr_model` after a successful reprocess. `Some` stamps the
+    /// descriptor; `None` (mixed, unstamped, or unknown model) CLEARS any prior
+    /// stamp in both `metadata.json` and the meta CRDT mirror, so a stale value
+    /// cannot survive. Writes happen only when the stored value actually changes.
+    async fn stamp_asr_model(
+        &self,
+        meeting_id: MeetingId,
+        asr_model: Option<ModelDescriptor>,
+    ) -> AppResult<()> {
+        let root = self.persistence_root.clone();
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            let update = persistence::meeting_ops::update_metadata_if(&root, meeting_id, |meta| {
+                if same_descriptor(meta.asr_model.as_ref(), asr_model.as_ref()) {
+                    return None;
+                }
+                meta.asr_model = asr_model.clone();
+                Some(())
+            })?;
+            if matches!(update, persistence::meeting_ops::MetaUpdate::Applied(())) {
+                persistence::meeting_ops::meta_crdt::edit_meta_ydoc(&root, meeting_id, |doc| {
+                    persistence::meeting_ops::meta_crdt::set_asr_model(doc, asr_model.as_ref());
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| AppError::Internal {
+            context: format!("reprocess asr_model metadata write join failed: {e}"),
+        })?
     }
 
     /// Re-run ASR over a bounded audio window and return what was actually said
@@ -3617,6 +3659,44 @@ fn diarizer_descriptor() -> ModelDescriptor {
     }
 }
 
+/// The ASR `ModelDescriptor` for a transcript, derived from the per-segment
+/// `Segment.asr` provenance the ASR run stamped.
+///
+/// `Some` only when every segment carries provenance naming the same bundled
+/// manifest model. Mixed model ids, any unstamped segment, an empty transcript,
+/// or an id absent from the bundled catalogue yield `None`; the caller then
+/// clears any prior stamp. `name` is the manifest id; `version` is the SHA-256
+/// of the model's weights file as declared in the manifest. No quantisation is
+/// recorded.
+pub(crate) fn transcript_asr_model(segments: &[Segment]) -> Option<ModelDescriptor> {
+    let mut stamps = segments
+        .iter()
+        .map(|segment| segment.asr.as_ref().map(|asr| asr.model_id.as_str()));
+    let first = stamps.next()??;
+    if !stamps.all(|stamp| stamp == Some(first)) {
+        return None;
+    }
+    let entry = minutist_common::bundled_model(&ModelId::from(first)).ok()?;
+    let weights = entry.runtime.as_ref()?.weights.as_str();
+    let file = entry.files.iter().find(|file| file.filename == weights)?;
+    Some(ModelDescriptor {
+        name: entry.id.0.clone(),
+        quantisation: None,
+        version: file.sha256.clone(),
+    })
+}
+
+/// Field-wise equality for an optional [`ModelDescriptor`] (the type has no `PartialEq`).
+fn same_descriptor(a: Option<&ModelDescriptor>, b: Option<&ModelDescriptor>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.name == b.name && a.quantisation == b.quantisation && a.version == b.version
+        }
+        _ => false,
+    }
+}
+
 /// Load the voiceprint gallery for the §2.5 prune-veto pass.
 ///
 /// Calls `VoiceprintStore::all(model_id)` and returns the result as a plain Vec
@@ -3996,6 +4076,10 @@ impl Orchestrator {
             .re_transcribe_segments_with_backend(meeting_id, &meeting_dir, asr_backend)
             .await?;
 
+        // ASR provenance of the fresh transcript, stamped into metadata only once
+        // the whole reprocess succeeds (see `stamp_asr_model`).
+        let asr_model = transcript_asr_model(&segments);
+
         // (b) Persist the fresh transcript so the diarize funnel reads it.
         let meeting_dir_for_write = meeting_dir.clone();
         tokio::task::spawn_blocking(move || -> AppResult<()> {
@@ -4019,7 +4103,8 @@ impl Orchestrator {
             pre_snapshot,
             Vec::new(),
         )
-        .await
+        .await?;
+        self.stamp_asr_model(meeting_id, asr_model).await
     }
 
     /// Borrow the orchestrator's `SettingsHandle` so a test can flip a setting
@@ -4066,5 +4151,82 @@ impl Orchestrator {
         .map_err(|e| AppError::Internal {
             context: format!("transcribe_pcm_window_with_backend spawn_blocking join failed: {e}"),
         })?
+    }
+}
+
+#[cfg(test)]
+mod asr_model_stamp_tests {
+    use super::transcript_asr_model;
+    use minutist_common::{model_for_purpose, AsrProvenance, ModelPurpose, Segment};
+
+    fn segment(model_id: Option<&str>) -> Segment {
+        Segment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "hello".into(),
+            speaker_id: None,
+            confidence: None,
+            words: Vec::new(),
+            shared_speakers: Vec::new(),
+            asr: model_id.map(|id| AsrProvenance {
+                model_id: id.into(),
+                user_language: None,
+                routing_language: None,
+                requested_language: None,
+                detected_language: None,
+            }),
+        }
+    }
+
+    /// The manifest SHA-256 of a bundled model's weights file: the expected `version`.
+    fn weights_sha256(purpose: ModelPurpose) -> String {
+        let entry = model_for_purpose(purpose);
+        let weights = &entry
+            .runtime
+            .as_ref()
+            .expect("ASR model declares runtime")
+            .weights;
+        entry
+            .files
+            .iter()
+            .find(|file| &file.filename == weights)
+            .expect("weights file is listed in files")
+            .sha256
+            .clone()
+    }
+
+    #[test]
+    fn single_stamped_model_yields_manifest_descriptor() {
+        let id = model_for_purpose(ModelPurpose::Qwen06b).id.0.clone();
+        let model = transcript_asr_model(&[segment(Some(&id)), segment(Some(&id))])
+            .expect("a single stamped model is recorded");
+        assert_eq!(model.name, id);
+        assert_eq!(model.version, weights_sha256(ModelPurpose::Qwen06b));
+        assert_ne!(model.version, id);
+        assert!(model.quantisation.is_none());
+    }
+
+    #[test]
+    fn mixed_models_are_omitted() {
+        let qwen = model_for_purpose(ModelPurpose::Qwen06b).id.0.clone();
+        let parakeet = model_for_purpose(ModelPurpose::ParakeetTdtV3).id.0.clone();
+        assert!(transcript_asr_model(&[segment(Some(&qwen)), segment(Some(&parakeet))]).is_none());
+    }
+
+    #[test]
+    fn partially_unstamped_transcript_is_omitted() {
+        let id = model_for_purpose(ModelPurpose::Qwen06b).id.0.clone();
+        assert!(transcript_asr_model(&[segment(Some(&id)), segment(None)]).is_none());
+    }
+
+    #[test]
+    fn empty_or_fully_unstamped_transcript_is_omitted() {
+        assert!(transcript_asr_model(&[]).is_none());
+        assert!(transcript_asr_model(&[segment(None)]).is_none());
+    }
+
+    #[test]
+    fn id_absent_from_catalogue_is_omitted() {
+        assert!(transcript_asr_model(&[segment(Some("not-a-bundled-model"))]).is_none());
     }
 }

@@ -101,8 +101,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 mod models;
+use models::purpose_supports_language;
 pub use models::{
-    asr_language_code, bundled_model, bundled_models, model_for_purpose, validate_model_manifest,
+    asr_language_code, bundled_model, bundled_models, cohere_supports, model_for_purpose,
+    qwen_supports, validate_model_manifest,
 };
 
 /// The process-wide shared `LlamaBackend` (feature-gated; enabled by the
@@ -355,6 +357,25 @@ pub struct AudioChunk {
     pub end_ms: u64,
 }
 
+/// Which model produced a segment and the language evidence behind it.
+///
+/// Language fields keep user choice, routing evidence and recogniser output
+/// separate. Only `detected_language` is a recogniser output; routed and forced
+/// selections never fill it with an estimate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AsrProvenance {
+    pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_language: Option<String>,
+}
+
 /// One transcript segment with optional speaker assignment.
 ///
 /// Speaker is populated by `diarizer`'s post-hoc pass; ASR backends leave
@@ -384,6 +405,10 @@ pub struct Segment {
     /// segment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_speakers: Vec<String>,
+    /// Engine and language provenance. `None` for segments recorded before
+    /// provenance existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr: Option<AsrProvenance>,
 }
 
 /// Optional per-word timestamp data when the ASR model supports it.
@@ -543,6 +568,9 @@ pub enum ModelPurpose {
     DefaultEmbed,
     DiarizeSegmentation,
     DiarizeEmbedding,
+    CohereNano,
+    CohereFull,
+    Voxlingua107,
 }
 
 /// Inference loader format; never inferred from cache contents.
@@ -1772,6 +1800,11 @@ pub enum AsrEngine {
     Qwen06B,
     /// Qwen3-ASR 1.7B. The large Qwen tier or an explicit model choice.
     Qwen17B,
+    /// Cohere Transcribe 2 Nano. Forced when selected; routed selections may
+    /// switch between it and Qwen 1.7B at speech boundaries.
+    CohereNano,
+    /// Cohere Transcribe 2 full. Forced when selected.
+    CohereFull,
 }
 
 /// Persistent ASR model choice.
@@ -1791,6 +1824,14 @@ pub enum AsrModelSelection {
     Qwen06B,
     #[serde(rename = "qwen_17b")]
     Qwen17B,
+    /// Forced Cohere Transcribe 2 Nano. Routing never substitutes another engine.
+    CohereNano,
+    /// Forced Cohere Transcribe 2 full. Routing never substitutes another engine.
+    CohereFull,
+    /// Opt-in routing between Cohere Nano, Qwen 1.7B and VoxLingua107.
+    RoutedNano,
+    /// Opt-in routing between Cohere full, Qwen 1.7B and VoxLingua107.
+    RoutedFull,
 }
 
 // ---------------------------------------------------------------------------
@@ -2063,6 +2104,10 @@ pub struct DiagnosticReport {
 /// Other named languages and the `""`/`"auto"`
 /// sentinel use Qwen 1.7B only when `effective_prefer_large` is true, otherwise
 /// Qwen 0.6B. An explicit [`AsrModelSelection`] bypasses that automatic route.
+///
+/// Routed selections start on Cohere for Auto or unknown languages. An explicit
+/// language uses Cohere when supported, else Qwen 1.7B when supported. When
+/// neither supports it, Cohere is returned and `SpeechBackend::new` rejects it.
 pub fn asr_engine_for_selection(
     transcription_language: &str,
     selection: AsrModelSelection,
@@ -2072,6 +2117,14 @@ pub fn asr_engine_for_selection(
         AsrModelSelection::ParakeetTdtV3 => AsrEngine::ParakeetEuV3,
         AsrModelSelection::Qwen06B => AsrEngine::Qwen06B,
         AsrModelSelection::Qwen17B => AsrEngine::Qwen17B,
+        AsrModelSelection::CohereNano => AsrEngine::CohereNano,
+        AsrModelSelection::CohereFull => AsrEngine::CohereFull,
+        AsrModelSelection::RoutedNano => {
+            routed_engine(transcription_language, AsrEngine::CohereNano)
+        }
+        AsrModelSelection::RoutedFull => {
+            routed_engine(transcription_language, AsrEngine::CohereFull)
+        }
         AsrModelSelection::Auto => {
             if is_parakeet_language(transcription_language) {
                 AsrEngine::ParakeetEuV3
@@ -2084,18 +2137,22 @@ pub fn asr_engine_for_selection(
     }
 }
 
+/// Engine for a routed selection: Cohere, except an explicit language only Qwen
+/// supports goes to Qwen 1.7B. Never a detection result.
+fn routed_engine(transcription_language: &str, cohere: AsrEngine) -> AsrEngine {
+    if !cohere_supports(transcription_language) && qwen_supports(transcription_language) {
+        AsrEngine::Qwen17B
+    } else {
+        cohere
+    }
+}
+
 /// Whether `transcription_language` is an explicit Parakeet-supported language.
 ///
 /// The empty and `"auto"` sentinels are deliberately false because their
 /// language is unknown before transcription.
 pub fn is_parakeet_language(transcription_language: &str) -> bool {
-    let lang = transcription_language.trim();
-    !lang.is_empty()
-        && !lang.eq_ignore_ascii_case("auto")
-        && model_for_purpose(ModelPurpose::ParakeetTdtV3)
-            .languages
-            .iter()
-            .any(|candidate| asr_language_code(candidate) == asr_language_code(lang))
+    purpose_supports_language(ModelPurpose::ParakeetTdtV3, transcription_language)
 }
 
 /// Synchronous summariser. Implementations live in `summariser`
@@ -2480,6 +2537,7 @@ mod tests {
             confidence: Some(0.92),
             words: vec![],
             shared_speakers: Vec::new(),
+            asr: None,
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: Segment = serde_json::from_str(&json).unwrap();
@@ -2824,6 +2882,7 @@ mod tests {
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         };
         let with_notes = MeetingState {
             meta: meta.clone(),
@@ -3369,6 +3428,128 @@ mod tests {
         assert_eq!(
             back.awareness, None,
             "missing awareness field must default to None"
+        );
+    }
+}
+
+#[cfg(test)]
+mod asr_routing_tests {
+    use super::*;
+
+    #[test]
+    fn segment_without_asr_key_deserialises_to_none() {
+        let s: Segment = serde_json::from_str(r#"{"start_ms":1,"end_ms":2,"text":"a"}"#).unwrap();
+        assert_eq!(s.asr, None);
+    }
+
+    #[test]
+    fn segment_asr_provenance_round_trips_and_is_omitted_when_absent() {
+        let with = Segment {
+            start_ms: 0,
+            end_ms: 1,
+            text: "a".to_string(),
+            speaker_id: None,
+            confidence: None,
+            words: Vec::new(),
+            shared_speakers: Vec::new(),
+            asr: Some(AsrProvenance {
+                model_id: "cohere-transcribe-2-nano".to_string(),
+                user_language: Some("auto".to_string()),
+                routing_language: Some("fr".to_string()),
+                requested_language: None,
+                detected_language: Some("fr".to_string()),
+            }),
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        let back: Segment = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.asr, with.asr);
+
+        let without = Segment {
+            asr: None,
+            ..with.clone()
+        };
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("\"asr\""));
+    }
+
+    #[test]
+    fn new_selection_and_model_purpose_names_are_snake_case() {
+        for (selection, name) in [
+            (AsrModelSelection::CohereNano, "cohere_nano"),
+            (AsrModelSelection::CohereFull, "cohere_full"),
+            (AsrModelSelection::RoutedNano, "routed_nano"),
+            (AsrModelSelection::RoutedFull, "routed_full"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&selection).unwrap(),
+                format!("\"{name}\"")
+            );
+            let back: AsrModelSelection = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(back, selection);
+        }
+        assert_eq!(
+            serde_json::to_string(&ModelPurpose::Voxlingua107).unwrap(),
+            "\"voxlingua107\""
+        );
+    }
+
+    #[test]
+    fn forced_cohere_never_substitutes_another_engine() {
+        for language in ["English", "Arabic", "", "auto", "xx"] {
+            for prefer_large in [false, true] {
+                assert_eq!(
+                    asr_engine_for_selection(language, AsrModelSelection::CohereNano, prefer_large),
+                    AsrEngine::CohereNano
+                );
+                assert_eq!(
+                    asr_engine_for_selection(language, AsrModelSelection::CohereFull, prefer_large),
+                    AsrEngine::CohereFull
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn routed_auto_language_starts_on_cohere_without_identification() {
+        for language in ["", "auto", " AUTO "] {
+            assert_eq!(
+                asr_engine_for_selection(language, AsrModelSelection::RoutedNano, true),
+                AsrEngine::CohereNano
+            );
+            assert_eq!(
+                asr_engine_for_selection(language, AsrModelSelection::RoutedFull, false),
+                AsrEngine::CohereFull
+            );
+        }
+    }
+
+    #[test]
+    fn routed_explicit_language_follows_cohere_then_qwen_support() {
+        for language in &model_for_purpose(ModelPurpose::CohereNano).languages {
+            assert_eq!(
+                asr_engine_for_selection(language, AsrModelSelection::RoutedFull, false),
+                AsrEngine::CohereFull,
+                "{language} is Cohere-supported (overlap with Qwen must still use Cohere)"
+            );
+        }
+        for language in model_for_purpose(ModelPurpose::Qwen17b)
+            .languages
+            .iter()
+            .filter(|language| !cohere_supports(language))
+        {
+            assert_eq!(
+                asr_engine_for_selection(language, AsrModelSelection::RoutedNano, false),
+                AsrEngine::Qwen17B,
+                "{language} is Qwen-only"
+            );
+        }
+    }
+
+    #[test]
+    fn routed_explicit_language_supported_by_neither_stays_on_cohere_for_rejection() {
+        assert_eq!(
+            asr_engine_for_selection("xx-unsupported", AsrModelSelection::RoutedNano, true),
+            AsrEngine::CohereNano
         );
     }
 }

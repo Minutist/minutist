@@ -18,6 +18,11 @@
       "id": "qwen3-asr-0.6b-q8_0",
       "kind": "asr",
       "purpose": "qwen_06b",
+      "languages": [
+        "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it",
+        "ko", "ru", "th", "vi", "ja", "tr", "hi", "ms", "nl", "sv",
+        "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk"
+      ],
       "gpu_memory_bytes": 2147483648,
       "role_label": "Speech, other languages (Qwen)",
       "description": "Chinese, Japanese, Korean, Arabic & more",
@@ -103,6 +108,11 @@
       "id": "qwen3-asr-1.7b-q8_0",
       "kind": "asr",
       "purpose": "qwen_17b",
+      "languages": [
+        "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it",
+        "ko", "ru", "th", "vi", "ja", "tr", "hi", "ms", "nl", "sv",
+        "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk"
+      ],
       "gpu_memory_bytes": 3758096384,
       "role_label": "Speech, other languages (Qwen)",
       "runtime": {
@@ -118,6 +128,80 @@
           "url": "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/25e6f7ee38455789332ff6636679d833174e0bd3/Qwen3-ASR-1.7B-Q8_0.gguf",
           "size": 2185030624,
           "sha256": "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7"
+        }
+      ]
+    },
+    {
+      "id": "cohere-transcribe-2.0-nano-q8_0",
+      "kind": "asr",
+      "purpose": "cohere_nano",
+      "languages": [
+        "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+        "ja", "ko", "vi", "ar"
+      ],
+      "role_label": "Speech (Cohere)",
+      "description": "Multilingual, word-level timings",
+      "runtime": {
+        "format": "transcribe_gguf",
+        "weights": "cohere-transcribe-2.0-nano-Q8_0.gguf"
+      },
+      "display_name": "Cohere Transcribe 2.0 Nano (Q8_0)",
+      "license": "apache-2.0",
+      "total_size_bytes": 527797280,
+      "files": [
+        {
+          "filename": "cohere-transcribe-2.0-nano-Q8_0.gguf",
+          "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q8_0.gguf",
+          "size": 527797280,
+          "sha256": "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"
+        }
+      ]
+    },
+    {
+      "id": "cohere-transcribe-2.0-q8_0",
+      "kind": "asr",
+      "purpose": "cohere_full",
+      "languages": [
+        "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
+        "ja", "ko", "vi", "ar"
+      ],
+      "role_label": "Speech (Cohere)",
+      "description": "Multilingual, word-level timings",
+      "runtime": {
+        "format": "transcribe_gguf",
+        "weights": "cohere-transcribe-2.0-Q8_0.gguf"
+      },
+      "display_name": "Cohere Transcribe 2.0 (Q8_0)",
+      "license": "apache-2.0",
+      "total_size_bytes": 2352361856,
+      "files": [
+        {
+          "filename": "cohere-transcribe-2.0-Q8_0.gguf",
+          "url": "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
+          "size": 2352361856,
+          "sha256": "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"
+        }
+      ]
+    },
+    {
+      "id": "lang-id-voxlingua107-ecapa-q8_0",
+      "kind": "asr",
+      "purpose": "voxlingua107",
+      "role_label": "Language identification",
+      "description": "Spoken-language detection on voiced audio (107 languages)",
+      "runtime": {
+        "format": "transcribe_gguf",
+        "weights": "lang-id-voxlingua107-ecapa-Q8_0.gguf"
+      },
+      "display_name": "VoxLingua107 ECAPA Language ID (Q8_0)",
+      "license": "apache-2.0",
+      "total_size_bytes": 26693632,
+      "files": [
+        {
+          "filename": "lang-id-voxlingua107-ecapa-Q8_0.gguf",
+          "url": "https://huggingface.co/handy-computer/lang-id-voxlingua107-ecapa-gguf/resolve/e59f0f3847e77723b7d58447ef9456fa0c7e9436/lang-id-voxlingua107-ecapa-Q8_0.gguf",
+          "size": 26693632,
+          "sha256": "063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a"
         }
       ]
     },

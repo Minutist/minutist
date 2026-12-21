@@ -34,9 +34,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use minutist_common::{AppError, AppResult, AsrBackend, AudioChunk, Segment, WordTimestamp};
+use minutist_common::{
+    AppError, AppResult, AsrBackend, AsrProvenance, AudioChunk, Segment, WordTimestamp,
+};
+pub use speech::{RoutingConfig, SpeechBackend, SpeechConfig};
 pub use transcribe_cpp::Backend;
 use transcribe_cpp::{Model, ModelOptions, RunOptions, Session, TimestampKind, Transcript};
+
+mod routing;
+mod speech;
 
 /// The only sample rate every backend here accepts (the workspace standard;
 /// `vad-chunker` never produces anything else). `transcribe_cpp::Session::run`
@@ -157,7 +163,21 @@ fn map_run_error(backend: &str, err: transcribe_cpp::Error) -> AppError {
 /// timestamp-less Qwen run still returns one segment covering the full chunk;
 /// a `Word`-timestamped Parakeet run returns one segment with its words
 /// attached); no separate empty-segments fallback is needed.
-fn map_transcript(engine: &str, chunk: &AudioChunk, transcript: &Transcript) -> Vec<Segment> {
+fn map_transcript(
+    engine: &str,
+    chunk: &AudioChunk,
+    transcript: &Transcript,
+    provenance: &AsrProvenance,
+    detect_language: bool,
+) -> Vec<Segment> {
+    let asr = AsrProvenance {
+        detected_language: if detect_language {
+            transcript.language.clone()
+        } else {
+            None
+        },
+        ..provenance.clone()
+    };
     // `ms.max(0)` also maps an absent/untimed row (the crate documents `0` as
     // "no timing provided" for speaker segments) to `chunk.start_ms`, making
     // it indistinguishable from a real zero-offset timestamp. Parakeet always
@@ -199,6 +219,9 @@ fn map_transcript(engine: &str, chunk: &AudioChunk, transcript: &Transcript) -> 
             .words
             .iter()
             .filter(|w| w.seg_index as usize == idx)
+            // Untimed rows (both offsets 0) keep their text in the segment but
+            // get no word timestamp, rather than a false chunk-start offset.
+            .filter(|w| w.t0_ms > 0 || w.t1_ms > 0)
             .map(|w| {
                 let start_ms = abs(w.t0_ms);
                 WordTimestamp {
@@ -217,6 +240,7 @@ fn map_transcript(engine: &str, chunk: &AudioChunk, transcript: &Transcript) -> 
             confidence: None,
             words,
             shared_speakers: Vec::new(),
+            asr: Some(asr.clone()),
         });
     }
     out
@@ -270,6 +294,53 @@ fn check_sample_rate(engine: &str, chunk: &AudioChunk) -> AppResult<()> {
     Ok(())
 }
 
+/// The user's language choice for provenance: the raw string as entered, or
+/// `None` when absent, empty, or automatic.
+fn user_choice(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|l| minutist_common::asr_language_code(l).is_some())
+        .map(str::to_owned)
+}
+
+/// Load one GGUF and open a session on it. Shared by every backend here.
+fn load_session(
+    label: &str,
+    model_path: &Path,
+    model_id: &str,
+    backend: Backend,
+    n_threads: i32,
+) -> AppResult<Session> {
+    require_model_file(model_path, model_id)?;
+    let _load_guard = MODEL_LOAD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let model = Model::load_with(
+        model_path,
+        &ModelOptions {
+            backend,
+            device: None,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| map_load_error(model_id, e))?;
+
+    tracing::info!(
+        target: "asr-transcribe-cpp",
+        model = %model_path.display(),
+        backend = %model.backend(),
+        "{}",
+        label
+    );
+
+    model
+        .session_with(&transcribe_cpp::SessionOptions {
+            n_threads,
+            ..Default::default()
+        })
+        .map_err(|e| map_load_error(model_id, e))
+}
+
 /// Run one decode and map the result, logging length (never text: the
 /// crash-capture ring buffer lifts log lines into a user-facing diagnostic
 /// report, see `architecture/cross-cutting.md` "Crash capture").
@@ -285,6 +356,8 @@ fn run_chunk(
     session: &mut Session,
     chunk: &AudioChunk,
     options: &RunOptions,
+    provenance: &AsrProvenance,
+    detect_language: bool,
 ) -> AppResult<Vec<Segment>> {
     check_sample_rate(engine, chunk)?;
 
@@ -294,7 +367,7 @@ fn run_chunk(
             None => return Ok(vec![]),
         };
 
-    let segments = map_transcript(engine, chunk, &transcript);
+    let segments = map_transcript(engine, chunk, &transcript, provenance, detect_language);
     tracing::debug!(
         target: "asr-transcribe-cpp",
         engine,
@@ -383,6 +456,9 @@ pub struct ParakeetConfig {
     pub backend: Backend,
     /// CPU threads for ops that run on CPU; 0 = library default.
     pub n_threads: i32,
+    /// Source language the user chose, recorded in provenance only. Parakeet
+    /// takes no language hint, so this never changes decoding.
+    pub user_language: Option<String>,
 }
 
 impl ParakeetConfig {
@@ -402,6 +478,7 @@ impl ParakeetConfig {
             model_path: model_path.into(),
             backend: Backend::Auto,
             n_threads,
+            user_language: None,
         }
     }
 }
@@ -409,40 +486,29 @@ impl ParakeetConfig {
 /// Parakeet TDT v3 backend. Loads the model and opens one session once.
 pub struct ParakeetBackend {
     session: Session,
+    provenance: AsrProvenance,
 }
 
 impl ParakeetBackend {
     pub fn new(config: ParakeetConfig) -> AppResult<Self> {
-        require_model_file(&config.model_path, parakeet_model_id())?;
-        let _load_guard = MODEL_LOAD_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let model = Model::load_with(
+        let session = load_session(
+            "parakeet model loaded",
             &config.model_path,
-            &ModelOptions {
-                backend: config.backend,
-                device: None,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| map_load_error(parakeet_model_id(), e))?;
-
-        tracing::info!(
-            target: "asr-transcribe-cpp",
-            model = %config.model_path.display(),
-            backend = %model.backend(),
-            "parakeet model loaded"
-        );
-
-        let session = model
-            .session_with(&transcribe_cpp::SessionOptions {
-                n_threads: config.n_threads,
-                ..Default::default()
-            })
-            .map_err(|e| map_load_error(parakeet_model_id(), e))?;
-
-        Ok(Self { session })
+            parakeet_model_id(),
+            config.backend,
+            config.n_threads,
+        )?;
+        let provenance = AsrProvenance {
+            model_id: parakeet_model_id().to_owned(),
+            user_language: user_choice(config.user_language.as_deref()),
+            routing_language: None,
+            requested_language: None,
+            detected_language: None,
+        };
+        Ok(Self {
+            session,
+            provenance,
+        })
     }
 }
 
@@ -460,7 +526,15 @@ impl AsrBackend for ParakeetBackend {
             timestamps: TimestampKind::Word,
             ..Default::default()
         };
-        run_chunk(parakeet_model_id(), &mut self.session, chunk, &options)
+        // Parakeet takes no language hint, so its language is always detected.
+        run_chunk(
+            &self.provenance.model_id,
+            &mut self.session,
+            chunk,
+            &options,
+            &self.provenance,
+            true,
+        )
     }
 }
 
@@ -495,53 +569,43 @@ impl QwenConfig {
 /// holds one `transcribe_cpp` session for its lifetime.
 pub struct QwenBackend {
     session: Session,
-    model_id: String,
     run_options: RunOptions,
+    provenance: AsrProvenance,
+    detect_language: bool,
 }
 
 impl QwenBackend {
     pub fn new(config: QwenConfig) -> AppResult<Self> {
-        require_model_file(&config.model_path, &config.model_id)?;
-        let _load_guard = MODEL_LOAD_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        let model = Model::load_with(
+        let session = load_session(
+            "Qwen ASR model loaded",
             &config.model_path,
-            &ModelOptions {
-                backend: config.backend,
-                device: None,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| map_load_error(&config.model_id, error))?;
+            &config.model_id,
+            config.backend,
+            config.n_threads,
+        )?;
 
-        tracing::info!(
-            target: "asr-transcribe-cpp",
-            model = %config.model_path.display(),
-            backend = %model.backend(),
-            "Qwen ASR model loaded"
-        );
-
-        let session = model
-            .session_with(&transcribe_cpp::SessionOptions {
-                n_threads: config.n_threads,
-                ..Default::default()
-            })
-            .map_err(|error| map_load_error(&config.model_id, error))?;
-
+        let run_options = RunOptions {
+            language: config
+                .language
+                .as_deref()
+                .and_then(minutist_common::asr_language_code)
+                .map(str::to_owned),
+            timestamps: TimestampKind::None,
+            ..Default::default()
+        };
+        let provenance = AsrProvenance {
+            model_id: config.model_id,
+            user_language: user_choice(config.language.as_deref()),
+            routing_language: None,
+            requested_language: run_options.language.clone(),
+            detected_language: None,
+        };
+        let detect_language = run_options.language.is_none();
         Ok(Self {
             session,
-            model_id: config.model_id,
-            run_options: RunOptions {
-                language: config
-                    .language
-                    .as_deref()
-                    .and_then(minutist_common::asr_language_code)
-                    .map(str::to_owned),
-                timestamps: TimestampKind::None,
-                ..Default::default()
-            },
+            run_options,
+            provenance,
+            detect_language,
         })
     }
 }
@@ -552,7 +616,14 @@ impl AsrBackend for QwenBackend {
             return Ok(vec![]);
         }
 
-        run_chunk(&self.model_id, &mut self.session, chunk, &self.run_options)
+        run_chunk(
+            &self.provenance.model_id,
+            &mut self.session,
+            chunk,
+            &self.run_options,
+            &self.provenance,
+            self.detect_language,
+        )
     }
 }
 
@@ -594,6 +665,75 @@ mod tests {
         }
     }
 
+    fn prov() -> AsrProvenance {
+        AsrProvenance {
+            model_id: "test-model".into(),
+            user_language: None,
+            routing_language: None,
+            requested_language: None,
+            detected_language: None,
+        }
+    }
+
+    #[test]
+    fn stamps_provenance_on_every_segment_with_detected_language() {
+        let transcript = Transcript {
+            text: "one two".into(),
+            raw_text: "one two".into(),
+            language: Some("de".into()),
+            timestamp_kind: TimestampKind::Word,
+            segments: vec![ts_seg(0, 1_000, "one", 0), ts_seg(1_000, 2_000, "two", 1)],
+            speaker_segments: vec![],
+            words: vec![ts_word(0, 1_000, 0, "one"), ts_word(1_000, 2_000, 1, "two")],
+            tokens: vec![],
+            timings: Timings::default(),
+        };
+        let out = map_transcript("test", &chunk(0, 2_000), &transcript, &prov(), true);
+        assert_eq!(out.len(), 2);
+        for seg in &out {
+            let asr = seg.asr.as_ref().expect("every segment carries provenance");
+            assert_eq!(asr.model_id, "test-model");
+            assert_eq!(asr.detected_language.as_deref(), Some("de"));
+        }
+    }
+
+    #[test]
+    fn detected_language_is_withheld_when_detection_was_not_requested() {
+        let transcript = Transcript {
+            text: "hello".into(),
+            raw_text: "hello".into(),
+            language: Some("en".into()),
+            timestamp_kind: TimestampKind::Word,
+            segments: vec![ts_seg(0, 1_000, "hello", 0)],
+            speaker_segments: vec![],
+            words: vec![ts_word(0, 1_000, 0, "hello")],
+            tokens: vec![],
+            timings: Timings::default(),
+        };
+        let out = map_transcript("test", &chunk(0, 1_000), &transcript, &prov(), false);
+        assert_eq!(out[0].asr.as_ref().unwrap().detected_language, None);
+    }
+
+    #[test]
+    fn untimed_words_keep_their_text_without_a_word_timestamp() {
+        let transcript = Transcript {
+            text: "hello world".into(),
+            raw_text: "hello world".into(),
+            language: None,
+            timestamp_kind: TimestampKind::Word,
+            segments: vec![ts_seg(0, 1_000, "hello world", 0)],
+            speaker_segments: vec![],
+            words: vec![ts_word(0, 0, 0, "hello"), ts_word(0, 1_000, 0, "world")],
+            tokens: vec![],
+            timings: Timings::default(),
+        };
+        let out = map_transcript("test", &chunk(5_000, 6_000), &transcript, &prov(), true);
+        assert_eq!(out[0].text, "hello world");
+        assert_eq!(out[0].words.len(), 1);
+        assert_eq!(out[0].words[0].text, "world");
+        assert_eq!(out[0].words[0].start_ms, 5_000);
+    }
+
     #[test]
     fn maps_one_segment_with_words_to_absolute_recording_clock_ms() {
         let transcript = Transcript {
@@ -607,7 +747,7 @@ mod tests {
             tokens: vec![],
             timings: Timings::default(),
         };
-        let out = map_transcript("test", &chunk(10_000, 11_000), &transcript);
+        let out = map_transcript("test", &chunk(10_000, 11_000), &transcript, &prov(), true);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].start_ms, 10_000);
         assert_eq!(out[0].end_ms, 11_000);
@@ -632,7 +772,7 @@ mod tests {
             tokens: vec![],
             timings: Timings::default(),
         };
-        let out = map_transcript("test", &chunk(0, 5_000), &transcript);
+        let out = map_transcript("test", &chunk(0, 5_000), &transcript, &prov(), true);
         assert_eq!(out.len(), 1);
         assert!(out[0].words.is_empty());
         assert_eq!(out[0].speaker_id, None); // diarization is a separate pass
@@ -657,7 +797,7 @@ mod tests {
             tokens: vec![],
             timings: Timings::default(),
         };
-        let out = map_transcript("test", &chunk(0, 1_000), &transcript);
+        let out = map_transcript("test", &chunk(0, 1_000), &transcript, &prov(), true);
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].words.len(), 1);
         assert_eq!(out[0].words[0].text, "first.");
@@ -678,7 +818,7 @@ mod tests {
             tokens: vec![],
             timings: Timings::default(),
         };
-        let out = map_transcript("test", &chunk(0, 1_000), &transcript);
+        let out = map_transcript("test", &chunk(0, 1_000), &transcript, &prov(), true);
         assert!(out.is_empty());
     }
 
@@ -695,7 +835,7 @@ mod tests {
             tokens: vec![],
             timings: Timings::default(),
         };
-        assert!(map_transcript("test", &chunk(0, 1_000), &transcript).is_empty());
+        assert!(map_transcript("test", &chunk(0, 1_000), &transcript, &prov(), true).is_empty());
     }
 
     #[test]
@@ -723,7 +863,7 @@ mod tests {
             tokens: vec![],
             timings: Timings::default(),
         };
-        assert!(map_transcript("test", &chunk(0, 1_000), &transcript).is_empty());
+        assert!(map_transcript("test", &chunk(0, 1_000), &transcript, &prov(), true).is_empty());
     }
 
     #[test]

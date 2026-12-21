@@ -245,6 +245,7 @@ async fn run_gated_rediarize_over_fixture(fixture_filename: &str, expected_speak
             confidence: None,
             words: Vec::new(),
             shared_speakers: Vec::new(),
+            asr: None,
         });
         start += 1000;
     }

@@ -16,7 +16,7 @@ no-network default.
 |---|---|
 | **User** | The only human in the loop. Drives recording, types notes, triggers summaries. |
 | **Microphone (OS device)** | Provided by the operating system. The app talks to it via WASAPI (Windows), CoreAudio (macOS), or ALSA/PulseAudio (Linux). |
-| **Model files on disk** | GGUF (ASR + summary LLM) and ONNX (diarization + Parakeet ASR) files cached under the app data directory. The app reads them; on first run it downloads them from a vendored manifest. Treated as external because the lifetime is decoupled from the app version. |
+| **Model files on disk** | GGUF (ASR, language ID, summary LLM, embeddings) and ONNX (diarization) files cached under the app data directory. The app reads them; on first run it downloads them from a vendored manifest. Once cached, ASR and diarization run without network access. Treated as external because the lifetime is decoupled from the app version. |
 | **Update endpoint** | Static HTTPS host for signed updates. The auto-updater is implemented (wired in `app-main` via `UpdaterExt`); the release config — endpoints and minisign pubkey — is still pending, so shipped builds do not yet poll a live endpoint. |
 | **External LLM (optional)** | An Ollama or LM Studio instance the user has running locally. Off by default. When enabled, summarisation can dispatch over loopback HTTP instead of running the bundled LLM. |
 | **External MCP client (optional, connected tier)** | Connects to the in-process MCP server over Streamable HTTP (loopback) when the server is enabled. Reads meetings and messages the internal agent over the `agent-tools` registry. |

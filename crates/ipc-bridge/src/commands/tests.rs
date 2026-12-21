@@ -1769,3 +1769,173 @@ async fn route_live_chat_message_terminal_driver_clears_guards() {
         "chat_cancel must be cleared after terminal driver emits Err"
     );
 }
+
+/// Exercise the delegated processing sequence without starting a sync election.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MINUTIST_TC_COHERE_NANO_PATH and MINUTIST_TEST_MODELS with Gemma and diarization weights"]
+async fn reprocess_then_held_summary_stamps_both_model_ids() {
+    use minutist_common::{model_for_purpose, ModelPurpose};
+    use std::path::PathBuf;
+    let nano_path =
+        PathBuf::from(std::env::var_os("MINUTIST_TC_COHERE_NANO_PATH").expect("Nano weights"));
+    let installed =
+        PathBuf::from(std::env::var_os("MINUTIST_TEST_MODELS").expect("installed model root"));
+    // --- isolated temporary storage -----------------------------------------
+    let tempdir = TempDir::new().expect("tempdir");
+    let meetings_dir = tempdir.path().join("meetings");
+    std::fs::create_dir_all(&meetings_dir).expect("create meetings dir");
+
+    // Build a public fixture meeting via the test-source helper.
+    let samples = orchestrator::test_support::load_fixture_wav();
+    let meeting_id = orchestrator::test_support::build_meeting(
+        &meetings_dir,
+        "0030 test meeting",
+        &samples,
+        &[], // no pre-existing segments
+        &[], // no seed names
+    );
+    let dest_folder = meetings_dir.join(meeting_id.0.to_string());
+
+    // --- settings: force Cohere Nano, enable diarization --------------------
+    let settings_path = tempdir.path().join("settings.store");
+    let settings_handle =
+        settings::SettingsHandle::new(settings::JsonFileStore::new(settings_path))
+            .expect("SettingsHandle");
+    settings_handle
+        .update(|s| {
+            s.asr_model_selection = minutist_common::AsrModelSelection::CohereNano;
+            s.diarization_enabled = true;
+        })
+        .await
+        .expect("update settings");
+
+    // --- model registry: temporary cache with real files --------------------
+    let model_cache = tempdir.path().join("models");
+    let nano_entry = model_for_purpose(ModelPurpose::CohereNano);
+    let llm_entry = model_for_purpose(ModelPurpose::DefaultLlm);
+    let seg_entry = model_for_purpose(ModelPurpose::DiarizeSegmentation);
+    let emb_entry = model_for_purpose(ModelPurpose::DiarizeEmbedding);
+    for (kind, entry) in [
+        ("asr", nano_entry),
+        ("llm", llm_entry),
+        ("diarize", seg_entry),
+        ("diarize", emb_entry),
+    ] {
+        let relative = PathBuf::from(kind).join(&entry.id.0);
+        let dir = model_cache.join(&relative);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in &entry.files {
+            let src = if entry.id == nano_entry.id {
+                nano_path.clone()
+            } else {
+                installed.join(&relative).join(&file.filename)
+            };
+            link_or_copy(
+                &src.canonicalize().expect("installed model file"),
+                &dir.join(&file.filename),
+            );
+        }
+    }
+
+    let (event_tx, _event_rx) = tokio::sync::broadcast::channel::<minutist_common::AppEvent>(64);
+    let registry = std::sync::Arc::new(
+        model_registry::ModelRegistry::new(
+            model_cache,
+            vec![
+                nano_entry.clone(),
+                llm_entry.clone(),
+                seg_entry.clone(),
+                emb_entry.clone(),
+            ],
+            event_tx.clone(),
+        )
+        .expect("ModelRegistry"),
+    );
+
+    let orchestrator = std::sync::Arc::new(orchestrator::Orchestrator::with_event_tx(
+        settings_handle.clone(),
+        meetings_dir.clone(),
+        std::sync::Arc::clone(&registry),
+        event_tx.clone(),
+    ));
+
+    let index = std::sync::Arc::new(
+        persistence::MeetingIndex::open(":memory:")
+            .await
+            .expect("MeetingIndex"),
+    );
+
+    let summariser_cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+    let embedder_cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+
+    let handles = crate::chat_runtime::ChatHandles {
+        orchestrator: std::sync::Arc::clone(&orchestrator),
+        index: std::sync::Arc::clone(&index),
+        meetings_dir: meetings_dir.clone(),
+        event_tx: event_tx.clone(),
+        settings: settings_handle.clone(),
+        summariser: summariser_cell,
+        embedder: embedder_cell,
+    };
+
+    // --- sequence: reprocess then held summary ------------------------------
+    orchestrator
+        .reprocess(&index, meeting_id)
+        .await
+        .expect("reprocess");
+    // Bound CPU generation while exercising the already-loaded chat model path.
+    let dir = orchestrator.ensure_model_path(&llm_entry.id).await.unwrap();
+    let held = summariser::LlamaSummariser::open(
+        llm_entry.weights_path(&dir).unwrap(),
+        summariser::SummariserConfig {
+            max_tokens: 32,
+            n_ctx: 4096,
+            n_gpu_layers: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(handles.summariser.set(std::sync::Arc::new(held)).is_ok());
+    crate::commands::run_held_summarise(&handles, meeting_id)
+        .await
+        .expect("run_held_summarise");
+
+    let check_models = |meta: &minutist_common::MeetingMeta| {
+        for (descriptor, entry) in [
+            (meta.asr_model.as_ref().unwrap(), nano_entry),
+            (meta.llm_model.as_ref().unwrap(), llm_entry),
+        ] {
+            let weights = &entry.runtime.as_ref().unwrap().weights;
+            let file = entry.files.iter().find(|f| &f.filename == weights).unwrap();
+            assert_eq!(descriptor.name, entry.id.0);
+            assert_eq!(descriptor.version, file.sha256);
+        }
+    };
+    check_models(&persistence::read_metadata(&dest_folder).unwrap());
+    // --- metadata edit + reload round-trip ------------------------------------
+    persistence::meeting_ops::update_metadata(&meetings_dir, meeting_id, |m| {
+        m.title = "0030 edited title".into();
+    })
+    .expect("edit metadata");
+
+    let meta2 = persistence::read_metadata(&dest_folder).expect("read metadata after edit");
+    assert_eq!(meta2.title, "0030 edited title");
+    check_models(&meta2);
+}
+
+/// Make `dst` resolve to the same bytes as `src`, preferring zero-copy.
+fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(src, dst).is_ok() {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(src, dst).is_ok() {
+            return;
+        }
+    }
+    std::fs::copy(src, dst).unwrap_or_else(|e| panic!("link/copy {src:?} -> {dst:?}: {e}"));
+}

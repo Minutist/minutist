@@ -3832,6 +3832,7 @@ dependencies = [
  "futures-util",
  "llama-cpp-2",
  "minutist-common",
+ "model-registry",
  "notes-crdt",
  "orchestrator",
  "persistence",

@@ -58,3 +58,8 @@ settings = { path = "../settings" }
 # unit test. Not a production edge — the production `orchestrator` dep above
 # provides the runtime path; this activates the `test-source` stub only in cfg(test).
 orchestrator = { path = "../orchestrator", features = ["test-source"] }
+# For the #0030 gated real-model test: `ModelRegistry` with the real catalogue
+# entries, so `ensure()` resolves the staged GGUF/ONNX files without a download.
+# Not a production edge — `ipc-bridge` reaches the registry only through the
+# orchestrator in production.
+model-registry = { path = "../model-registry" }

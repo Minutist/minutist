@@ -20,7 +20,7 @@ fn cpu_plan() -> GpuPlan {
 }
 
 #[test]
-fn asr_config_auto_keeps_parakeet_when_gpu_is_available() {
+fn asr_config_auto_routes_english_to_cohere_nano() {
     let config = resolve_asr_config(
         "English",
         AsrModelSelection::Auto,
@@ -32,7 +32,7 @@ fn asr_config_auto_keeps_parakeet_when_gpu_is_available() {
             ..cpu_plan()
         },
     );
-    assert_eq!(config.engine, AsrEngine::ParakeetEuV3);
+    assert_eq!(config.engine, AsrEngine::CohereNano);
     assert!(matches!(
         config.backend_for(config.engine),
         asr_transcribe_cpp::Backend::Auto
@@ -40,9 +40,9 @@ fn asr_config_auto_keeps_parakeet_when_gpu_is_available() {
 }
 
 #[test]
-fn asr_config_routes_qwen_and_respects_gpu_off() {
-    let large_qwen = resolve_asr_config(
-        "Arabic",
+fn asr_config_auto_routes_russian_to_ultra_and_respects_gpu_off() {
+    let routed_ultra = resolve_asr_config(
+        "Russian",
         AsrModelSelection::Auto,
         GpuAcceleration::Auto,
         true,
@@ -52,9 +52,9 @@ fn asr_config_routes_qwen_and_respects_gpu_off() {
             ..cpu_plan()
         },
     );
-    assert_eq!(large_qwen.engine, AsrEngine::Qwen17B);
+    assert_eq!(routed_ultra.engine, AsrEngine::ParakeetUltra);
     assert!(matches!(
-        large_qwen.backend_for(large_qwen.engine),
+        routed_ultra.backend_for(routed_ultra.engine),
         asr_transcribe_cpp::Backend::Auto
     ));
 
@@ -92,17 +92,129 @@ fn asr_config_explicit_selection_disables_cross_model_fallback() {
 #[test]
 fn asr_model_availability_falls_back_only_in_auto_mode() {
     assert_eq!(
-        select_available_asr_engine(AsrEngine::ParakeetEuV3, true, |engine| {
-            engine == AsrEngine::Qwen06B
+        select_available_asr_engine(AsrEngine::ParakeetUltra, true, |engine| {
+            matches!(engine, AsrEngine::ParakeetEuV3)
         }),
-        Some(AsrEngine::Qwen06B)
+        Some(AsrEngine::ParakeetEuV3)
     );
     assert_eq!(
-        select_available_asr_engine(AsrEngine::ParakeetEuV3, false, |engine| {
-            engine == AsrEngine::Qwen06B
+        select_available_asr_engine(AsrEngine::ParakeetUltra, false, |engine| {
+            matches!(engine, AsrEngine::ParakeetEuV3)
         }),
         None
     );
+}
+
+#[test]
+fn asr_config_rejects_explicit_selections_that_cannot_transcribe_the_language() {
+    // Ultra forced on a Cohere-only language: the resolved engine IS the
+    // choice, so it is Rejected — never silently substituted.
+    let ultra_japanese = resolve_asr_config(
+        "Japanese",
+        AsrModelSelection::ParakeetUltra,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(ultra_japanese.engine, AsrEngine::ParakeetUltra);
+    assert_eq!(ultra_japanese.route, AsrRoute::Rejected);
+
+    // Legacy v3 is European-only: Japanese is Rejected too.
+    let v3_japanese = resolve_asr_config(
+        "Japanese",
+        AsrModelSelection::ParakeetTdtV3,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(v3_japanese.engine, AsrEngine::ParakeetEuV3);
+    assert_eq!(v3_japanese.route, AsrRoute::Rejected);
+
+    // An installed Qwen tier covers Russian: Direct, no rejection.
+    let qwen_russian = resolve_asr_config(
+        "Russian",
+        AsrModelSelection::Qwen17B,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(qwen_russian.engine, AsrEngine::Qwen17B);
+    assert_eq!(qwen_russian.route, AsrRoute::Direct);
+}
+
+#[test]
+fn asr_fallback_never_crosses_to_a_model_that_cannot_transcribe_the_language() {
+    // Auto + Japanese resolves to Cohere. With only v3 installed, the
+    // language-filtered candidate check must not fall to v3: its catalogue
+    // list is European-only, so it cannot transcribe Japanese.
+    let config = resolve_asr_config(
+        "Japanese",
+        AsrModelSelection::Auto,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert_eq!(config.engine, AsrEngine::CohereNano);
+    let language = config.language.as_deref();
+    let candidate = |engine: AsrEngine| {
+        engine == AsrEngine::ParakeetEuV3 && language.map_or(true, |code| supports(engine, code))
+    };
+    assert_eq!(
+        select_available_asr_engine(config.engine, config.allow_fallback, candidate),
+        None,
+        "a fallback candidate that cannot transcribe the language must not be selected"
+    );
+
+    // The same candidate IS eligible with no manual language (detection).
+    let auto_no_language = resolve_asr_config(
+        "Auto",
+        AsrModelSelection::Auto,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    let candidate = |engine: AsrEngine| engine == AsrEngine::ParakeetEuV3;
+    assert_eq!(
+        select_available_asr_engine(
+            auto_no_language.engine,
+            auto_no_language.allow_fallback,
+            candidate
+        ),
+        Some(AsrEngine::ParakeetEuV3)
+    );
+}
+
+#[test]
+fn missing_model_context_limits_legacy_wording_to_v3_and_qwen() {
+    let v3 = resolve_asr_config(
+        "English",
+        AsrModelSelection::ParakeetTdtV3,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert!(missing_model_context(&v3).contains("legacy"));
+
+    let qwen = resolve_asr_config(
+        "English",
+        AsrModelSelection::Qwen06B,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    assert!(missing_model_context(&qwen).contains("legacy"));
+
+    // Ultra and Cohere are downloadable new routes: never labelled legacy.
+    let ultra = resolve_asr_config(
+        "English",
+        AsrModelSelection::ParakeetUltra,
+        GpuAcceleration::Off,
+        false,
+        cpu_plan(),
+    );
+    let context = missing_model_context(&ultra);
+    assert!(!context.contains("legacy"));
+    assert!(context.contains("download"));
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //!
 //! Gated on `MINUTIST_TC_COHERE_PATH` (Cohere Transcribe 2 full Q8 GGUF),
 //! `MINUTIST_TC_LID_PATH` (VoxLingua107 language-ID GGUF) and
-//! `MINUTIST_TC_QWEN17_PATH` (Qwen3-ASR 1.7B Q8 GGUF, the routing partner).
+//! `MINUTIST_TC_ULTRA_PATH` (Parakeet Ultra Q8 GGUF, the routing partner).
 //!
 //! Assertions stay structural (provenance presence, absent detected labels,
 //! timestamp offsets, non-empty output) rather than exact transcript text.
@@ -14,19 +14,19 @@ use asr_transcribe_cpp::{Backend, RoutingConfig, SpeechBackend, SpeechConfig};
 use minutist_common::{AsrBackend, AudioChunk, Segment};
 
 const COHERE_ID: &str = "cohere-transcribe-2.0-q8_0";
-const QWEN_ID: &str = "qwen3-asr-1.7b-q8_0";
+const ULTRA_ID: &str = "parakeet-ultra-q8_0";
 
 struct Paths {
     cohere: PathBuf,
     lid: PathBuf,
-    qwen: PathBuf,
+    ultra: PathBuf,
 }
 
 fn gated_paths() -> Option<Paths> {
     Some(Paths {
         cohere: std::env::var_os("MINUTIST_TC_COHERE_PATH")?.into(),
         lid: std::env::var_os("MINUTIST_TC_LID_PATH")?.into(),
-        qwen: std::env::var_os("MINUTIST_TC_QWEN17_PATH")?.into(),
+        ultra: std::env::var_os("MINUTIST_TC_ULTRA_PATH")?.into(),
     })
 }
 
@@ -38,9 +38,9 @@ fn config(paths: &Paths, language: Option<&str>, routed: bool) -> SpeechConfig {
         language: language.map(str::to_owned),
         routing: routed.then(|| RoutingConfig {
             lid_path: paths.lid.clone(),
-            qwen_path: paths.qwen.clone(),
-            qwen_id: QWEN_ID.into(),
-            qwen_backend: Backend::Cpu,
+            ultra_path: paths.ultra.clone(),
+            ultra_id: ULTRA_ID.into(),
+            ultra_backend: Backend::Cpu,
         }),
     }
 }
@@ -82,7 +82,7 @@ fn assert_speech_present(segments: &[Segment], label: &str) {
 }
 
 #[test]
-#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_QWEN17_PATH"]
+#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_ULTRA_PATH"]
 fn auto_cohere_without_routing_reports_no_detected_language() {
     let Some(paths) = gated_paths() else {
         return;
@@ -110,7 +110,7 @@ fn auto_cohere_without_routing_reports_no_detected_language() {
 }
 
 #[test]
-#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_QWEN17_PATH"]
+#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_ULTRA_PATH"]
 fn explicit_english_with_routing_reports_no_detected_language() {
     let Some(paths) = gated_paths() else {
         return;
@@ -139,7 +139,7 @@ fn explicit_english_with_routing_reports_no_detected_language() {
 }
 
 #[test]
-#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_QWEN17_PATH"]
+#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_ULTRA_PATH"]
 fn segment_times_are_absolute_to_the_recording_clock() {
     let Some(paths) = gated_paths() else {
         return;
@@ -183,7 +183,7 @@ fn segment_times_are_absolute_to_the_recording_clock() {
 }
 
 #[test]
-#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_QWEN17_PATH"]
+#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_ULTRA_PATH"]
 fn sequential_chunks_with_repeated_speech_are_not_dropped() {
     let Some(paths) = gated_paths() else {
         return;
@@ -213,4 +213,44 @@ fn sequential_chunks_with_repeated_speech_are_not_dropped() {
             seg.start_ms
         );
     }
+}
+
+#[test]
+#[ignore = "requires MINUTIST_TC_COHERE_PATH, MINUTIST_TC_LID_PATH and MINUTIST_TC_ULTRA_PATH"]
+fn explicit_russian_with_routing_routes_to_ultra_without_a_hint() {
+    let Some(paths) = gated_paths() else {
+        return;
+    };
+    let pcm = load_librispeech_0();
+
+    // Russian is Ultra-only: with routing the explicit language must build
+    // the Ultra route, which decodes with no recogniser hint (status 10 on
+    // any hint) and keeps the evidence in user_language alone.
+    let mut backend = SpeechBackend::new(config(&paths, Some("ru"), true))
+        .expect("routing config with an Ultra-supported language must load");
+    let segments = backend
+        .transcribe_chunk(&chunk(&pcm, 0))
+        .expect("explicit russian transcription must succeed");
+
+    assert_speech_present(&segments, "explicit russian");
+    for seg in &segments {
+        let asr = seg.asr.as_ref().expect("segment must carry ASR provenance");
+        assert_eq!(
+            asr.model_id, ULTRA_ID,
+            "the explicit route must decode with Parakeet Ultra"
+        );
+        assert_eq!(
+            asr.user_language.as_deref(),
+            Some("ru"),
+            "manual language must be recorded as the user's choice"
+        );
+        assert_eq!(
+            asr.requested_language, None,
+            "Ultra receives no recogniser hint, so none may be requested"
+        );
+    }
+    assert!(
+        segments.iter().any(|s| !s.words.is_empty()),
+        "Ultra must produce native word timestamps"
+    );
 }

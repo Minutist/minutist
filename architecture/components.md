@@ -203,22 +203,38 @@ See `crates/vad-chunker/src/lib.rs` for implementation detail.
 
 Legacy sherpa-onnx Parakeet TDT v3 implementation. It remains in the workspace
 only until A5 deletes it; production orchestrator code no longer depends on it.
+The selectable `parakeet_tdt_v3` route runs on transcribe.cpp's v3 GGUF,
+not on this crate.
 
 **Dependency shape:** `common`-only leaf.
 
 ### `asr-transcribe-cpp`
 **Crate:** `crates/asr-transcribe-cpp`
 
-`transcribe-cpp` binding hosting NVIDIA Parakeet TDT 0.6B v3 (GGUF Q8_0, the
-European-language engine with native word-level timestamps) and Qwen3-ASR 0.6B
-and 1.7B (single-file GGUFs, broad-language auto-detect). Opt-in Cohere Transcribe 2 Nano and full use verbatim output with native word timing. Language routing pairs either size with Qwen 1.7B and VoxLingua107. Existing Auto settings retain their original selection policy.
+`transcribe-cpp` binding hosting the ASR engines, each from one self-contained
+single-file GGUF:
+
+- **Parakeet TDT 0.6B v3** (legacy, installed explicit/offline only) and
+  **Parakeet Ultra** (the current Parakeet route): European-language engines
+  with native word-level timestamps. v3 and Ultra share one catalogue language
+  list. Ultra never receives a recogniser language hint (it fails natively with
+  status 10 on any hint, including `"auto"`), so the user's choice reaches
+  provenance only.
+- **Cohere Transcribe 2 Nano and full** (the current default engine): 14 languages
+  (`en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`,
+  `vi`, `ar`). Verbatim output with native word timing.
+- **Qwen3-ASR 0.6B and 1.7B** (legacy, installed explicit/offline only):
+  broad-language auto-detect, no word timing.
+- **VoxLingua107 ECAPA** is a language-identification model, not a
+  recogniser; `SpeechBackend`'s routed Auto path uses it to identify language
+  per six-second voiced window.
 
 **Owns:** each model/session lifecycle, mapping
 `transcribe_cpp::result::{Transcript, Segment, Word}` to
 `common::{Segment, WordTimestamp}`, and per-segment ASR provenance. A session is reused until the engine changes. Only the recogniser's returned language is a detected language. User choice, routing evidence and requested language stay separate through persistence and display.
 
 **Boundary:** the orchestrator resolves model availability and `Backend` placement
-before constructing the config. The crate receives resolved local GGUF paths and placement, never settings or a downloader. A routed selection can switch only between the requested Cohere size and Qwen 1.7B at speech boundaries. A manual language bypasses identification. A forced engine cannot switch.
+before constructing the config. The crate receives resolved local GGUF paths and placement, never settings or a downloader. A routed selection can switch only between its Cohere size and Parakeet Ultra at speech boundaries, on VoxLingua107 audio evidence; an explicit manual language bypasses identification. A forced engine cannot switch, and a manual language the resolved engine cannot transcribe is rejected rather than substituted.
 
 **Native runtime:** Windows builds link transcribe.cpp/GGML as shared DLLs,
 separate from the statically linked llama.cpp text-inference runtime. Portable
@@ -304,6 +320,14 @@ orchestrator uses, throttled to ~10Hz and reported against each entry's
 aggregate byte total so multi-file models drive one monotonic bar;
 verification failures return to the `ensure` caller rather than the
 broadcast bus; manifest URLs must pin an immutable commit revision.
+
+**No automatic downloads.** The registry downloads only when a caller invokes
+`ensure` — the onboarding wizard, the Models download surface, or an explicit
+user action. Nothing in the live pipeline, the prewarm path, or the ASR worker
+triggers a download: a missing model surfaces as an actionable error, never as
+a silent fetch. Legacy catalogue entries (Parakeet v3, Qwen 0.6B/1.7B) are
+install-time-only for existing installs; the current downloadable routes are
+Parakeet Ultra, Cohere Transcribe 2 Nano/full, and VoxLingua107.
 
 **Dependency shape:** consumed by `app-main` and `orchestrator` for verified
 model resolution. IPC consumers use the common catalogue and resolve cache
@@ -465,6 +489,11 @@ level meter, and the live pipeline:
 additive live-diarizer hint layered on top. Resolves the persistent ASR model
 selection, language route, model availability fallback, and CPU/GPU placement
 for live and offline entry points.
+Model resolution is offline: a model counts only when the registry reports it
+`Available`, and a missing model is never downloaded here — the worker emits
+one actionable error and retries later flushes so a completed download can
+recover transcription.
+
 Kicks off `diarizer`'s on-stop pass, and offers offline companion operations
 (re-transcribe, re-diarize, reprocess, read-only relisten/window extraction,
 voiceprint enrolment) over a finished meeting. Fans out `AppEvent` (transcript
@@ -601,6 +630,15 @@ field — the new prep-first default applies to everyone, the same pattern
 prep screen (`ipc-bridge`'s `create_meeting`); on: recording starts the
 instant a new meeting is created (the legacy behaviour, restored as an
 explicit opt-in). See `persistence`/`orchestrator` above.
+
+**`asr_model_selection: AsrModelSelection`** (`#[serde(default = ...)]` =
+`Auto` for a fresh store AND an older store missing the field). The persistent
+ASR model contract: Auto, Parakeet TDT v3, Parakeet Ultra, Qwen 0.6B,
+Qwen 1.7B, Cohere Nano, Cohere Full, Routed Nano, Routed Full. The Qwen
+variants carry explicit Serde names to match the frontend bindings. It is
+resolved once at recording start and for every offline ASR entry point by
+`orchestrator::runner::resolve_asr_config`; `GpuAcceleration` still decides
+placement only, never the engine. See `cross-cutting.md` — "ASR engine routing".
 
 ### `doc-convert`
 **Crate:** `crates/doc-convert`

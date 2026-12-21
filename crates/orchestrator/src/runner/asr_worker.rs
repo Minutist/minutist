@@ -14,7 +14,7 @@ pub(crate) enum AsrRoute {
     /// Load the engine alone.
     Direct,
     /// Routed Auto without a manual language: Cohere primary, switching to
-    /// Qwen 1.7B or VoxLingua107 identification at speech boundaries.
+    /// Parakeet Ultra or VoxLingua107 identification at speech boundaries.
     Identify,
     /// Explicit language that the selected model family cannot transcribe.
     Rejected,
@@ -35,7 +35,9 @@ pub(crate) struct ResolvedAsrConfig {
 impl ResolvedAsrConfig {
     pub(crate) fn backend_for(&self, engine: AsrEngine) -> Backend {
         match engine {
-            AsrEngine::ParakeetEuV3 => self.parakeet_backend.clone(),
+            // Parakeet (legacy v3 and Ultra) runs on its own provider, placed by
+            // the GPU probe rather than the llama.cpp ASR-tier budget.
+            AsrEngine::ParakeetEuV3 | AsrEngine::ParakeetUltra => self.parakeet_backend.clone(),
             AsrEngine::Qwen06B
             | AsrEngine::Qwen17B
             | AsrEngine::CohereNano
@@ -50,6 +52,44 @@ fn placement(gpu: GpuAcceleration, available: bool) -> Backend {
         GpuAcceleration::On => Backend::Auto,
         GpuAcceleration::Auto if available => Backend::Auto,
         GpuAcceleration::Auto => Backend::Cpu,
+    }
+}
+
+/// Whether `engine`'s catalogue language list accepts `code`.
+///
+/// v3 and Ultra share one European language list; the Qwen tiers share the
+/// broad list; Cohere Nano and full share theirs. Blank and `auto` are never
+/// accepted by any of them.
+pub(crate) fn supports(engine: AsrEngine, code: &str) -> bool {
+    match engine {
+        AsrEngine::ParakeetEuV3 | AsrEngine::ParakeetUltra => {
+            minutist_common::parakeet_ultra_supports(code)
+        }
+        AsrEngine::Qwen06B | AsrEngine::Qwen17B => minutist_common::qwen_supports(code),
+        AsrEngine::CohereNano | AsrEngine::CohereFull => minutist_common::cohere_supports(code),
+    }
+}
+
+/// Resolve the ASR route for one selection / engine / language triple.
+///
+/// A manual language on a routed selection identifies per speech window. A
+/// manual language the resolved engine cannot transcribe is `Rejected` for
+/// EVERY selection — the resolved engine IS the manual choice, so nothing else
+/// can stand in and no language is ever silently substituted. Everything else
+/// is `Direct`.
+fn resolve_route(
+    model_selection: AsrModelSelection,
+    engine: AsrEngine,
+    language: Option<&str>,
+) -> AsrRoute {
+    let routed = matches!(
+        model_selection,
+        AsrModelSelection::RoutedNano | AsrModelSelection::RoutedFull
+    );
+    match language {
+        None if routed => AsrRoute::Identify,
+        Some(code) if !supports(engine, code) => AsrRoute::Rejected,
+        _ => AsrRoute::Direct,
     }
 }
 
@@ -69,20 +109,7 @@ pub(crate) fn resolve_asr_config(
         gpu_plan.effective_prefer_large,
     );
     let language = minutist_common::asr_language_code(transcription_language).map(str::to_owned);
-    let routed = matches!(
-        model_selection,
-        AsrModelSelection::RoutedNano | AsrModelSelection::RoutedFull
-    );
-    let route = match &language {
-        None if routed => AsrRoute::Identify,
-        Some(code)
-            if matches!(engine, AsrEngine::CohereNano | AsrEngine::CohereFull)
-                && !minutist_common::cohere_supports(code) =>
-        {
-            AsrRoute::Rejected
-        }
-        _ => AsrRoute::Direct,
-    };
+    let route = resolve_route(model_selection, engine, language.as_deref());
 
     ResolvedAsrConfig {
         engine,
@@ -98,13 +125,20 @@ pub(crate) fn resolve_asr_config(
 pub(crate) fn missing_model_context(config: &ResolvedAsrConfig) -> &'static str {
     match config.route {
         AsrRoute::Identify => {
-            "routed Auto needs the selected Cohere model, Qwen 1.7B and VoxLingua107 downloaded; download them or choose a manual language"
+            "routed Auto needs the selected Cohere model, Parakeet Ultra and VoxLingua107 downloaded; download them or pick a supported manual language"
         }
         AsrRoute::Rejected => {
             "selected ASR model does not support the chosen language; pick a supported language or another model"
         }
         _ if config.allow_fallback => "no permitted Auto ASR model is downloaded",
-        _ => "selected ASR model is not downloaded",
+        // Legacy (installed-only) v3/Qwen models are never re-downloaded: point
+        // at an alternative instead of suggesting a download. Ultra and Cohere
+        // are downloadable new routes and keep the download suggestion.
+        _ if matches!(
+            config.engine,
+            AsrEngine::ParakeetEuV3 | AsrEngine::Qwen06B | AsrEngine::Qwen17B
+        ) => "selected legacy ASR model is not installed; choose another ASR model",
+        _ => "selected ASR model is not installed; download it or choose another ASR model",
     }
 }
 /// The ASR worker runs as a dedicated `spawn_blocking` task. It drains
@@ -154,8 +188,8 @@ pub(super) fn run_asr_worker(
         }
     };
 
-    // Production path: lazily-initialised ASR backend (Parakeet or a Qwen tier,
-    // chosen by `engine`) wrapped in an Option.
+    // Production path: lazily-initialised ASR backend (Cohere, Parakeet Ultra
+    // or a legacy installed model, chosen by `engine`) wrapped in an Option.
     // Test path: the prebuilt backend is used directly.
     let mut lazy_runtime: Option<Box<dyn AsrBackend + Send>> = None;
     // A selected model may be removed or finish downloading after recording
@@ -240,8 +274,8 @@ pub(super) fn run_asr_worker(
                 pb.as_mut()
             } else {
                 // Lazy-initialise the ASR backend on the first flush (production
-                // path). The engine (Parakeet vs a Qwen tier) was resolved at start
-                // from the transcription-language setting.
+                // path). The engine (Cohere, Ultra or a legacy installed model)
+                // was resolved from the transcription-language setting.
                 if lazy_runtime.is_none() {
                     // `init_asr_backend` runs at most once (lazy init), but the
                     // borrow checker can't see that across the loop, so clone the
@@ -339,6 +373,7 @@ pub(crate) fn engine_model(engine: AsrEngine) -> &'static minutist_common::Model
     use minutist_common::{model_for_purpose, ModelPurpose};
     model_for_purpose(match engine {
         AsrEngine::ParakeetEuV3 => ModelPurpose::ParakeetTdtV3,
+        AsrEngine::ParakeetUltra => ModelPurpose::ParakeetUltra,
         AsrEngine::Qwen06B => ModelPurpose::Qwen06b,
         AsrEngine::Qwen17B => ModelPurpose::Qwen17b,
         AsrEngine::CohereNano => ModelPurpose::CohereNano,
@@ -347,8 +382,10 @@ pub(crate) fn engine_model(engine: AsrEngine) -> &'static minutist_common::Model
 }
 
 /// Resolve an available engine without changing the forced-selection contract.
-/// Auto preserves the existing missing-model fallback order; forced choices
-/// never cross to another model.
+/// Auto preserves the legacy fallback order — installed Parakeet v3 then the
+/// installed Qwen tiers — so a missing Auto model never downloads a retired
+/// model and never crosses to another language family. Forced choices never
+/// cross to another model.
 pub(crate) fn select_available_asr_engine(
     engine: AsrEngine,
     allow_fallback: bool,
@@ -362,8 +399,11 @@ pub(crate) fn select_available_asr_engine(
     }
 
     [
-        AsrEngine::Qwen06B,
+        // Legacy order: Parakeet v3 first, then the Qwen tiers. Parakeet Ultra
+        // is deliberately absent — Auto reaches Ultra through
+        // `asr_engine_for_selection`, never as a fallback target.
         AsrEngine::ParakeetEuV3,
+        AsrEngine::Qwen06B,
         AsrEngine::Qwen17B,
     ]
     .into_iter()
@@ -384,11 +424,18 @@ pub(super) async fn init_asr_backend(
     }
 
     let is_available = |id: &ModelId| -> bool { local_weights_dir(model_registry, id).is_some() };
-
+    // A fallback candidate must also be able to transcribe the configured
+    // language: Auto + Japanese must never fall to v3, whose catalogue list is
+    // European-only. With no manual language every candidate stays eligible —
+    // language is detected at run time.
+    let language = asr_config.language.as_deref();
     let engine = match select_available_asr_engine(
         asr_config.engine,
         asr_config.allow_fallback,
-        |candidate| is_available(&engine_model(candidate).id),
+        |candidate| {
+            is_available(&engine_model(candidate).id)
+                && language.map_or(true, |code| supports(candidate, code))
+        },
     ) {
         Some(engine) => engine,
         None => {
@@ -406,11 +453,12 @@ pub(super) async fn init_asr_backend(
         }
     };
     if asr_config.route == AsrRoute::Identify
-        && !(is_available(&engine_model(AsrEngine::Qwen17B).id) && is_available(&lid_model().id))
+        && !(is_available(&engine_model(AsrEngine::ParakeetUltra).id)
+            && is_available(&lid_model().id))
     {
         tracing::debug!(
             target: "orchestrator",
-            "routed Auto needs Qwen 1.7B and VoxLingua107 downloaded; skipping flush"
+            "routed Auto needs Parakeet Ultra and VoxLingua107 downloaded; skipping flush"
         );
         return Ok(None);
     }
@@ -426,9 +474,9 @@ pub(super) async fn init_asr_backend(
     let model_path = local_weights(model_registry, &model_id)?;
 
     let backend: Box<dyn AsrBackend + Send> = if asr_config.route == AsrRoute::Identify {
-        let qwen_id = engine_model(AsrEngine::Qwen17B).id.clone();
+        let ultra_id = engine_model(AsrEngine::ParakeetUltra).id.clone();
         let lid_id = lid_model().id.clone();
-        let qwen_path = local_weights(model_registry, &qwen_id)?;
+        let ultra_path = local_weights(model_registry, &ultra_id)?;
         let lid_path = local_weights(model_registry, &lid_id)?;
         Box::new(SpeechBackend::new(SpeechConfig {
             model_path,
@@ -437,9 +485,9 @@ pub(super) async fn init_asr_backend(
             language: None,
             routing: Some(RoutingConfig {
                 lid_path,
-                qwen_path,
-                qwen_id: qwen_id.0.clone(),
-                qwen_backend: asr_config.backend_for(AsrEngine::Qwen17B),
+                ultra_path,
+                ultra_id: ultra_id.0.clone(),
+                ultra_backend: asr_config.backend_for(AsrEngine::ParakeetUltra),
             }),
         })?)
     } else {
@@ -449,6 +497,16 @@ pub(super) async fn init_asr_backend(
                 config.backend = asr_config.backend_for(engine);
                 config.user_language = asr_config.language.clone();
                 Box::new(ParakeetBackend::new(config)?)
+            }
+            AsrEngine::ParakeetUltra => {
+                // Ultra decodes with no recogniser language hint (any hint, even
+                // "auto", fails natively with status 10); the chosen language is
+                // recorded as provenance only. `new_ultra` builds the session the
+                // same way v3 does but stamps Ultra provenance.
+                let mut config = ParakeetConfig::new(model_path);
+                config.backend = asr_config.backend_for(engine);
+                config.user_language = asr_config.language.clone();
+                Box::new(ParakeetBackend::new_ultra(config)?)
             }
             AsrEngine::CohereNano | AsrEngine::CohereFull => {
                 Box::new(SpeechBackend::new(SpeechConfig {

@@ -409,27 +409,28 @@ profile is unacceptable.
 
 ## ASR engine routing
 
-Three ASR families sit behind `common::AsrBackend`. `asr-transcribe-cpp` runs all of them through `transcribe.cpp`, each model from one self-contained single-file GGUF:
+Four ASR model families sit behind `common::AsrBackend`. `asr-transcribe-cpp` runs all of them through `transcribe.cpp`, each model from one self-contained single-file GGUF:
 
-- **NVIDIA Parakeet TDT v3**: English and 24 European languages, with native word timestamps.
-- **Cohere Transcribe 2 Nano and full** (opt-in): `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`, `vi`, `ar`. Verbatim output with native word timing.
-- **Qwen3-ASR 0.6B and 1.7B**: broad-language auto-detect. Qwen produces text for Arabic, but it has no word timing for any language.
+- **NVIDIA Parakeet TDT v3** (legacy, installed explicit/offline only): English and 24 European languages, with native word timestamps.
+- **Parakeet Ultra** (the current Parakeet route): the same 25 European languages and native word timestamps as v3, with one behavioural difference — Ultra never receives a recogniser language hint (it fails natively with status 10 on any hint, including `"auto"`), so the user's choice reaches provenance only. v3 and Ultra share one catalogue language list (`parakeet_ultra_supports`).
+- **Cohere Transcribe 2 Nano and full** (the current default engine): `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`, `vi`, `ar`. Verbatim output with native word timing.
+- **Qwen3-ASR 0.6B and 1.7B** (legacy, installed explicit/offline only): broad-language auto-detect. Qwen produces text for Arabic, but it has no word timing for any language.
 
-`asr-parakeet` is the legacy sherpa-onnx int8 Parakeet crate, pending A5 deletion. It is not selectable.
+`asr-parakeet` is the legacy sherpa-onnx int8 Parakeet crate, pending A5 deletion. It is not selectable; the selectable `parakeet_tdt_v3` route runs on transcribe.cpp's v3 GGUF, not on the legacy crate.
 
 VoxLingua107 ECAPA (`lang-id-voxlingua107-ecapa-q8_0`) is a language-identification model, not a recogniser. Its output is a routing estimate only and is never reported as a detected language.
 
-`settings.asr_model_selection: AsrModelSelection` is the persistent model contract. Its variants are Auto, Parakeet TDT v3, Qwen 0.6B, Qwen 1.7B, Cohere Nano, Cohere Full, Routed Nano, and Routed Full. The Qwen variants have explicit Serde names to match the frontend bindings, since automatic snake_case conversion produces different names around the tier digits. It is resolved once at recording start and for every offline ASR entry point by `runner::resolve_asr_config`; its pure route is `common::asr_engine_for_selection`:
+`settings.asr_model_selection: AsrModelSelection` is the persistent model contract. Its variants are Auto, Parakeet TDT v3, Parakeet Ultra, Qwen 0.6B, Qwen 1.7B, Cohere Nano, Cohere Full, Routed Nano, and Routed Full. The Qwen variants have explicit Serde names to match the frontend bindings, since automatic snake_case conversion produces different names around the tier digits. It is resolved once at recording start and for every offline ASR entry point by `runner::resolve_asr_config`; its pure route is `common::asr_engine_for_selection`:
 
-- **Auto** (default): unchanged. An explicitly selected Parakeet-supported language routes to Parakeet. `Auto-detect`, Arabic, and every other language route to Qwen 1.7B only when `GpuPlan::effective_prefer_large` is true, otherwise Qwen 0.6B.
-- **Parakeet TDT v3**, **Cohere Nano**, **Cohere Full**, **Qwen 0.6B**, and **Qwen 1.7B** force that engine and never switch. Forced Parakeet outside its language set remains selected and the UI warns; it is not silently replaced.
-- **Routed Nano** and **Routed Full** pair the matching Cohere size with Qwen 1.7B. Routing switches between those two engines only at speech boundaries, using the VoxLingua107 estimate as evidence. An explicit transcription language bypasses identification and never switches on routing evidence.
+- **Auto** (default): language-first. An explicitly selected language Cohere supports (or `Auto-detect`/blank) routes to Cohere Nano; an explicit language only Parakeet Ultra supports (e.g. Russian) routes to Parakeet Ultra. Auto never resolves to a Qwen tier, and GPU availability never changes the engine.
+- **Parakeet TDT v3**, **Parakeet Ultra**, **Cohere Nano**, **Cohere Full**, **Qwen 0.6B**, and **Qwen 1.7B** force that engine and never switch. A forced engine outside its language set remains selected and the UI warns; it is not silently replaced.
+- **Routed Nano** and **Routed Full** pair the matching Cohere size with Parakeet Ultra and VoxLingua107. With Auto language the router identifies per six-second voiced window and switches engine only at speech boundaries, on two consecutive confident windows (top candidate ≥ 0.9 probability, leading the unrestricted runner-up by ≥ 0.8); a language neither engine supports is an actionable `AppError::Unsupported`, never a silent substitution. An explicit transcription language bypasses identification and never switches on routing evidence; a manual language the resolved engine cannot transcribe is rejected, not substituted. Routed never resolves to Qwen.
 
-Each segment carries `Segment.asr: Option<AsrProvenance>`, with `model_id`, `user_language`, `routing_language`, `requested_language`, and `detected_language`. Each language field is an `Option<String>`. An unknown field is absent, never guessed. `detected_language` is set only from the language the recogniser returned; the VoxLingua107 estimate goes only to `routing_language`.
+Each segment carries `Segment.asr: Option<AsrProvenance>`, with `model_id`, `user_language`, `routing_language`, `requested_language`, and `detected_language`. Each language field is an `Option<String>`. An unknown field is absent, never guessed. `detected_language` is set only from the language the recogniser returned when detection was requested (no hint sent); the VoxLingua107 estimate goes only to `routing_language`, and Ultra's `requested_language` stays absent because no hint is sent.
 
-Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet to transcribe.cpp's CPU backend and places Qwen on CPU. `On` requests transcribe.cpp's automatic GPU backend and offloads all Qwen layers. In `Auto`, Qwen uses GPU only when `GpuPlan::asr_gpu` permits it, while Parakeet requests it whenever the shared probe found a GPU. GPU availability never changes a supported-language Auto route from Parakeet to Qwen.
+Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet (v3 and Ultra) and Cohere to transcribe.cpp's CPU backend and places the legacy Qwen models on CPU. `On` requests transcribe.cpp's automatic GPU backend. In `Auto`, Cohere/Qwen use GPU only when `GpuPlan::asr_gpu` permits it, while Parakeet requests it whenever the shared probe found a GPU. GPU availability never changes a language-supported Auto route between Cohere and Ultra.
 
-Model availability is separate again. The UI computes the current selection's permitted model IDs before enabling Start and shows a download card for its first compatible candidate when none is available. A forced engine permits only its own model. A routed selection permits both the matching Cohere size and Qwen 1.7B, because routing can switch between them. Only Auto keeps the historical available-model fallback order: Qwen 0.6B, Parakeet, then Qwen 1.7B, skipping its routed engine. If all permitted models disappear after a recording starts, the worker emits one `AppError::ModelLoad` and retries later flushes so a completed download can recover transcription. The automatic Qwen-1.7B prewarm is retained only when Auto resolves to that tier; explicit selections are downloaded through Models.
+Model availability is separate again. The UI computes the current selection's required model IDs before enabling Start and shows download cards for every missing required model. A forced engine requires only its own model. A routed Auto selection requires the chosen Cohere size, Parakeet Ultra and VoxLingua107 together, because routing can switch between them; a routed selection with an explicit language requires only the engine that supports it. Auto keeps the historical available-model fallback order — installed Parakeet v3 first, then the Qwen tiers — so a missing Auto model never downloads a retired model and never crosses to another language family; Ultra is never a fallback target. A fallback candidate must also be able to transcribe the configured language. If all permitted models disappear after a recording starts, the worker emits one actionable error and retries later flushes so a completed download can recover transcription. Nothing downloads automatically: every model is downloaded through the Models download surface or onboarding.
 
 Once the permitted models are cached, recognition runs on-device without network access. No recognition of every language is guaranteed: each engine has its own language list, and audio outside all of them is not guaranteed to be recognised.
 
@@ -710,6 +711,20 @@ be selected as ASR weights. If the declared weights are absent or the wrong
 size, the model remains missing and the download prompt provisions the current
 catalogue entry.
 
+**Legacy availability.** The catalogue distinguishes downloadable routes from
+legacy entries kept only for existing installs. Parakeet Ultra, Cohere
+Transcribe 2 Nano/full, and VoxLingua107 are the current downloadable routes.
+Parakeet TDT v3 and both Qwen tiers are legacy: they remain selectable when
+already installed (explicit/offline), are never offered as new downloads, and
+never appear as Auto fallback targets. There are no automatic downloads
+anywhere in the pipeline — see "ASR engine routing" and `components.md`:
+`model-registry::ensure` runs only from an explicit user action (onboarding or
+the Models download surface).
+Nemotron 3.5 ASR is withheld from the catalogue entirely (timing; it would add
+30 new-catalogue languages, not the 33 shipped): a confirmed Hindi/Turkish/
+Norwegian Bokmål routing window is an actionable unsupported-language error
+until it is wired.
+
 - A model is identified by a stable `ModelId` (e.g.
   `qwen3-asr-0.6b-q8_0`).
 - `model-registry::ensure(model_id)` resolves to a local path; downloads
@@ -785,8 +800,8 @@ The FIRST record lazy-loads the routed ASR backend (the cold ASR model
 load is ~29 s) on the ASR-worker thread's first flush, which looks dead and makes
 the live transcript fall behind (forcing the post-stop re-transcribe). To remove
 that cold path the orchestrator exposes `prewarm_asr()`: it resolves the engine
-from `settings.transcription_language` (+ the GPU-model opt-in) exactly as
-`start()` does, builds the backend on `spawn_blocking`, and holds the
+from `settings.transcription_language` and `settings.asr_model_selection`
+exactly as `start()` does, builds the backend on `spawn_blocking`, and holds the
 backend together with its resolved inference configuration in a process cache.
 The first `start()` whose model, language and placement match **takes** that
 backend and hands it to the runner; a mismatch or empty cache uses lazy worker
@@ -1200,8 +1215,8 @@ categories. Cross-cutting rules:
 
 - **Cadence yields under ASR backpressure.** The driver also watches the shared
   `AppEvent` bus for the orchestrator's dedicated `AppEvent::AsrBackpressure`
-  signal (see "ASR flush backpressure" in `components.md`), emitted when the
-  runner drops the oldest pending flush. This is a NON-error event, distinct
+  signal, emitted by `orchestrator::runner`'s drain loop when it drops the
+  oldest pending flush. This is a NON-error event, distinct
   from `ErrorOccurred` — the webview ignores it, so backpressure never surfaces
   as a user-facing error even though it drives this cooldown. On receipt (for
   the driver's own meeting) it sets a cooldown (`asr_pressure_until`, 8 s) during
@@ -2559,12 +2574,15 @@ Enabling a feature makes a GPU backend available, but runtime placement is
 selected by the tri-state `settings.gpu_acceleration: GpuAcceleration` (default
 `Auto`):
 
-- **`Auto`** (default) uses `GpuPlan::asr_gpu` for Qwen and a successful shared
-  GPU probe for Parakeet; otherwise each runs on CPU.
+- **`Auto`** (default) uses `GpuPlan::asr_gpu` for Cohere and the legacy Qwen
+  tiers and a successful shared GPU probe for Parakeet (v3 and Ultra);
+  otherwise each runs on CPU.
 - **`On`** requests transcribe.cpp's automatic GPU backend for either engine.
-  The VRAM plan still decides whether Auto chooses Qwen 1.7B or Qwen 0.6B.
 - **`Off`** explicitly configures transcribe.cpp's CPU backend for either
   engine, without probing.
+
+Engine choice and placement are separate contracts: `GpuAcceleration` never
+changes which engine Auto resolves to (see "ASR engine routing").
 
 In a CPU-only build, transcribe.cpp resolves these requests to CPU, so the
 setting remains a safe no-op.
@@ -2584,10 +2602,13 @@ build CPU-only):
   composes both (always passing `prefer_large_asr = true`) — the one call every
   model-load decision site uses, so a decision never probes twice.
 
-**Policy.** `GpuPlan` budgets the summariser first, then Qwen against remaining
-headroom. In Auto, `effective_prefer_large` selects Qwen 1.7B only when that
-tier fits; otherwise Auto selects Qwen 0.6B. Explicit Qwen 1.7B selection does
-not change to Qwen 0.6B when CPU placement is selected, because model choice
+**Policy.** `GpuPlan` budgets the summariser first, then the ASR tier against
+remaining headroom. `effective_prefer_large` selects Qwen 1.7B only when that
+tier fits; otherwise it resolves to Qwen 0.6B. Today no engine route consumes
+that flag — Auto resolves through `asr_engine_for_selection` to Cohere/Ultra
+regardless — but the plan still carries it so the legacy Qwen tiers keep their
+documented tier policy when explicitly selected. Explicit Qwen 1.7B selection
+does not change to Qwen 0.6B when CPU placement is selected, because model choice
 and placement are separate contracts. The decision base is `total_bytes ×
 headroom` (0.90 discrete, 0.50 integrated), **not `free_bytes`**: a Vulkan
 device without `VK_EXT_memory_budget` reports `free == total`, so `free` is
@@ -2596,10 +2617,13 @@ trusted only to *tighten* the budget when it is a credible smaller number. A
 or a silent host-memory spill.
 
 **The VRAM thresholds are PROVISIONAL ESTIMATES pending live-hardware
-validation.** The decision constants live as named `const`s in `common`
-(`resolve_gpu_plan`): `SUMMARISER_VRAM_BYTES` (the load-bearing one — Gemma-4-E4B
-Q4 weights + KV @ 32K + headroom, ≈ 8 GiB), `ASR_SMALL_VRAM_BYTES`,
-`ASR_LARGE_VRAM_BYTES`, and the `DISCRETE_HEADROOM` / `IGPU_HEADROOM` fractions.
+validation.** The per-model memory estimates live in the shared catalogue
+(`resources/models.json` → `gpu_memory_bytes`, read by `common`'s
+`model_for_purpose`): the summariser LLM (the load-bearing one — Gemma-4-E4B
+Q4 weights + KV @ 32K + headroom, ≈ 8 GiB), Qwen 0.6B (≈ 2 GiB) and Qwen 1.7B
+(≈ 3.5 GiB). Parakeet v3/Ultra, Cohere and VoxLingua107 declare no estimate —
+they are placed by the shared GPU probe, not the tiered budget — alongside the
+`DISCRETE_HEADROOM` / `IGPU_HEADROOM` fractions.
 They were derived from model file sizes, NOT measured — in particular Gemma's KV
 footprint at the 32K context (and its interleaved sliding-window attention) is
 calculated. **To tune:** run the app on the target GPU and read the one-shot

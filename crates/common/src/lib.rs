@@ -104,7 +104,7 @@ mod models;
 use models::purpose_supports_language;
 pub use models::{
     asr_language_code, bundled_model, bundled_models, cohere_supports, model_for_purpose,
-    qwen_supports, validate_model_manifest,
+    parakeet_ultra_supports, qwen_supports, validate_model_manifest,
 };
 
 /// The process-wide shared `LlamaBackend` (feature-gated; enabled by the
@@ -560,6 +560,7 @@ pub enum ModelKind {
 #[serde(rename_all = "snake_case")]
 pub enum ModelPurpose {
     ParakeetTdtV3,
+    ParakeetUltra,
     #[serde(rename = "qwen_06b")]
     Qwen06b,
     #[serde(rename = "qwen_17b")]
@@ -1794,14 +1795,17 @@ pub trait AsrBackend: Send {
 /// with the transcription-language hint and Qwen large-tier fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AsrEngine {
-    /// Parakeet TDT 0.6B v3. Primary for its supported languages in Auto mode.
+    /// Parakeet TDT 0.6B v3. Legacy route; installed explicit/offline only.
     ParakeetEuV3,
-    /// Qwen3-ASR 0.6B. Broad-language Auto default when the large tier does not fit.
+    /// Parakeet Ultra. Primary for its supported languages in Auto mode
+    /// when supported; replaces v3 for new routes.
+    ParakeetUltra,
+    /// Qwen3-ASR 0.6B. Legacy; installed explicit/offline only, never new downloads.
     Qwen06B,
-    /// Qwen3-ASR 1.7B. The large Qwen tier or an explicit model choice.
+    /// Qwen3-ASR 1.7B. Legacy; installed explicit/offline only, never new downloads.
     Qwen17B,
     /// Cohere Transcribe 2 Nano. Forced when selected; routed selections may
-    /// switch between it and Qwen 1.7B at speech boundaries.
+    /// switch between it and Parakeet Ultra at speech boundaries.
     CohereNano,
     /// Cohere Transcribe 2 full. Forced when selected.
     CohereFull,
@@ -1809,9 +1813,9 @@ pub enum AsrEngine {
 
 /// Persistent ASR model choice.
 ///
-/// `Auto` is language-first: Parakeet for a supported explicitly selected
-/// language, otherwise the Qwen tier selected by the GPU plan. The other
-/// variants are intentional overrides and are never silently substituted by
+/// `Auto` is language-first: CohereNano for auto, blank, and Cohere-supported
+/// languages; ParakeetUltra only for explicit Ultra-only languages (e.g. Russian).
+/// The other variants are intentional overrides and are never silently substituted by
 /// routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1820,6 +1824,8 @@ pub enum AsrModelSelection {
     #[default]
     Auto,
     ParakeetTdtV3,
+    /// Parakeet Ultra — the default new Parakeet route.
+    ParakeetUltra,
     #[serde(rename = "qwen_06b")]
     Qwen06B,
     #[serde(rename = "qwen_17b")]
@@ -1828,9 +1834,9 @@ pub enum AsrModelSelection {
     CohereNano,
     /// Forced Cohere Transcribe 2 full. Routing never substitutes another engine.
     CohereFull,
-    /// Opt-in routing between Cohere Nano, Qwen 1.7B and VoxLingua107.
+    /// Opt-in routing between Cohere Nano, Parakeet Ultra and VoxLingua107.
     RoutedNano,
-    /// Opt-in routing between Cohere full, Qwen 1.7B and VoxLingua107.
+    /// Opt-in routing between Cohere full, Parakeet Ultra and VoxLingua107.
     RoutedFull,
 }
 
@@ -2100,21 +2106,22 @@ pub struct DiagnosticReport {
 /// resolved Qwen large-tier fit. This is pure so the orchestrator and settings
 /// UI can share one documented policy.
 ///
-/// `Auto` uses Parakeet for a non-auto language in its catalogue language list.
-/// Other named languages and the `""`/`"auto"`
-/// sentinel use Qwen 1.7B only when `effective_prefer_large` is true, otherwise
-/// Qwen 0.6B. An explicit [`AsrModelSelection`] bypasses that automatic route.
+/// `Auto` returns CohereNano for auto, blank, and Cohere-supported languages.
+/// Only explicit Ultra-only languages (e.g. Russian) use ParakeetUltra.
+/// An explicit [`AsrModelSelection`] bypasses that automatic route.
 ///
 /// Routed selections start on Cohere for Auto or unknown languages. An explicit
-/// language uses Cohere when supported, else Qwen 1.7B when supported. When
+/// language uses Cohere when supported, else ParakeetUltra when supported. When
 /// neither supports it, Cohere is returned and `SpeechBackend::new` rejects it.
+/// Routed never returns Qwen.
 pub fn asr_engine_for_selection(
     transcription_language: &str,
     selection: AsrModelSelection,
-    effective_prefer_large: bool,
+    _effective_prefer_large: bool,
 ) -> AsrEngine {
     match selection {
         AsrModelSelection::ParakeetTdtV3 => AsrEngine::ParakeetEuV3,
+        AsrModelSelection::ParakeetUltra => AsrEngine::ParakeetUltra,
         AsrModelSelection::Qwen06B => AsrEngine::Qwen06B,
         AsrModelSelection::Qwen17B => AsrEngine::Qwen17B,
         AsrModelSelection::CohereNano => AsrEngine::CohereNano,
@@ -2125,34 +2132,26 @@ pub fn asr_engine_for_selection(
         AsrModelSelection::RoutedFull => {
             routed_engine(transcription_language, AsrEngine::CohereFull)
         }
-        AsrModelSelection::Auto => {
-            if is_parakeet_language(transcription_language) {
-                AsrEngine::ParakeetEuV3
-            } else if effective_prefer_large {
-                AsrEngine::Qwen17B
-            } else {
-                AsrEngine::Qwen06B
-            }
-        }
+        AsrModelSelection::Auto => routed_engine(transcription_language, AsrEngine::CohereNano),
     }
 }
 
-/// Engine for a routed selection: Cohere, except an explicit language only Qwen
-/// supports goes to Qwen 1.7B. Never a detection result.
+/// Engine for a routed selection: Cohere, except an explicit Ultra-only
+/// language goes to ParakeetUltra. Never Qwen, never a detection result.
 fn routed_engine(transcription_language: &str, cohere: AsrEngine) -> AsrEngine {
-    if !cohere_supports(transcription_language) && qwen_supports(transcription_language) {
-        AsrEngine::Qwen17B
+    if !cohere_supports(transcription_language) && parakeet_ultra_supports(transcription_language) {
+        AsrEngine::ParakeetUltra
     } else {
         cohere
     }
 }
 
-/// Whether `transcription_language` is an explicit Parakeet-supported language.
+/// Whether `transcription_language` is an explicit Parakeet Ultra-supported language.
 ///
 /// The empty and `"auto"` sentinels are deliberately false because their
 /// language is unknown before transcription.
 pub fn is_parakeet_language(transcription_language: &str) -> bool {
-    purpose_supports_language(ModelPurpose::ParakeetTdtV3, transcription_language)
+    purpose_supports_language(ModelPurpose::ParakeetUltra, transcription_language)
 }
 
 /// Synchronous summariser. Implementations live in `summariser`
@@ -2337,20 +2336,27 @@ mod tests {
             "German",
             "Italian",
             "Portuguese",
-            "Russian",
             "Dutch",
+            "Polish",
         ] {
             assert_eq!(
                 asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
-                AsrEngine::ParakeetEuV3,
-                "{lang} should use Parakeet"
+                AsrEngine::CohereNano,
+                "{lang} should use CohereNano"
+            );
+        }
+        for lang in ["Russian", "Swedish", "Danish", "Finnish", "Czech"] {
+            assert_eq!(
+                asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
+                AsrEngine::ParakeetUltra,
+                "{lang} should use ParakeetUltra"
             );
         }
         for lang in ["Chinese", "Japanese", "Korean", "Arabic"] {
             assert_eq!(
                 asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
-                AsrEngine::Qwen06B,
-                "{lang} should use Qwen"
+                AsrEngine::CohereNano,
+                "{lang} should use CohereNano"
             );
         }
     }
@@ -2359,25 +2365,25 @@ mod tests {
     fn auto_asr_routing_is_case_whitespace_and_gpu_tier_safe() {
         assert_eq!(
             asr_engine_for_selection("  english ", AsrModelSelection::Auto, true),
-            AsrEngine::ParakeetEuV3
+            AsrEngine::CohereNano
         );
         assert_eq!(
             asr_engine_for_selection("FRENCH", AsrModelSelection::Auto, true),
-            AsrEngine::ParakeetEuV3
+            AsrEngine::CohereNano
         );
         for sentinel in ["", "auto", "Auto", "AUTO", "  "] {
             assert_eq!(
                 asr_engine_for_selection(sentinel, AsrModelSelection::Auto, false),
-                AsrEngine::Qwen06B
+                AsrEngine::CohereNano
             );
             assert_eq!(
                 asr_engine_for_selection(sentinel, AsrModelSelection::Auto, true),
-                AsrEngine::Qwen17B
+                AsrEngine::CohereNano
             );
         }
         assert_eq!(
-            asr_engine_for_selection("Arabic", AsrModelSelection::Auto, true),
-            AsrEngine::Qwen17B
+            asr_engine_for_selection("Russian", AsrModelSelection::Auto, true),
+            AsrEngine::ParakeetUltra
         );
     }
 
@@ -2385,6 +2391,7 @@ mod tests {
     fn explicit_asr_selection_overrides_language_and_qwen_tier() {
         for (selection, expected) in [
             (AsrModelSelection::ParakeetTdtV3, AsrEngine::ParakeetEuV3),
+            (AsrModelSelection::ParakeetUltra, AsrEngine::ParakeetUltra),
             (AsrModelSelection::Qwen06B, AsrEngine::Qwen06B),
             (AsrModelSelection::Qwen17B, AsrEngine::Qwen17B),
         ] {
@@ -3524,24 +3531,34 @@ mod asr_routing_tests {
     }
 
     #[test]
-    fn routed_explicit_language_follows_cohere_then_qwen_support() {
+    fn routed_explicit_language_follows_cohere_then_ultra_support() {
         for language in &model_for_purpose(ModelPurpose::CohereNano).languages {
             assert_eq!(
                 asr_engine_for_selection(language, AsrModelSelection::RoutedFull, false),
                 AsrEngine::CohereFull,
-                "{language} is Cohere-supported (overlap with Qwen must still use Cohere)"
+                "{language} is Cohere-supported (overlap with Ultra must still use Cohere)"
             );
         }
-        for language in model_for_purpose(ModelPurpose::Qwen17b)
+        for language in model_for_purpose(ModelPurpose::ParakeetUltra)
             .languages
             .iter()
             .filter(|language| !cohere_supports(language))
         {
             assert_eq!(
                 asr_engine_for_selection(language, AsrModelSelection::RoutedNano, false),
-                AsrEngine::Qwen17B,
-                "{language} is Qwen-only"
+                AsrEngine::ParakeetUltra,
+                "{language} is Ultra-only"
             );
+        }
+    }
+
+    #[test]
+    fn routed_never_returns_qwen() {
+        for language in &model_for_purpose(ModelPurpose::Qwen17b).languages {
+            let engine = asr_engine_for_selection(language, AsrModelSelection::RoutedNano, true);
+            assert_ne!(engine, AsrEngine::Qwen17B, "{language} routed to Qwen17B");
+            let engine = asr_engine_for_selection(language, AsrModelSelection::RoutedFull, false);
+            assert_ne!(engine, AsrEngine::Qwen17B, "{language} routed to Qwen17B");
         }
     }
 

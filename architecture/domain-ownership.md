@@ -64,7 +64,9 @@ in git log and `planning/journal.md`, not here.
   own module doc.
 - **VRAM-aware GPU placement and ASR selection.** `common`
   (architecture-owner) owns the probe, pure `resolve_gpu_plan()`,
-  `AsrModelSelection` (Auto, forced and routed variants), and language-first `asr_engine_for_selection()`.
+  `AsrModelSelection` (Auto, forced, Parakeet Ultra and routed variants) and the
+  language-first `asr_engine_for_selection()` (Cohere default; Ultra for
+  Ultra-only languages; routed never resolves to Qwen).
   `settings` persists the selection; `orchestrator` resolves it with model
   availability and transcribe.cpp placement. See `cross-cutting.md` — "ASR
   engine routing" and "GPU portability".

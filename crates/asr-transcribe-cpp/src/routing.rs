@@ -3,7 +3,7 @@
 //! [`Router`] listens to audio only, never to transcript text. It gathers
 //! voiced samples into disjoint six-second windows, asks a language identifier
 //! for the unrestricted ranking of each window, and decides which engine decodes
-//! the speech: Cohere Transcribe for its languages, Qwen3-ASR 1.7B for the
+//! the speech: Cohere Transcribe for its languages, Parakeet Ultra for the
 //! rest. The caller runs [`Router::observe`] once per voiced VAD chunk and
 //! decodes exactly once with the returned [`Decision`].
 //!
@@ -19,15 +19,19 @@
 //! - Windows naming different languages within one chunk decode that chunk
 //!   without a hint, on one engine that covers all of them.
 //! - While no hint is set, confident languages that alternate use Auto on one
-//!   engine: Cohere when every language involved is Cohere-supported, Qwen
+//!   engine: Cohere when every language involved is Cohere-supported, Ultra
 //!   otherwise.
 //! - A language that neither engine supports, confirmed by two consecutive
 //!   windows, is an actionable `AppError::Unsupported` asking for a manual model
 //!   choice. A single such window is not an error.
 //! - `estimate` carries the latest unconfirmed identification for provenance.
 //!   It is never reported as a detected language.
+//!
+//! Parakeet Ultra never receives a recogniser language hint (it fails natively
+//! with status 10 on any hint, including `"auto"`); its `Decision::language`
+//! is routing provenance only.
 
-use minutist_common::{cohere_supports, qwen_supports, AppError, AppResult};
+use minutist_common::{cohere_supports, parakeet_ultra_supports, AppError, AppResult};
 
 /// Evidence window: six seconds of 16 kHz mono audio.
 const WINDOW_SAMPLES: usize = 6 * 16_000;
@@ -43,9 +47,11 @@ const SILENCE_MEAN_SQUARE: f64 = 0.005 * 0.005;
 /// Routing decision after an observation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Decision {
-    /// Decode with Qwen3-ASR 1.7B instead of Cohere Transcribe.
-    pub use_qwen: bool,
+    /// Decode with Parakeet Ultra instead of Cohere Transcribe.
+    pub use_ultra: bool,
     /// Language hint for the decoder. `None` lets the chosen engine auto-detect.
+    /// Never sent to Ultra, which rejects any hint natively; for Ultra it is
+    /// routing provenance only.
     pub language: Option<String>,
     /// Latest unconfirmed identification, for provenance only.
     pub estimate: Option<String>,
@@ -114,7 +120,7 @@ impl Router {
         // hint onto all of it: decode with Auto on one engine covering them all.
         if heard.len() > 1 {
             decision.language = None;
-            decision.use_qwen = !heard.iter().all(|l| cohere_supports(l));
+            decision.use_ultra = !heard.iter().all(|l| cohere_supports(l));
         }
         Ok(decision)
     }
@@ -139,14 +145,14 @@ impl Router {
 
         if run >= REQUIRED_WINDOWS {
             return match engine_for(&lang) {
-                Some(use_qwen) => {
-                    self.decision.use_qwen = use_qwen;
+                Some(use_ultra) => {
+                    self.decision.use_ultra = use_ultra;
                     self.decision.language = Some(lang);
                     Ok(())
                 }
                 None => Err(AppError::Unsupported {
                     context: format!(
-                        "detected language '{lang}' is supported by neither Cohere Transcribe nor Qwen3-ASR 1.7B; select a model manually in Settings"
+                        "detected language '{lang}' is supported by neither Cohere Transcribe nor Parakeet Ultra; select a model manually in Settings"
                     ),
                 }),
             };
@@ -159,7 +165,7 @@ impl Router {
         // Alternating languages with no committed hint: one engine, Auto language.
         if let Some(previous) = previous.filter(|p| *p != lang) {
             if !had_hint {
-                self.decision.use_qwen = !(cohere_supports(&previous) && cohere_supports(&lang));
+                self.decision.use_ultra = !(cohere_supports(&previous) && cohere_supports(&lang));
             }
         }
         Ok(())
@@ -195,12 +201,12 @@ fn score(ranked: &[(String, f32)]) -> Verdict {
     }
 }
 
-/// `Some(use_qwen)` for the engine that decodes `language`, or `None` when
+/// `Some(use_ultra)` for the engine that decodes `language`, or `None` when
 /// neither engine supports it. Cohere is preferred where both support it.
 fn engine_for(language: &str) -> Option<bool> {
     if cohere_supports(language) {
         Some(false)
-    } else if qwen_supports(language) {
+    } else if parakeet_ultra_supports(language) {
         Some(true)
     } else {
         None
@@ -235,9 +241,9 @@ mod tests {
             .expect("observe")
     }
 
-    fn route(use_qwen: bool, language: Option<&str>, estimate: Option<&str>) -> Decision {
+    fn route(use_ultra: bool, language: Option<&str>, estimate: Option<&str>) -> Decision {
         Decision {
-            use_qwen,
+            use_ultra,
             language: language.map(str::to_owned),
             estimate: estimate.map(str::to_owned),
         }
@@ -301,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn russian_switches_to_qwen_after_two_windows() {
+    fn russian_switches_to_ultra_after_two_windows() {
         let mut router = Router::default();
         window(&mut router, confident("ru"));
         let d = window(&mut router, confident("ru"));
@@ -309,11 +315,22 @@ mod tests {
     }
 
     #[test]
-    fn hindi_switches_to_qwen_after_two_windows() {
+    fn hindi_is_not_supported_by_any_route_engine() {
+        // Nemotron 3.5 ASR qualifies Hindi/Turkish/Norwegian Bokmål but is not
+        // wired into routing yet: a confirmed Hindi window is an actionable
+        // unsupported-language error, not a silent switch.
         let mut router = Router::default();
         window(&mut router, confident("hi"));
-        let d = window(&mut router, confident("hi"));
-        assert_eq!(d, route(true, Some("hi"), Some("hi")));
+        let err = router
+            .observe(&voiced(WINDOW_SAMPLES), |_| Ok(confident("hi")))
+            .expect_err("sustained Hindi must fail until Nemotron is wired");
+        match err {
+            AppError::Unsupported { context } => {
+                assert!(context.contains("hi"), "{context}");
+                assert!(context.contains("Settings"), "{context}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 
     #[test]
@@ -391,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn chunk_with_qwen_and_cohere_languages_uses_qwen_auto() {
+    fn chunk_with_ultra_and_cohere_languages_uses_ultra_auto() {
         let mut router = Router::default();
         window(&mut router, confident("en"));
         window(&mut router, confident("en"));
@@ -430,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_with_qwen_language_uses_qwen_auto() {
+    fn mixed_with_ultra_language_uses_ultra_auto() {
         let mut router = Router::default();
         window(&mut router, confident("en"));
         window(&mut router, confident("ru"));

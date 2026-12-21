@@ -197,7 +197,7 @@ use diarizer::OnlineDiarizer;
 #[cfg(feature = "test-source")]
 use diarizer::SpeakerTurn;
 use minutist_common::{
-    AppError, AppEvent, AppResult, AsrBackend, AsrEngine, AudioFormat, MeetingId, MeetingListEntry,
+    AppError, AppEvent, AppResult, AsrBackend, AudioFormat, MeetingId, MeetingListEntry,
     MeetingMeta, ModelDescriptor, ModelId, ModelStatus, RecordingState, Segment,
 };
 use model_registry::ModelRegistry;
@@ -385,29 +385,7 @@ impl Orchestrator {
         self.model_registry.ensure(model_id).await
     }
 
-    /// Pre-load the routed ASR backend into a process-held cache so the FIRST
-    /// `start()` does not pay the cold model load (~29 s for the Parakeet model)
-    /// at record time (live-test UX T2).
-    ///
-    /// Resolves the engine from `settings.transcription_language` (+ the GPU-model
-    /// opt-in) exactly as `start()` does, then — when the routed (or a fallback)
-    /// model is locally `Available` — builds the backend on `spawn_blocking` (the
-    /// heavy GGUF load is synchronous) and stores its resolved configuration.
-    /// `start()` consumes it only when the inference configuration matches.
-    ///
-    /// **Idempotent + non-blocking-at-start.** Calling it again for an
-    /// already-cached configuration is a no-op; if the model is not downloaded it warms
-    /// nothing and returns `Ok(())` (no download, no block — the prewarm must
-    /// never stall a fresh install). Wired from `app-main`'s `setup` after the
-    /// event bus is up. A build failure is logged and swallowed (the lazy path
-    /// remains the safety net), so prewarm can never fail a startup.
-    /// VRAM-aware GPU plan for an ASR/model load, from the current settings.
-    ///
-    /// Resolve one ASR configuration from the current settings and GPU probe.
-    ///
-    /// The configuration carries model selection, execution placement, and
-    /// Qwen's ISO language hint together so live and offline paths cannot apply
-    /// different routing policy.
+    /// Live and offline transcription use the same model, language and placement policy.
     fn asr_config(&self) -> runner::ResolvedAsrConfig {
         self.asr_config_for_language(None)
     }
@@ -424,17 +402,9 @@ impl Orchestrator {
         )
     }
 
+    /// Cache a locally available backend for the next matching recording.
     pub async fn prewarm_asr(&self) {
         let asr_config = self.asr_config();
-        let engine = asr_config.engine;
-
-        // Auto may select the large Qwen tier based on current VRAM. Keep its
-        // existing background fetch so that automatic choice can take effect on
-        // the next launch. Explicit selections use the Models download surface.
-        if asr_config.allow_fallback && engine == AsrEngine::Qwen17B {
-            self.spawn_asr_model_prefetch(engine);
-        }
-
         // Reuse only when language, model selection and placement still match.
         {
             let mut guard = self.prewarmed_asr.lock();
@@ -501,39 +471,6 @@ impl Orchestrator {
                 );
             }
         }
-    }
-
-    /// Fire-and-forget background download of `engine`'s model when it is not
-    /// yet present, so a GPU-qualifying routing decision is honoured rather
-    /// than silently falling back to whatever is already on disk. Spawned
-    /// (never awaited) — the caller must not block on a multi-GB download. A
-    /// failure is logged and swallowed; `init_asr_backend`'s fallback chain
-    /// remains the safety net for the current call, and the next
-    /// `prewarm_asr` retries the fetch.
-    fn spawn_asr_model_prefetch(&self, engine: AsrEngine) {
-        let model_id = runner::engine_model(engine).id.clone();
-        let already_available = {
-            use minutist_common::ModelStatusState;
-            self.model_registry
-                .list_models()
-                .into_iter()
-                .find(|s| s.id == model_id)
-                .map(|s| matches!(s.status, ModelStatusState::Available { .. }))
-                .unwrap_or(false)
-        };
-        if already_available {
-            return;
-        }
-        let registry = Arc::clone(&self.model_registry);
-        tokio::spawn(async move {
-            if let Err(e) = registry.ensure(&model_id).await {
-                tracing::warn!(
-                    target: "orchestrator",
-                    "background ASR model prefetch failed for {}: {e}",
-                    model_id.0
-                );
-            }
-        });
     }
 
     /// Take a backend only when the recording's full inference config matches.
@@ -1201,7 +1138,11 @@ impl Orchestrator {
         // re-transcription uses the same model selection and placement policy as
         // live recording.
         let asr_config = self.asr_config();
-        let missing_model_id = runner::engine_model(asr_config.engine).id.0.as_str();
+        // Captured before `asr_config` moves into the blocking closure: both are
+        // 'static (the catalogue entry outlives the call), so the error path
+        // needs no up-front clone of the config or the model id.
+        let missing_model_id: &'static ModelId = &runner::engine_model(asr_config.engine).id;
+        let missing_model_context: &'static str = runner::missing_model_context(&asr_config);
 
         // Bound the (uninterruptible) offline ASR run with a length-relative
         // timeout sized for ASR (slower than diarization), mirroring the
@@ -1243,8 +1184,8 @@ impl Orchestrator {
                     Some(r) => r,
                     None => {
                         return Err(AppError::ModelLoad {
-                            model_id: missing_model_id.into(),
-                            context: "ASR model not available; cannot re-transcribe".into(),
+                            model_id: missing_model_id.0.clone(),
+                            context: missing_model_context.to_owned(),
                         });
                     }
                 };
@@ -2025,7 +1966,8 @@ impl Orchestrator {
 
         // An explicit per-call language overrides Settings, including "auto".
         let asr_config = self.asr_config_for_language(language.as_deref());
-        let missing_model_id = runner::engine_model(asr_config.engine).id.0.as_str();
+        let missing_model_id: &'static ModelId = &runner::engine_model(asr_config.engine).id;
+        let missing_model_context: &'static str = runner::missing_model_context(&asr_config);
         let registry = Arc::clone(&self.model_registry);
 
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
@@ -2059,9 +2001,8 @@ impl Orchestrator {
                     Some(b) => b,
                     None => {
                         return Err(AppError::ModelLoad {
-                            model_id: missing_model_id.into(),
-                            context: "ASR model not available; cannot re-listen to the section"
-                                .into(),
+                            model_id: missing_model_id.0.clone(),
+                            context: missing_model_context.to_owned(),
                         });
                     }
                 };
@@ -4197,11 +4138,11 @@ mod asr_model_stamp_tests {
 
     #[test]
     fn single_stamped_model_yields_manifest_descriptor() {
-        let id = model_for_purpose(ModelPurpose::Qwen06b).id.0.clone();
+        let id = model_for_purpose(ModelPurpose::ParakeetUltra).id.0.clone();
         let model = transcript_asr_model(&[segment(Some(&id)), segment(Some(&id))])
             .expect("a single stamped model is recorded");
         assert_eq!(model.name, id);
-        assert_eq!(model.version, weights_sha256(ModelPurpose::Qwen06b));
+        assert_eq!(model.version, weights_sha256(ModelPurpose::ParakeetUltra));
         assert_ne!(model.version, id);
         assert!(model.quantisation.is_none());
     }
@@ -4209,13 +4150,13 @@ mod asr_model_stamp_tests {
     #[test]
     fn mixed_models_are_omitted() {
         let qwen = model_for_purpose(ModelPurpose::Qwen06b).id.0.clone();
-        let parakeet = model_for_purpose(ModelPurpose::ParakeetTdtV3).id.0.clone();
+        let parakeet = model_for_purpose(ModelPurpose::ParakeetUltra).id.0.clone();
         assert!(transcript_asr_model(&[segment(Some(&qwen)), segment(Some(&parakeet))]).is_none());
     }
 
     #[test]
     fn partially_unstamped_transcript_is_omitted() {
-        let id = model_for_purpose(ModelPurpose::Qwen06b).id.0.clone();
+        let id = model_for_purpose(ModelPurpose::ParakeetUltra).id.0.clone();
         assert!(transcript_asr_model(&[segment(Some(&id)), segment(None)]).is_none());
     }
 

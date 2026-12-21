@@ -1,5 +1,10 @@
-//! `asr-transcribe-cpp`: NVIDIA Parakeet TDT v3 and Qwen3-ASR via
-//! [`transcribe_cpp`], implementing [`minutist_common::AsrBackend`].
+//! `asr-transcribe-cpp`: Parakeet TDT v3 (legacy), Parakeet Ultra and
+//! Qwen3-ASR via [`transcribe_cpp`], implementing [`minutist_common::AsrBackend`].
+//!
+//! Parakeet Ultra is the routed language partner for Cohere Transcribe 2
+//! (see [`SpeechBackend`]). Parakeet TDT v3 and the Qwen3-ASR sizes are
+//! legacy routes — installed models only, explicit or offline; nothing here
+//! triggers a new download.
 //!
 //! # Session lifetime
 //!
@@ -29,7 +34,7 @@
 //! is retained as a safety net against discontinuous/starved-audio decode loops,
 //! not because Parakeet emits gibberish here.
 //!
-//! License: the Parakeet model is CC-BY-4.0.
+//! License: the Parakeet models are CC-BY-4.0.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -443,6 +448,13 @@ fn parakeet_model_id() -> &'static str {
         .0
 }
 
+/// Manifest id of the Parakeet Ultra catalogue entry (`parakeet-ultra-q8_0`).
+fn parakeet_ultra_model_id() -> &'static str {
+    &minutist_common::model_for_purpose(minutist_common::ModelPurpose::ParakeetUltra)
+        .id
+        .0
+}
+
 /// Construction inputs for [`ParakeetBackend`].
 #[derive(Debug, Clone)]
 pub struct ParakeetConfig {
@@ -483,7 +495,8 @@ impl ParakeetConfig {
     }
 }
 
-/// Parakeet TDT v3 backend. Loads the model and opens one session once.
+/// Parakeet TDT backend: v3 (legacy) or Ultra (`new_ultra`). Loads the model
+/// and opens one session once.
 pub struct ParakeetBackend {
     session: Session,
     provenance: AsrProvenance,
@@ -491,15 +504,35 @@ pub struct ParakeetBackend {
 
 impl ParakeetBackend {
     pub fn new(config: ParakeetConfig) -> AppResult<Self> {
+        Self::with_model_id(config, parakeet_model_id(), "parakeet model loaded")
+    }
+
+    /// Parakeet Ultra route: the same decode path as v3 — native word
+    /// timestamps and no recogniser language hint (Ultra fails with status 10
+    /// on any hint, even "auto") — against the `parakeet_ultra` catalogue
+    /// model instead of v3.
+    pub fn new_ultra(config: ParakeetConfig) -> AppResult<Self> {
+        Self::with_model_id(
+            config,
+            parakeet_ultra_model_id(),
+            "Parakeet Ultra model loaded",
+        )
+    }
+
+    fn with_model_id(
+        config: ParakeetConfig,
+        model_id: &'static str,
+        label: &'static str,
+    ) -> AppResult<Self> {
         let session = load_session(
-            "parakeet model loaded",
+            label,
             &config.model_path,
-            parakeet_model_id(),
+            model_id,
             config.backend,
             config.n_threads,
         )?;
         let provenance = AsrProvenance {
-            model_id: parakeet_model_id().to_owned(),
+            model_id: model_id.to_owned(),
             user_language: user_choice(config.user_language.as_deref()),
             routing_language: None,
             requested_language: None,
@@ -1045,6 +1078,7 @@ mod tests {
     //
     // To run:
     //   MINUTIST_TC_PARAKEET_PATH=/path/to/parakeet-tdt-0.6b-v3-Q8_0.gguf \
+    //   MINUTIST_TC_ULTRA_PATH=/path/to/parakeet-ultra-Q8_0.gguf \
     //   MINUTIST_TC_QWEN_PATH=/path/to/Qwen3-ASR-0.6B-Q8_0.gguf \
     //   cargo test -p asr-transcribe-cpp -- --include-ignored
     // -------------------------------------------------------------------
@@ -1148,6 +1182,14 @@ mod tests {
         })
     }
 
+    fn gated_parakeet_ultra() -> Option<ParakeetBackend> {
+        let model_path = std::env::var("MINUTIST_TC_ULTRA_PATH").ok()?;
+        Some(
+            ParakeetBackend::new_ultra(ParakeetConfig::new(model_path))
+                .expect("Ultra model load must succeed with a valid path"),
+        )
+    }
+
     #[test]
     #[ignore = "requires MINUTIST_TC_PARAKEET_PATH"]
     fn concurrent_parakeet_loads_transcribe_independently() {
@@ -1229,6 +1271,59 @@ mod tests {
 
         let words: Vec<&WordTimestamp> = segments.iter().flat_map(|s| &s.words).collect();
         assert!(!words.is_empty(), "Parakeet must produce word timestamps");
+        let mut prev_start = 0u64;
+        for (i, w) in words.iter().enumerate() {
+            assert!(
+                w.start_ms >= prev_start,
+                "word[{i}] start_ms {} is not monotonic (prev {prev_start})",
+                w.start_ms
+            );
+            assert!(w.end_ms >= w.start_ms, "word[{i}] end_ms before start_ms");
+            prev_start = w.start_ms;
+        }
+
+        let dup8_score = dup8(&text);
+        assert!(
+            dup8_score < 0.05,
+            "dup8 {dup8_score:.3} on a clean single-sentence clip indicates a decode regression"
+        );
+    }
+
+    /// (gated) Parakeet Ultra transcribes the standard fixture with native
+    /// word timestamps, monotonic starts and no decode repetition runaway.
+    /// Ultra never receives a recogniser language hint (status 10 on any
+    /// hint, even "auto"), so this also proves the no-hint decode path.
+    #[test]
+    #[ignore = "requires MINUTIST_TC_ULTRA_PATH"]
+    fn parakeet_ultra_transcribes_librispeech_0() {
+        let mut backend = match gated_parakeet_ultra() {
+            Some(b) => b,
+            None => return,
+        };
+        let chunk = load_librispeech_0();
+        let segments = backend
+            .transcribe_chunk(&chunk)
+            .expect("transcription must succeed");
+        assert!(!segments.is_empty(), "must return at least one segment");
+        assert!(segments.iter().all(|s| s.speaker_id.is_none()));
+
+        let text = segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let wer = word_error_rate(LIBRISPEECH_0_REFERENCE, &text);
+        assert!(
+            wer <= 0.10,
+            "WER {:.2}% exceeds 10% threshold; transcript: {text:?}",
+            wer * 100.0
+        );
+
+        let words: Vec<&WordTimestamp> = segments.iter().flat_map(|s| &s.words).collect();
+        assert!(
+            !words.is_empty(),
+            "Ultra must produce native word timestamps"
+        );
         let mut prev_start = 0u64;
         for (i, w) in words.iter().enumerate() {
             assert!(

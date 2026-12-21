@@ -1457,12 +1457,16 @@ export type AppEventPayload = AppEvent
 /**
  * Persistent ASR model choice.
  * 
- * `Auto` is language-first: Parakeet for a supported explicitly selected
- * language, otherwise the Qwen tier selected by the GPU plan. The other
- * variants are intentional overrides and are never silently substituted by
+ * `Auto` is language-first: CohereNano for auto, blank, and Cohere-supported
+ * languages; ParakeetUltra only for explicit Ultra-only languages (e.g. Russian).
+ * The other variants are intentional overrides and are never silently substituted by
  * routing.
  */
-export type AsrModelSelection = "auto" | "parakeet_tdt_v3" | "qwen_06b" | "qwen_17b" | 
+export type AsrModelSelection = "auto" | "parakeet_tdt_v3" | 
+/**
+ * Parakeet Ultra — the default new Parakeet route.
+ */
+"parakeet_ultra" | "qwen_06b" | "qwen_17b" | 
 /**
  * Forced Cohere Transcribe 2 Nano. Routing never substitutes another engine.
  */
@@ -1472,11 +1476,11 @@ export type AsrModelSelection = "auto" | "parakeet_tdt_v3" | "qwen_06b" | "qwen_
  */
 "cohere_full" | 
 /**
- * Opt-in routing between Cohere Nano, Qwen 1.7B and VoxLingua107.
+ * Opt-in routing between Cohere Nano, Parakeet Ultra and VoxLingua107.
  */
 "routed_nano" | 
 /**
- * Opt-in routing between Cohere full, Qwen 1.7B and VoxLingua107.
+ * Opt-in routing between Cohere full, Parakeet Ultra and VoxLingua107.
  */
 "routed_full"
 /**

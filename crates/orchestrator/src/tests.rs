@@ -31,12 +31,12 @@ fn relisten_language_override_controls_routing_and_detection() {
     let english_code = orch.asr_config_for_language(Some("EN"));
     assert_eq!(english_code.engine, defaults.engine);
     let japanese = orch.asr_config_for_language(Some("Japanese"));
-    assert_eq!(japanese.engine, minutist_common::AsrEngine::Qwen06B);
+    assert_eq!(japanese.engine, minutist_common::AsrEngine::CohereNano);
     assert_eq!(japanese.language.as_deref(), Some("ja"));
     for detection in ["auto", ""] {
         let config = orch.asr_config_for_language(Some(detection));
         assert_eq!(config.language, None);
-        assert_eq!(config.engine, minutist_common::AsrEngine::Qwen06B);
+        assert_eq!(config.engine, minutist_common::AsrEngine::CohereNano);
     }
 }
 

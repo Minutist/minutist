@@ -791,7 +791,11 @@ describe("TranscriptPane recognition provenance", () => {
   it("keeps a routing estimate that conflicts with the engine-reported language, labelled separately", () => {
     const seg: Segment = {
       ...makeSegment(0, "bonjour"),
-      asr: { model_id: "qwen_17b", routing_language: "fr", detected_language: "en" },
+      asr: {
+        model_id: "cohere-transcribe-2.0-nano-q8_0",
+        routing_language: "fr",
+        detected_language: "en",
+      },
     };
     const [row] = renderWith([seg]);
 
@@ -808,11 +812,13 @@ describe("TranscriptPane recognition provenance", () => {
   });
 
   it("shows each segment's own provenance in a meeting that mixes old and new segments", () => {
+    // Provenance records the catalogue model id, not the selection name: a
+    // routed meeting names the engine that actually decoded each segment.
     const rows = renderWith([
       {
         ...makeSegment(0, "explicit"),
         asr: {
-          model_id: "cohere_full",
+          model_id: "cohere-transcribe-2.0-q8_0",
           user_language: "de",
           requested_language: "de",
           detected_language: "de",
@@ -820,16 +826,19 @@ describe("TranscriptPane recognition provenance", () => {
       },
       {
         ...makeSegment(5_000, "routed"),
-        asr: { model_id: "routed_nano", routing_language: "es" },
+        asr: {
+          model_id: "parakeet-ultra-q8_0",
+          routing_language: "es",
+        },
       },
       makeSegment(10_000, "legacy"),
     ]);
     expect(rows).toHaveLength(3);
     expect(screen.getAllByText("Recognition details")).toHaveLength(2);
 
-    expect(within(rows[0]).getByText("cohere_full")).toBeInTheDocument();
-    expect(within(rows[1]).getByText("routed_nano")).toBeInTheDocument();
-    expect(within(rows[1]).queryByText("cohere_full")).not.toBeInTheDocument();
+    expect(within(rows[0]).getByText("cohere-transcribe-2.0-q8_0")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("parakeet-ultra-q8_0")).toBeInTheDocument();
+    expect(within(rows[1]).queryByText("cohere-transcribe-2.0-q8_0")).not.toBeInTheDocument();
     expect(rows[2].querySelector("details")).toBeNull();
   });
 
@@ -838,7 +847,7 @@ describe("TranscriptPane recognition provenance", () => {
       {
         ...makeSegment(0, "hallo"),
         asr: {
-          model_id: "cohere_full",
+          model_id: "cohere-transcribe-2.0-q8_0",
           user_language: "de",
           requested_language: "de",
           routing_language: null,

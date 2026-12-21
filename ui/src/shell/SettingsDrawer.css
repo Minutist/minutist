@@ -143,6 +143,13 @@
 .settings-drawer__field select:hover {
   border-color: var(--stone-faint);
 }
+.settings-drawer .language-picker__hint {
+  margin: 0;
+  font-family: var(--font-text);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--ink-soft);
+}
 
 /* Numeric inputs (the MCP port) share the select chrome. */
 .settings-drawer__field input[type="number"] {

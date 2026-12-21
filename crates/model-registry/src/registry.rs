@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, watch, Mutex};
 
 use minutist_common::{
     AppError, AppEvent, AppResult, ModelFileEntry, ModelId, ModelKind, ModelManifestEntry,
-    ModelStatus, ModelStatusState,
+    ModelPurpose, ModelStatus, ModelStatusState,
 };
 
 use crate::error::Error;
@@ -23,6 +23,20 @@ const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// transcribe.cpp migration. This identifier is intentionally specific: this
 /// crate does not implement generic downloaded-model garbage collection.
 const SUPERSEDED_PARAKEET_INT8_MODEL_ID: &str = "parakeet-tdt-0.6b-v3-int8";
+
+fn is_retired_asr(entry: &ModelManifestEntry) -> bool {
+    if entry.kind != ModelKind::Asr {
+        return false;
+    }
+    if matches!(
+        entry.purpose,
+        Some(ModelPurpose::Qwen06b | ModelPurpose::Qwen17b | ModelPurpose::ParakeetTdtV3)
+    ) {
+        return true;
+    }
+    // The superseded sherpa-onnx int8 build predates purposes.
+    entry.id.0 == SUPERSEDED_PARAKEET_INT8_MODEL_ID
+}
 
 /// Outcome of an in-flight download, published by the owning task to all
 /// waiters. `None` is the initial (in-progress) state; `Some(Ok(()))` on
@@ -125,6 +139,16 @@ impl ModelRegistry {
         // Fast path: files already present and hashes match.
         if self.all_files_valid(&entry, &model_dir).await {
             return Ok(model_dir);
+        }
+
+        // Check after the cache hit so older installations still work offline.
+        if is_retired_asr(&entry) {
+            return Err(AppError::Unsupported {
+                context: format!(
+                    "ASR model {} is no longer available for download. Select another model.",
+                    entry.id.0
+                ),
+            });
         }
 
         // In-flight dedup: check whether another caller is already downloading.

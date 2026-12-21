@@ -200,6 +200,7 @@ async listModels() : Promise<Result<ModelStatus[], AppError>> {
  * Returns `Ok(())` when the model is ready for use. Starts a download if the
  * model is absent; the webview tracks granular progress via
  * `AppEvent::ModelDownloadProgress` events emitted on the broadcast channel.
+ * Retired ASR models must already be installed or this returns `AppError::Unsupported`.
  * 
  * Routes through `Orchestrator::ensure_model`, preserving the dependency-table
  * invariant that `ipc-bridge` does not depend directly on `model-registry`.

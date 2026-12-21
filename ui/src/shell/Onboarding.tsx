@@ -53,8 +53,8 @@ function WelcomeStep() {
 }
 
 function ModelStep() {
-  const primarySpeech = modelForPurpose("parakeet_tdt_v3");
-  const otherSpeech = modelForPurpose("qwen_06b");
+  const primarySpeech = modelForPurpose("cohere_nano");
+  const otherSpeech = modelForPurpose("parakeet_ultra");
   return (
     <div className="onboarding__body">
       <h1 className="onboarding__title">Models</h1>

@@ -1,7 +1,10 @@
 import { useModelsStore } from "../state/models";
 import {
+  asrLegacyMissingMessage,
   asrRequirement,
+  asrUnavailableMessage,
   missingAsrModelIds,
+  missingLegacyAsrPurposes,
 } from "../state/asr-model-selection-settings";
 import type { Settings } from "../ipc/bindings";
 import { bundledModels, modelForPurpose } from "../state/model-catalogue";
@@ -130,9 +133,10 @@ export function ModelDownloadCard({
 
 /**
  * First-run ASR download prompt for the current selection. Each missing model
- * the selection needs gets its own card; nothing downloads automatically. An
- * explicit language no routed model supports gets an actionable message
- * instead, and nothing is downloaded.
+ * the selection needs gets its own card; nothing downloads automatically. A
+ * language no model in the selection covers gets an actionable message, and a
+ * missing legacy (installed-only) model gets an explanation that points at
+ * another model — legacy models are never offered as downloads.
  */
 export function ModelDownloadStatus({
   settings = null,
@@ -142,20 +146,33 @@ export function ModelDownloadStatus({
   const models = useModelsStore((s) => s.models);
   if (settings === null) {
     if (useModelsStore.getState().isAsrModelReady) return null;
-    return <ModelDownloadCard modelId={modelForPurpose("qwen_06b").id} />;
+    return <ModelDownloadCard modelId={modelForPurpose("cohere_nano").id} />;
   }
   const requirement = asrRequirement(settings);
   if (requirement.kind === "unsupported") {
     return (
       <p className="model-download-status__message" role="alert">
-        No transcription model supports {requirement.language} in the routed
-        selection. Choose a supported language or another transcription model.
+        {asrUnavailableMessage(settings)}
+      </p>
+    );
+  }
+  const legacyMissing = missingLegacyAsrPurposes(models, settings);
+  const downloadIds = missingAsrModelIds(models, settings);
+  if (legacyMissing.length > 0 && downloadIds.length === 0) {
+    return (
+      <p className="model-download-status__message" role="alert">
+        {asrLegacyMissingMessage(settings)}
       </p>
     );
   }
   return (
     <>
-      {missingAsrModelIds(models, settings).map((id) => (
+      {legacyMissing.length > 0 && (
+        <p className="model-download-status__message" role="alert">
+          {asrLegacyMissingMessage(settings)}
+        </p>
+      )}
+      {downloadIds.map((id) => (
         <ModelDownloadCard key={id} modelId={id} />
       ))}
     </>

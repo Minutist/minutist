@@ -1356,6 +1356,7 @@ mod tests {
         for (wire_value, selection) in [
             ("auto", AsrModelSelection::Auto),
             ("parakeet_tdt_v3", AsrModelSelection::ParakeetTdtV3),
+            ("parakeet_ultra", AsrModelSelection::ParakeetUltra),
             ("qwen_06b", AsrModelSelection::Qwen06B),
             ("qwen_17b", AsrModelSelection::Qwen17B),
         ] {

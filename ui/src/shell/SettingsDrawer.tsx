@@ -22,8 +22,10 @@ import { readDiarizationEnabled } from "../state/diarization-settings";
 import { readGpuAcceleration } from "../state/gpu-acceleration-settings";
 import {
   asrSelectionHelp,
+  asrUnavailableMessage,
   forcedCohereNeedsWarning,
   forcedParakeetNeedsWarning,
+  isLegacySelection,
   readAsrModelSelection,
 } from "../state/asr-model-selection-settings";
 import { modelForPurpose } from "../state/model-catalogue";
@@ -295,14 +297,8 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
               }
             >
               <option value="auto">Auto</option>
-              <option value="parakeet_tdt_v3">
-                {modelForPurpose("parakeet_tdt_v3").display_name}
-              </option>
-              <option value="qwen_06b">
-                {modelForPurpose("qwen_06b").display_name}
-              </option>
-              <option value="qwen_17b">
-                {modelForPurpose("qwen_17b").display_name}
+              <option value="parakeet_ultra">
+                {modelForPurpose("parakeet_ultra").display_name}
               </option>
               <option value="cohere_nano">
                 {modelForPurpose("cohere_nano").display_name}
@@ -311,19 +307,28 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
                 {modelForPurpose("cohere_full").display_name}
               </option>
               <option value="routed_nano">
-                Routed: Nano + Qwen 1.7B
+                Routed: Nano + Parakeet Ultra
               </option>
               <option value="routed_full">
-                Routed: Full + Qwen 1.7B
+                Routed: Full + Parakeet Ultra
               </option>
+              {isLegacySelection(asrModelSelection) && (
+                <option value={asrModelSelection}>
+                  {modelForPurpose(asrModelSelection).display_name} (legacy)
+                </option>
+              )}
             </select>
             <p className="settings-drawer__hint">
-              Auto uses {modelForPurpose("parakeet_tdt_v3").display_name} for
-              supported selected languages, otherwise a broad-language speech
-              model. GPU acceleration controls placement, not the Auto model choice.
+              Auto uses {modelForPurpose("cohere_nano").display_name} for
+              supported languages and {modelForPurpose("parakeet_ultra").display_name}{" "}
+              for Ultra-only languages such as Russian. GPU acceleration
+              controls placement, not the Auto model choice.
             </p>
             {asrModelSelection !== "auto" && (
-              <p className="settings-drawer__hint">
+              <p
+                className="settings-drawer__hint"
+                role={isLegacySelection(asrModelSelection) ? "alert" : undefined}
+              >
                 {asrSelectionHelp(settings)}
               </p>
             )}
@@ -345,6 +350,13 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
                 remains selected, but transcription may be unreliable.
               </p>
             )}
+            {(asrModelSelection === "routed_nano" ||
+              asrModelSelection === "routed_full") &&
+              asrUnavailableMessage(settings) !== "" && (
+                <p className="settings-drawer__hint" role="alert">
+                  {asrUnavailableMessage(settings)}
+                </p>
+              )}
           </div>
           <div className="settings-drawer__field">
             <label htmlFor="settings-live-agent">Live assistant</label>

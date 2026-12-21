@@ -23,7 +23,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use minutist_common::{
-    AppError, AppEvent, ModelFileEntry, ModelId, ModelKind, ModelManifestEntry, ModelStatusState,
+    AppError, AppEvent, ModelFileEntry, ModelId, ModelKind, ModelManifestEntry, ModelPurpose,
+    ModelStatusState,
 };
 
 use crate::manifest::parse_manifest;
@@ -785,4 +786,56 @@ async fn legacy_parakeet_cleanup_removes_only_the_superseded_cache() {
         retained_file.exists(),
         "an unrelated model cache must remain untouched"
     );
+}
+
+#[tokio::test]
+async fn retired_asr_models_refuse_new_downloads_but_keep_local_installs() {
+    let mock_server = MockServer::start().await;
+    let content = make_file_content();
+    Mock::given(method("GET"))
+        .and(path("/model.bin"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(content.clone()))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+    let url = format!("{}/model.bin", mock_server.uri());
+
+    for (id, purpose) in [
+        ("qwen3-asr-0.6b-q8_0", Some(ModelPurpose::Qwen06b)),
+        ("qwen3-asr-1.7b-q8_0", Some(ModelPurpose::Qwen17b)),
+        (
+            "parakeet-tdt-0.6b-v3-q8_0",
+            Some(ModelPurpose::ParakeetTdtV3),
+        ),
+        // The superseded sherpa-onnx build carries no purpose — matched by id.
+        ("parakeet-tdt-0.6b-v3-int8", None),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut entry = make_entry(id, "model.bin", &url, &content);
+        entry.purpose = purpose;
+        let registry = registry_with_entry(dir.path().to_path_buf(), entry);
+
+        let err = registry
+            .ensure(&ModelId::from(id))
+            .await
+            .expect_err("a retired ASR model must never download");
+        assert!(
+            matches!(err, AppError::Unsupported { .. }),
+            "{id}: expected an Unsupported refusal, got {err:?}"
+        );
+    }
+
+    // An already-installed legacy model keeps resolving from the cache.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut entry = make_entry("qwen3-asr-0.6b-q8_0", "model.bin", &url, &content);
+    entry.purpose = Some(ModelPurpose::Qwen06b);
+    let model_dir = dir.path().join("asr").join("qwen3-asr-0.6b-q8_0");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::write(model_dir.join("model.bin"), &content).unwrap();
+    let registry = registry_with_entry(dir.path().to_path_buf(), entry);
+    let resolved = registry
+        .ensure(&ModelId::from("qwen3-asr-0.6b-q8_0"))
+        .await
+        .expect("an installed legacy model must still resolve locally");
+    assert_eq!(resolved, model_dir);
 }

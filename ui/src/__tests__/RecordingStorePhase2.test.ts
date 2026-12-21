@@ -52,16 +52,30 @@ function makeSegment(start_ms: number, text: string): Segment {
   return { start_ms, end_ms: start_ms + 500, text, words: [], shared_speakers: [] };
 }
 
-const PARAKEET_MODEL_ID = "parakeet-tdt-0.6b-v3-q8_0";
-
-function availableParakeet(): ModelStatus {
+const NANO_ID = "cohere-transcribe-2.0-nano-q8_0";
+const ULTRA_ID = "parakeet-ultra-q8_0";
+function available(id: string, display_name: string): ModelStatus {
   return {
-    id: PARAKEET_MODEL_ID,
+    id,
     kind: "asr",
-    display_name: "Parakeet TDT 0.6B v3 (Q8_0)",
-    status: { state: "available", local_dir: "/path/to/model" },
+    display_name,
+    status: { state: "available", local_dir: `/models/${id}` },
     license: "cc-by-4.0",
   };
+}
+
+const availableNano = () =>
+  available(NANO_ID, "Cohere Transcribe 2.0 Nano (Q8_0)");
+const availableUltra = () => available(ULTRA_ID, "Parakeet Ultra (Q8_0)");
+/** A settings snapshot with an explicit selection and language hint. */
+function settingsFor(
+  selection: Settings["asr_model_selection"],
+  language?: string,
+): Settings {
+  return {
+    asr_model_selection: selection,
+    ...(language === undefined ? {} : { transcription_language: language }),
+  } as Settings;
 }
 
 describe("recording store — Phase 2 extensions", () => {
@@ -78,7 +92,7 @@ describe("recording store — Phase 2 extensions", () => {
       transcript: [],
     });
     useModelsStore.setState({
-      models: [availableParakeet()],
+      models: [availableNano()],
       isAsrModelReady: true,
       downloadInProgress: {},
     });
@@ -98,12 +112,72 @@ describe("recording store — Phase 2 extensions", () => {
 
   it("does not treat another ASR model as ready for a forced selection", async () => {
     useRecordingStore.setState({
-      settings: { asr_model_selection: "qwen_17b" } as Settings,
+      settings: settingsFor("parakeet_ultra"),
     });
 
     await useRecordingStore.getState().start();
 
     expect(commands.createMeeting).not.toHaveBeenCalled();
+    expect(useRecordingStore.getState().lastError).toBe(
+      "Selected transcription model not yet downloaded",
+    );
+  });
+
+  it("starts Auto for an Ultra-only language once Ultra is installed", async () => {
+    useModelsStore.setState({ models: [availableUltra()] });
+    useRecordingStore.setState({
+      settings: settingsFor("auto", "Russian"),
+    });
+    vi.mocked(commands.createMeeting).mockResolvedValueOnce({
+      status: "ok",
+      data: "meeting-uuid",
+    });
+    vi.mocked(commands.startRecording).mockResolvedValueOnce({
+      status: "ok",
+      data: "meeting-uuid",
+    });
+
+    await useRecordingStore.getState().start();
+
+    expect(commands.createMeeting).toHaveBeenCalledOnce();
+    expect(commands.startRecording).toHaveBeenCalledWith(
+      "meeting-uuid",
+      null,
+    );
+    expect(useRecordingStore.getState().lastError).toBeNull();
+  });
+
+  it("does not start when no model supports the explicit routed language", async () => {
+    // Nemotron's timing gates failed, so Hindi is unavailable: a routed
+    // selection with it never starts, and nothing is substituted.
+    useModelsStore.setState({
+      models: [availableNano(), availableUltra()],
+    });
+    useRecordingStore.setState({
+      settings: settingsFor("routed_full", "Hindi"),
+    });
+
+    await useRecordingStore.getState().start();
+
+    expect(commands.createMeeting).not.toHaveBeenCalled();
+    expect(commands.startRecording).not.toHaveBeenCalled();
+    expect(useRecordingStore.getState().lastError).toBe(
+      "Selected transcription model not yet downloaded",
+    );
+  });
+
+  it("does not start a legacy selection whose model is not installed", async () => {
+    // Legacy models are installed-only: a v3 selection on a machine without v3
+    // cannot start, and no download is triggered by pressing Record.
+    useModelsStore.setState({ models: [availableNano()] });
+    useRecordingStore.setState({
+      settings: settingsFor("parakeet_tdt_v3", "English"),
+    });
+
+    await useRecordingStore.getState().start();
+
+    expect(commands.createMeeting).not.toHaveBeenCalled();
+    expect(commands.ensureModel).not.toHaveBeenCalled();
     expect(useRecordingStore.getState().lastError).toBe(
       "Selected transcription model not yet downloaded",
     );

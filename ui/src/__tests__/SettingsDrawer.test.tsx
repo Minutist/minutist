@@ -3,10 +3,12 @@
  *
  * The capture / processing controls moved out of the top bar into a drawer.
  * These cover the drawer's own behaviour: open/closed gating, the controls it
- * surfaces, and the dismissal affordances (Done, Escape, scrim). The per-setting
- * persistence is unchanged and stays covered by the store-seam tests
- * (Diarization / GpuAcceleration / SystemAudio / TranscriptionLanguage /
- * DevicePersistence) — the drawer routes through those same seams.
+ * surfaces, the transcription-model choices it offers (the new default route,
+ * the routed partners and the installed-only legacy entries), and the dismissal
+ * affordances (Done, Escape, scrim). The per-setting persistence is unchanged
+ * and stays covered by the store-seam tests (Diarization / GpuAcceleration /
+ * SystemAudio / TranscriptionLanguage / DevicePersistence) — the drawer routes
+ * through those same seams.
  *
  * The lazy-wiring tests (describe "MCP pane lazy wiring") assert that the
  * drawer mounts McpSettingsPane via the Suspense/lazy path in the connected
@@ -20,6 +22,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { SettingsDrawer } from "../shell/SettingsDrawer";
 import { useRecordingStore } from "../state/recording";
+import { modelForPurpose } from "../state/model-catalogue";
 import type { Settings } from "../ipc/bindings";
 
 // ---------------------------------------------------------------------------
@@ -68,18 +71,24 @@ const BASE_SETTINGS: Settings = {
   start_hidden: false,
 };
 
-function seedStore() {
+function seedStore(settings: Settings = BASE_SETTINGS) {
   act(() => {
     useRecordingStore.setState({
-      settings: BASE_SETTINGS,
+      settings,
       devices: [{ id: "mic-1", name: "Built-in Mic", is_default: true }],
       selectedDeviceId: null,
     });
   });
 }
 
+/** The transcription-model `<select>`'s option values, in display order. */
+function modelOptionValues(): string[] {
+  const select = screen.getByLabelText("Transcription model") as HTMLSelectElement;
+  return Array.from(select.options).map((option) => option.value);
+}
+
 describe("SettingsDrawer", () => {
-  beforeEach(seedStore);
+  beforeEach(() => seedStore());
 
   it("renders nothing when closed", () => {
     const { container } = render(
@@ -122,23 +131,139 @@ describe("SettingsDrawer", () => {
     expect(ruled.checked).toBe(true);
   });
 
+  // -------------------------------------------------------------------------
+  // Transcription-model choices
+  // -------------------------------------------------------------------------
+
+  it("offers Auto first and the new default route, with no retired Qwen choice", () => {
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+
+    const select = screen.getByLabelText(
+      "Transcription model",
+    ) as HTMLSelectElement;
+    expect(select.value).toBe("auto");
+    expect(modelOptionValues()).toEqual([
+      "auto",
+      "parakeet_ultra",
+      "cohere_nano",
+      "cohere_full",
+      "routed_nano",
+      "routed_full",
+    ]);
+    // The Qwen sizes are retired: they are never offered as a new choice.
+    const labels = Array.from(select.options).map((option) => option.textContent);
+    expect(labels.join(" | ")).not.toContain("Qwen");
+    // Routing pairs a Cohere size with Parakeet Ultra, not with Qwen.
+    expect(labels).toContain("Routed: Nano + Parakeet Ultra");
+    expect(labels).toContain("Routed: Full + Parakeet Ultra");
+  });
+
+  it("describes the Auto route from the catalogue, never a retired model", () => {
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+
+    const hints = screen
+      .getAllByText(/Auto uses/)
+      .map((node) => node.textContent ?? "");
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain(modelForPurpose("cohere_nano").display_name);
+    expect(hints[0]).toContain(modelForPurpose("parakeet_ultra").display_name);
+    expect(hints[0]).toContain("Russian");
+    expect(hints[0]).not.toContain("Qwen");
+  });
+
+  it("adds a legacy entry only for a selection that is already installed-only", () => {
+    seedStore({
+      ...BASE_SETTINGS,
+      asr_model_selection: "qwen_17b",
+      transcription_language: "Arabic",
+    } as Settings);
+
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+
+    const select = screen.getByLabelText(
+      "Transcription model",
+    ) as HTMLSelectElement;
+    // A historical selection stays selectable (its metadata and caches are
+    // preserved) but is labelled as legacy, and it explains why there is no
+    // download for it.
+    expect(select.value).toBe("qwen_17b");
+    expect(modelOptionValues()).toContain("qwen_17b");
+    const legacy = Array.from(select.options).find(
+      (option) => option.value === "qwen_17b",
+    )!;
+    expect(legacy.textContent).toContain("(legacy)");
+    expect(
+      screen.getByText(/is a legacy model: it runs only when it is already installed on this machine/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/it is never offered as a new download/),
+    ).toBeInTheDocument();
+    // The language warning still applies on top of the legacy explanation.
+    expect(screen.getAllByRole("alert").length).toBeGreaterThan(0);
+  });
+
   it("warns when forced Parakeet does not support the selected language", () => {
-    act(() => {
-      useRecordingStore.setState({
-        settings: {
-          ...BASE_SETTINGS,
-          asr_model_selection: "parakeet_tdt_v3",
-          transcription_language: "Arabic",
-        },
-      });
-    });
+    // v3 is European-only: Arabic is outside its bundled set, so the drawer
+    // keeps the selection and warns instead of substituting another engine.
+    seedStore({
+      ...BASE_SETTINGS,
+      asr_model_selection: "parakeet_tdt_v3",
+      transcription_language: "Arabic",
+    } as Settings);
 
     render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
 
     expect(screen.getByLabelText("Transcription model")).toHaveValue(
       "parakeet_tdt_v3",
     );
-    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /This model does not support the selected language/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("warns when a routed selection has a language neither routed model covers", () => {
+    seedStore({
+      ...BASE_SETTINGS,
+      asr_model_selection: "routed_nano",
+      transcription_language: "Hindi",
+    } as Settings);
+
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+
+    // Hindi's Nemotron route failed its timing gates, so it is unavailable:
+    // the drawer says so instead of substituting another engine.
+    expect(
+      screen.getByText(
+        /No transcription model in the selected choice covers Hindi/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/covers Hindi/).textContent,
+    ).not.toContain("Qwen");
+  });
+
+  it("explains a routed Auto-detect selection and names its three models", () => {
+    seedStore({
+      ...BASE_SETTINGS,
+      asr_model_selection: "routed_full",
+      transcription_language: "auto",
+    } as Settings);
+
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+
+    const help = screen.getByText(/Estimates the spoken language with/);
+    expect(help.textContent).toContain(
+      modelForPurpose("voxlingua107").display_name,
+    );
+    expect(help.textContent).toContain(
+      modelForPurpose("cohere_full").display_name,
+    );
+    expect(help.textContent).toContain(
+      modelForPurpose("parakeet_ultra").display_name,
+    );
+    expect(help.textContent).not.toContain("Qwen");
   });
 
   it("calls onClose on the Done button and on Escape", () => {
@@ -163,7 +288,7 @@ describe("SettingsDrawer", () => {
 });
 
 describe("MCP pane lazy wiring", () => {
-  beforeEach(seedStore);
+  beforeEach(() => seedStore());
 
   // In the connected build (VITE_CONNECTED="1", baked at transform time),
   // LazyMcpSettingsPane is non-null and rendered inside Suspense/McpPaneErrorBoundary.

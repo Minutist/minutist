@@ -162,7 +162,7 @@ describe("transcription_language hint round-trip", () => {
     expect(commands.updateSettings).not.toHaveBeenCalled();
   });
 
-  it("offers Hindi in the picker and persists it when selected", async () => {
+  it("offers Hindi flagged as uncovered and persists it when selected", async () => {
     act(() => {
       useRecordingStore.setState({ settings: BASE_SETTINGS });
     });
@@ -172,7 +172,14 @@ describe("transcription_language hint round-trip", () => {
     const select = screen.getByRole("combobox", {
       name: "Transcription language",
     });
-    expect(screen.getByRole("option", { name: "Hindi" })).toBeTruthy();
+    // Nemotron's timing gates failed, so Hindi stays unavailable: the Auto
+    // route covers neither Cohere nor Ultra, and the picker flags the option
+    // rather than hiding it.
+    expect(
+      screen.getByRole("option", {
+        name: "Hindi — not covered by the selected model",
+      }),
+    ).toBeTruthy();
 
     await act(async () => {
       fireEvent.change(select, { target: { value: "Hindi" } });

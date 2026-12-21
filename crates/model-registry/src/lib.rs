@@ -13,6 +13,7 @@
 //!   downloading them on demand with SHA-256 verification.
 //! - Emit [`AppEvent::ModelDownloadProgress`] via the shared broadcast channel
 //!   at ≤ 10 Hz during downloads.
+//! - Resolve retired ASR models from the local cache only.
 //!
 //! # Filesystem layout
 //!

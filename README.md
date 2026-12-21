@@ -25,6 +25,14 @@ platform has a published asset, building from source (see "Development"
 below) is the working install path for it. There is no ARM Linux or Intel
 macOS build.
 
+## Transcription models
+
+Auto prefers Cohere Transcribe 2 Nano. Selecting a language that only Parakeet Ultra covers, such as Russian, selects Ultra. Cohere Full is optional. For automatic switching, download the selected Cohere model, Ultra and VoxLingua107. A manual language bypasses identification.
+
+Installed Parakeet v3 and Qwen3-ASR GGUF models remain available for offline use. Keep their files for rollback. New downloads cover 30 languages and exclude Cantonese, Filipino, Hindi, Indonesian, Macedonian, Malay, Norwegian Bokmål, Persian, Thai and Turkish.
+
+[Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) is Moondream’s post-trained version of [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3). Handy Computer [converted and quantised the weights to Q8_0 GGUF](https://huggingface.co/handy-computer/parakeet-ultra-gguf). The weights use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), separate from the application licence.
+
 ## Architecture
 
 See [`architecture/`](architecture/). The C4 model diagrams and docs there
@@ -39,7 +47,7 @@ crates/
   common/         shared types + trait definitions (the architectural contract)
   audio-capture/  cpal capture + device enumeration
   vad-chunker/    Silero VAD + batched-VAD chunking
-  asr-transcribe-cpp/  transcribe.cpp Parakeet TDT, Cohere Transcribe 2, Qwen3-ASR (+ VoxLingua107 language ID)
+  asr-transcribe-cpp/  Cohere Transcribe 2, Parakeet Ultra, VoxLingua107 and legacy ASR models
   asr-parakeet/   legacy sherpa-onnx Parakeet TDT, pending deletion
   diarizer/       sherpa-onnx speaker diarization (opt-in, on by default)
   summariser/     llama-cpp-2 text-LLM summarisation

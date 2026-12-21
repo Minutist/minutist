@@ -220,7 +220,7 @@ single-file GGUF:
   list. Ultra never receives a recogniser language hint (it fails natively with
   status 10 on any hint, including `"auto"`), so the user's choice reaches
   provenance only.
-- **Cohere Transcribe 2 Nano and full** (the current default engine): 14 languages
+- **Cohere Transcribe 2 Nano** (default) and **Full** (optional): 14 languages
   (`en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`,
   `vi`, `ar`). Verbatim output with native word timing.
 - **Qwen3-ASR 0.6B and 1.7B** (legacy, installed explicit/offline only):
@@ -321,13 +321,7 @@ aggregate byte total so multi-file models drive one monotonic bar;
 verification failures return to the `ensure` caller rather than the
 broadcast bus; manifest URLs must pin an immutable commit revision.
 
-**No automatic downloads.** The registry downloads only when a caller invokes
-`ensure` — the onboarding wizard, the Models download surface, or an explicit
-user action. Nothing in the live pipeline, the prewarm path, or the ASR worker
-triggers a download: a missing model surfaces as an actionable error, never as
-a silent fetch. Legacy catalogue entries (Parakeet v3, Qwen 0.6B/1.7B) are
-install-time-only for existing installs; the current downloadable routes are
-Parakeet Ultra, Cohere Transcribe 2 Nano/full, and VoxLingua107.
+**ASR availability.** Recording and prewarm use local weights only. The registry checks the cache before it rejects download requests for Parakeet v3 and both Qwen3-ASR sizes. Existing installations can therefore keep using those files offline.
 
 **Dependency shape:** consumed by `app-main` and `orchestrator` for verified
 model resolution. IPC consumers use the common catalogue and resolve cache

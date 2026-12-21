@@ -48,15 +48,24 @@ runs:
 
     # linuxdeploy resolves the binary's dynamic dependencies while bundling;
     # the sherpa-onnx / onnxruntime shared libraries live in the build-time
-    # download caches, not on the default loader path. Exporting them lets
-    # linuxdeploy find AND EMBED them in the AppImage (required for the
-    # artifact to run on user machines).
-    - name: Export sherpa-rs lib path
+    # download caches, and the transcribe-cpp shared libraries are staged into
+    # target/release/transcribe-libs by the app build script. Exporting them
+    # lets linuxdeploy find AND EMBED them in the AppImage (required for the
+    # artifact to run on user machines). The transcribe-libs directory is
+    # exported unconditionally: the app build script populates it during the
+    # bundle step, which runs after this export. Only transcribe-libs is added
+    # from the target tree; llama/GGML libraries are not exported here.
+    - name: Export sherpa-rs and transcribe lib paths
       shell: bash
       run: |
+        dirs=()
         for d in ~/.cache/sherpa-rs/x86_64-unknown-linux-gnu/*/*/lib ~/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/*/onnxruntime/lib; do
           if [ -d "$d" ]; then
-            echo "LD_LIBRARY_PATH=${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-            export LD_LIBRARY_PATH="${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            dirs+=("$d")
           fi
+        done
+        dirs+=("${GITHUB_WORKSPACE}/target/release/transcribe-libs")
+        for d in "${dirs[@]}"; do
+          echo "LD_LIBRARY_PATH=${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          export LD_LIBRARY_PATH="${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         done

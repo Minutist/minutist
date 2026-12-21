@@ -51,6 +51,9 @@
       "entitlements": "entitlements.macos.plist",
       "exceptionDomain": null,
       "frameworks": [],
+      "files": {
+        "Frameworks": "../target/release/transcribe-libs"
+      },
       "dmg": {}
     },
     "publisher": "Minutist"

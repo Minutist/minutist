@@ -96,6 +96,11 @@ hex = { workspace = true, optional = true }
 # async-trait. Optional — only the connected build builds the account module.
 async-trait = { workspace = true, optional = true }
 
+# Unix only: build.rs reads the shared transcribe.cpp runtime dir from this crate's
+# `links` metadata (DEP_TRANSCRIBE_RUNTIME_DIR) and stages it beside the executable.
+[target.'cfg(unix)'.dependencies]
+transcribe-cpp-sys = { version = "=0.6.0", default-features = false, features = ["shared"] }
+
 [dev-dependencies]
 # Unit tests for the connected account module (credential 0600 round-trip).
 tempfile = "3"

@@ -17,16 +17,9 @@ rocm = ["transcribe-cpp/rocm"]
 
 [dependencies]
 minutist-common = { path = "../common" }
-# Upstream's own default is `metal` (Apple-first); this workspace selects a
-# GPU backend per-platform at build time instead (vulkan on Windows/Linux, see
-# `[features]` above), so default-features is off here as it is for
-# llama-cpp-2 / sherpa-rs elsewhere in this workspace.
-transcribe-cpp = { version = "=0.6.0", default-features = false }
 tracing = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-# Keep transcribe's GGML symbols inside DLLs, separate from the statically linked
-# llama.cpp runtime used for text inference.
+# Keep transcribe's GGML separate from the statically linked llama.cpp runtime.
+# Select the GPU backend per platform rather than using upstream's Metal default.
 transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["shared"] }
 
 [dev-dependencies]

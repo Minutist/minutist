@@ -125,19 +125,35 @@ pub async fn run_held_summarise(handles: &ChatHandles, meeting_id: MeetingId) ->
 
     // Heavy, synchronous summarise work on a blocking thread (the held model's
     // `summarise` builds a fresh `LlamaContext` and decodes). The held handle is
-    // cloned into the closure; no GGUF reload. The held substrate is the concrete
+    // moved into the closure; no GGUF reload. The held substrate is the concrete
     // `LlamaSummariser`, so we drive `summarise_with_progress` directly (the
     // `common::Summariser` trait is unchanged — see `summariser`).
+    //
+    // The `llm_model` stamp runs in the same closure, right after inference
+    // succeeds, so the descriptor comes from the summariser that produced the
+    // summary. Best-effort: the summary is already written, so a failed stamp is
+    // logged and never fails the summarise. Failed runs and manual edits never stamp.
     let event_tx_for_blocking = event_tx.clone();
-    let summary_md = tokio::task::spawn_blocking(move || {
-        summarise_meeting_with_progress(
+    let summary_md = tokio::task::spawn_blocking(move || -> AppResult<String> {
+        let summary_md = summarise_meeting_with_progress(
             &meetings_dir_owned,
             meeting_id,
             summariser.as_ref(),
             &attachments_markdown,
             &system_prompt,
             &event_tx_for_blocking,
-        )
+        )?;
+        // Unknown model -> absent. Every successful run rewrites the field, so a
+        // previous run's model never outlives the summary it did not produce.
+        let llm_model = llm_descriptor_for_summariser(summariser.as_ref());
+        if let Err(e) = stamp_llm_model(&meetings_dir_owned, meeting_id, llm_model) {
+            tracing::warn!(
+                target: "ipc-bridge",
+                meeting_id = %meeting_id.0,
+                "stamping llm_model after summarise failed: {e}; summary is kept"
+            );
+        }
+        Ok(summary_md)
     })
     .await
     .map_err(|e| AppError::Internal {
@@ -576,6 +592,70 @@ pub(crate) fn resolve_summariser_gpu_layers(enabled: bool) -> u32 {
     }
 }
 
+/// Identify the catalogue LLM a loaded summariser was opened from, as a
+/// `ModelDescriptor` for `llm_model` metadata.
+///
+/// The held summariser records only its GGUF path. Model directories are
+/// `{models}/llm/{manifest-id}/`, so the path resolves back to a catalogue entry
+/// when the parent directory name is the manifest id and the file name is that
+/// entry's declared `runtime.weights`. `name` is the real manifest id and
+/// `version` is the weights file's pinned SHA-256 (the verified bytes).
+/// `quantisation` stays `None`: the catalogue has no separate quant field.
+///
+/// Returns `None` when no catalogue entry matches exactly, so an unknown model
+/// leaves `llm_model` absent rather than guessing.
+pub(crate) fn llm_descriptor_for_summariser(
+    summariser: &LlamaSummariser,
+) -> Option<minutist_common::ModelDescriptor> {
+    llm_descriptor_for_model_path(summariser.model_path(), minutist_common::bundled_models())
+}
+
+/// Pure core of [`llm_descriptor_for_summariser`], over an explicit catalogue.
+pub(crate) fn llm_descriptor_for_model_path(
+    model_path: &Path,
+    catalogue: &[minutist_common::ModelManifestEntry],
+) -> Option<minutist_common::ModelDescriptor> {
+    let file_name = model_path.file_name()?.to_str()?;
+    let dir_name = model_path.parent()?.file_name()?.to_str()?;
+
+    let mut matches = catalogue.iter().filter(|entry| {
+        entry.kind == minutist_common::ModelKind::Llm
+            && entry.id.0 == dir_name
+            && entry.runtime.as_ref().is_some_and(|runtime| {
+                runtime.format == minutist_common::ModelFormat::LlamaGguf
+                    && runtime.weights == file_name
+            })
+    });
+    let entry = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+
+    let weights = entry.files.iter().find(|file| file.filename == file_name)?;
+    Some(minutist_common::ModelDescriptor {
+        name: entry.id.0.clone(),
+        quantisation: None,
+        version: weights.sha256.clone(),
+    })
+}
+
+/// Stamp `llm_model` on a meeting's `metadata.json`, then mirror it into the
+/// `notes.ydoc` meta CRDT map. Never nested (same lock-ordering rule as
+/// `meeting_ops::rename_meeting`). Only `llm_model` is written, so authored
+/// metadata is preserved. Blocking; call from a blocking thread.
+fn stamp_llm_model(
+    meetings_root: &Path,
+    meeting_id: MeetingId,
+    llm_model: Option<minutist_common::ModelDescriptor>,
+) -> AppResult<()> {
+    persistence::meeting_ops::update_metadata(meetings_root, meeting_id, |meta| {
+        meta.llm_model = llm_model.clone();
+    })?;
+    persistence::meeting_ops::meta_crdt::edit_meta_ydoc(meetings_root, meeting_id, |doc| {
+        persistence::meeting_ops::meta_crdt::set_llm_model(doc, llm_model.as_ref());
+    })
+}
+
 /// Open a [`LlamaSummariser`] over the catalogue-declared weights.
 /// `n_gpu_layers` honours the runtime GPU placement decision.
 pub(crate) fn open_summariser_in_dir(
@@ -642,4 +722,107 @@ pub(crate) fn emit_summary_unavailable(
     meeting_id: MeetingId,
 ) {
     let _ = event_tx.send(AppEvent::SummaryUnavailable { meeting_id });
+}
+
+#[cfg(test)]
+mod llm_descriptor_tests {
+    use super::*;
+
+    const GEMMA_WEIGHTS_SHA256: &str =
+        "90ce98129eb3e8cc57e62433d500c97c624b1e3af1fcc85dd3b55ad7e0313e9f";
+
+    fn gemma_model_path() -> std::path::PathBuf {
+        Path::new("/models/llm/gemma-4-e4b-it-q4_k_m/gemma-4-E4B-it-Q4_K_M.gguf").to_path_buf()
+    }
+
+    #[test]
+    fn loaded_gemma_path_stamps_real_manifest_id_and_pinned_sha256() {
+        let descriptor =
+            llm_descriptor_for_model_path(&gemma_model_path(), minutist_common::bundled_models())
+                .expect("gemma path resolves to its catalogue entry");
+        assert_eq!(descriptor.name, "gemma-4-e4b-it-q4_k_m");
+        assert_eq!(descriptor.version, GEMMA_WEIGHTS_SHA256);
+        assert_eq!(descriptor.quantisation, None);
+    }
+
+    #[test]
+    fn unknown_weights_file_leaves_llm_model_absent() {
+        let path = Path::new("/models/llm/gemma-4-e4b-it-q4_k_m/some-other.gguf");
+        assert!(llm_descriptor_for_model_path(path, minutist_common::bundled_models()).is_none());
+    }
+
+    #[test]
+    fn directory_not_matching_a_manifest_id_leaves_llm_model_absent() {
+        let path = Path::new("/models/llm/unknown-model/gemma-4-E4B-it-Q4_K_M.gguf");
+        assert!(llm_descriptor_for_model_path(path, minutist_common::bundled_models()).is_none());
+    }
+
+    #[test]
+    fn ambiguous_catalogue_match_leaves_llm_model_absent() {
+        let catalogue: Vec<_> = minutist_common::bundled_models()
+            .iter()
+            .filter(|entry| entry.id.0 == "gemma-4-e4b-it-q4_k_m")
+            .cloned()
+            .collect();
+        let duplicated = [catalogue.clone(), catalogue].concat();
+        assert!(llm_descriptor_for_model_path(&gemma_model_path(), &duplicated).is_none());
+    }
+
+    /// Clearing `llm_model` must drop the descriptor from BOTH `metadata.json`
+    /// and the meta CRDT map. A stale CRDT value would be projected back onto
+    /// the metadata by sync (`project_into_meta`), resurrecting a model that did
+    /// not produce the current summary.
+    #[test]
+    fn stamp_none_clears_llm_model_in_metadata_and_crdt() {
+        let tempdir = tempfile::TempDir::new().expect("tempdir");
+        let root = tempdir.path();
+        let meeting_id = MeetingId::new();
+        let meeting_dir = root.join(meeting_id.0.to_string());
+        std::fs::create_dir_all(&meeting_dir).expect("meeting dir");
+        let meta = minutist_common::MeetingMeta {
+            uuid: meeting_id,
+            title: "Stamp test".into(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            ended_at: None,
+            duration_ms: 0,
+            speaker_count: 0,
+            audio_format: minutist_common::AudioFormat {
+                codec: "opus".into(),
+                sample_rate: 16_000,
+                channels: 1,
+                bitrate_kbps: Some(32),
+            },
+            asr_model: None,
+            llm_model: None,
+            diarizer: None,
+            speaker_names: std::collections::BTreeMap::new(),
+            notes_format: 0,
+            processing: Default::default(),
+            collection_id: None,
+            recording_started: true,
+            deletion: Default::default(),
+            app_version: "0.0.0".into(),
+        };
+        notes_crdt::write_metadata(&meeting_dir, &meta).expect("write metadata");
+
+        let gemma =
+            llm_descriptor_for_model_path(&gemma_model_path(), minutist_common::bundled_models())
+                .expect("gemma path resolves to its catalogue entry");
+        stamp_llm_model(root, meeting_id, Some(gemma.clone())).expect("stamp model");
+        let stamped = persistence::read_metadata(&meeting_dir).expect("read metadata");
+        assert_eq!(
+            stamped.llm_model.as_ref().map(|m| m.name.as_str()),
+            Some("gemma-4-e4b-it-q4_k_m")
+        );
+
+        stamp_llm_model(root, meeting_id, None).expect("clear model");
+        let mut peer = persistence::read_metadata(&meeting_dir).expect("read metadata");
+        assert!(peer.llm_model.is_none());
+
+        // Project the CRDT onto a row carrying no model, as a sync peer would.
+        let ydoc_bytes = std::fs::read(meeting_dir.join("notes.ydoc")).expect("notes.ydoc");
+        let doc = notes_crdt::ydoc::decode_ydoc(&ydoc_bytes).expect("decode notes.ydoc");
+        notes_crdt::meta_crdt::project_into_meta(&doc, &mut peer);
+        assert!(peer.llm_model.is_none());
+    }
 }

@@ -1,8 +1,8 @@
 //! The blocking drain loop: pulls sample batches + VAD events from the capture streams, feeds the batched-VAD accumulator, dispatches flushes to the ASR worker, and applies live diarization labels (Phase B).
 
-use super::*;
 use super::asr_worker::*;
 use super::audio_helpers::*;
+use super::*;
 
 // ---------------------------------------------------------------------------
 // Live diarization label (Phase B)
@@ -126,6 +126,17 @@ pub(super) fn run_drain_loop(
         loop {
             match cmd_rx.try_recv() {
                 Ok(RunnerCommand::WriterPause) => {
+                    // Drain batches queued before the pause through the writer
+                    // and VAD BEFORE pausing, so none is stranded and the last
+                    // utterance survives a stop-from-Paused (0016, 0070).
+                    drain_samples_through_vad(
+                        &mut streams.samples,
+                        &mut writer,
+                        &mut vad_opt,
+                        &mut acc,
+                        online_diarizer.as_ref(),
+                        "pre-pause drain",
+                    );
                     if let Err(e) = writer.pause() {
                         tracing::warn!(
                             target: "orchestrator",
@@ -207,22 +218,7 @@ pub(super) fn run_drain_loop(
                     tracing::info!(
                         target: "orchestrator",
                         meeting_id = %meta.uuid.0,
-                        "runner: stop while writer paused; draining queued samples then finalising"
-                    );
-                    // Drain any sample batches that were queued before the pause
-                    // arrived: push each to persistent audio AND feed it to the VAD.
-                    // Batches accepted by the channel before the WriterPause command
-                    // would otherwise be stranded here (the paused loop blocks on
-                    // cmd_rx and never reads streams.samples), so the VAD would
-                    // never build an in-progress segment for them. `finalise_on_stop`
-                    // then flushes the end-of-stream to close that segment.
-                    drain_samples_through_vad(
-                        &mut streams.samples,
-                        &mut writer,
-                        &mut vad_opt,
-                        &mut acc,
-                        online_diarizer.as_ref(),
-                        "paused-stop drain",
+                        "runner: stop while writer paused; finalising"
                     );
                     drain_meter(&mut streams.meter, &event_tx);
                     finalise_on_stop(
@@ -278,7 +274,13 @@ pub(super) fn run_drain_loop(
                     match vad.process_samples(&batch.samples, batch.start_ms) {
                         Ok(events) => {
                             for ev in events {
-                                if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev {
+                                if let VadEvent::SegmentEnd {
+                                    start_ms,
+                                    end_ms,
+                                    samples,
+                                    continues,
+                                } = ev
+                                {
                                     // Live label from the still-un-padded
                                     // per-segment slice (Phase B).
                                     let label =
@@ -342,13 +344,16 @@ pub(super) fn run_drain_loop(
                         match vad.flush_end_of_stream() {
                             Ok(events) => {
                                 for ev in events {
-                                    if let VadEvent::SegmentEnd { start_ms, end_ms, samples, continues } = ev
+                                    if let VadEvent::SegmentEnd {
+                                        start_ms,
+                                        end_ms,
+                                        samples,
+                                        continues,
+                                    } = ev
                                     {
                                         // Live label from the un-padded slice (Phase B).
-                                        let label = live_segment_label(
-                                            online_diarizer.as_ref(),
-                                            &samples,
-                                        );
+                                        let label =
+                                            live_segment_label(online_diarizer.as_ref(), &samples);
                                         acc.append(start_ms, end_ms, &samples, label, continues);
                                     }
                                 }
@@ -372,11 +377,7 @@ pub(super) fn run_drain_loop(
                         dispatch_flush(&flush_queue, payload, &event_tx, meeting_id);
                     }
                     // Wait for the ASR worker to process any remaining flushes.
-                    wait_for_asr_worker_drain(
-                        &flush_queue,
-                        &mut writer_cmd_rx,
-                        &mut writer,
-                    );
+                    wait_for_asr_worker_drain(&flush_queue, &mut writer_cmd_rx, &mut writer);
                     // Drain any remaining transcript write commands.
                     drain_writer_commands(&mut writer_cmd_rx, &mut writer);
                     let unboxed = *meta;
@@ -476,4 +477,3 @@ pub(super) fn dispatch_flush_inner(flush_queue: &FlushQueue, payload: FlushPaylo
 
     dropped
 }
-

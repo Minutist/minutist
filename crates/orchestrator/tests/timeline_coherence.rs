@@ -24,14 +24,15 @@ use std::time::Duration;
 
 use audio_capture::{AudioFrameBatch, AudioStreams};
 use minutist_common::{AppError, Segment};
-use orchestrator::test_support::{build_meeting, load_fixture_wav, test_orchestrator, StubAsrBackend};
+use orchestrator::test_support::{
+    build_meeting, load_fixture_wav, test_orchestrator, StubAsrBackend,
+};
 use persistence::MeetingIndex;
 use tokio::sync::mpsc;
 
 const SAMPLE_RATE: u64 = 16_000;
 /// 100 ms batch, matching the live capture forwarder's granularity.
 const BATCH_SAMPLES: usize = 1600;
-
 
 fn live_streams() -> (
     mpsc::Sender<AudioFrameBatch>,
@@ -126,7 +127,8 @@ async fn paused_meeting_retranscribe_matches_live_pause_excluding_timeline() {
 
     // The live transcript timestamps are the ground truth (pause-EXCLUDING).
     let meeting_dir = root.join(meeting_id.0.to_string());
-    let live: Vec<Segment> = persistence::read_transcript(&meeting_dir).expect("read live transcript");
+    let live: Vec<Segment> =
+        persistence::read_transcript(&meeting_dir).expect("read live transcript");
     assert!(
         live.len() >= 2,
         "live recording must yield ≥2 segments (one per speech block); got {}",
@@ -159,10 +161,7 @@ async fn paused_meeting_retranscribe_matches_live_pause_excluding_timeline() {
 
     let offline: Vec<Segment> =
         persistence::read_transcript(&meeting_dir).expect("read offline transcript");
-    assert!(
-        !offline.is_empty(),
-        "re_transcribe must produce segments"
-    );
+    assert!(!offline.is_empty(), "re_transcribe must produce segments");
 
     // ----- COHERENCE ASSERTION (the #4 contract: pause-EXCLUDING timeline) -----
     // We deliberately do NOT require per-segment correspondence between the two
@@ -335,9 +334,11 @@ async fn stop_while_paused_flushes_last_utterance() {
     let clip = load_fixture_wav();
     let _ = feed_pause_excluding(&sample_tx, &clip, 0).await;
 
-    // Pause (do NOT drop the sender — we want to stop FROM the paused state).
+    // Pause, then stop FROM the paused state (no resume). `pause()` is
+    // awaited and the runner drains pre-pause audio before pausing, so no
+    // grace period is needed; the in-progress segment is closed by the
+    // end-of-stream flush in stop's finalise (0070).
     orch.pause().await.expect("pause");
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Stop while paused.
     drop(sample_tx);
@@ -351,5 +352,68 @@ async fn stop_while_paused_flushes_last_utterance() {
     assert!(
         transcript.iter().any(|s| s.text.contains("paused-stop")),
         "stop-from-Paused must flush the in-progress VAD segment; transcript was {transcript:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Queued pre-pause audio reaches persistence (0016) + transcript (0070)
+// ---------------------------------------------------------------------------
+
+/// Enqueue the full fixture UNPACED (no per-batch sleep) — 59 batches of
+/// 1600 samples, well inside the 256-slot channel, so every send completes
+/// without blocking and all audio is queued before the pause command. Then
+/// pause and stop WITHOUT resuming, keeping the sender alive until after
+/// stop. Deterministic: whichever path consumes each batch (main loop or
+/// the runner's pre-pause drain), every fed sample must reach the writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_pre_pause_audio_reaches_persistence_and_transcript() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+
+    let orch = test_orchestrator(root.clone());
+    let (sample_tx, _meter_tx, streams) = live_streams();
+
+    let stub = Box::new(StubAsrBackend::new("pre-pause utterance"));
+    let meeting_id = orch
+        .start_with_streams_and_backend(streams, stub, None)
+        .await
+        .expect("start");
+
+    let clip = load_fixture_wav();
+    let mut clock_ms = 0u64;
+    for chunk in clip.chunks(BATCH_SAMPLES) {
+        let dur_ms = (chunk.len() as u64 * 1000) / SAMPLE_RATE;
+        sample_tx
+            .send(AudioFrameBatch {
+                samples: chunk.to_vec(),
+                start_ms: clock_ms,
+                end_ms: clock_ms + dur_ms,
+            })
+            .await
+            .expect("send batch");
+        clock_ms += dur_ms;
+    }
+    let fed_ms = clock_ms;
+
+    // Pause, then stop while paused. The sender stays alive: neither stop nor
+    // the assertions may depend on end-of-stream.
+    orch.pause().await.expect("pause");
+    let _meta = orch.stop().await.expect("stop while paused");
+
+    // Pause pads to 20 ms, EOS adds one frame, then OpusHead trims 80 ms.
+    let meeting_dir = root.join(meeting_id.0.to_string());
+    let pcm = persistence::read_audio_pcm(&meeting_dir).expect("decode audio.opus");
+    let decoded_ms = (pcm.len() as u64 * 1000) / SAMPLE_RATE;
+    assert_eq!(decoded_ms, fed_ms.div_ceil(20) * 20 + 20 - 80);
+
+    // The pre-pause audio also reached the VAD and the transcript: the stub
+    // utterance must be in transcript.json.
+    let transcript: Vec<Segment> =
+        persistence::read_transcript(&meeting_dir).expect("read transcript");
+    assert!(
+        transcript.iter().any(|s| s.text.contains("pre-pause")),
+        "pre-pause audio must produce a transcript segment; was {transcript:?}"
     );
 }

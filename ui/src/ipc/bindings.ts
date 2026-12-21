@@ -1462,7 +1462,31 @@ export type AppEventPayload = AppEvent
  * variants are intentional overrides and are never silently substituted by
  * routing.
  */
-export type AsrModelSelection = "auto" | "parakeet_tdt_v3" | "qwen_06b" | "qwen_17b"
+export type AsrModelSelection = "auto" | "parakeet_tdt_v3" | "qwen_06b" | "qwen_17b" | 
+/**
+ * Forced Cohere Transcribe 2 Nano. Routing never substitutes another engine.
+ */
+"cohere_nano" | 
+/**
+ * Forced Cohere Transcribe 2 full. Routing never substitutes another engine.
+ */
+"cohere_full" | 
+/**
+ * Opt-in routing between Cohere Nano, Qwen 1.7B and VoxLingua107.
+ */
+"routed_nano" | 
+/**
+ * Opt-in routing between Cohere full, Qwen 1.7B and VoxLingua107.
+ */
+"routed_full"
+/**
+ * Which model produced a segment and the language evidence behind it.
+ * 
+ * Language fields keep user choice, routing evidence and recogniser output
+ * separate. Only `detected_language` is a recogniser output; routed and forced
+ * selections never fill it with an estimate.
+ */
+export type AsrProvenance = { model_id: string; user_language?: string | null; routing_language?: string | null; requested_language?: string | null; detected_language?: string | null }
 /**
  * One persisted attachment row for a meeting.
  * 
@@ -2239,7 +2263,12 @@ export type Segment = { start_ms: number; end_ms: number; text: string; speaker_
  * segments. Presentation only — a "multiple speakers" hint on an unsplit
  * segment.
  */
-shared_speakers: string[] }
+shared_speakers: string[]; 
+/**
+ * Engine and language provenance. `None` for segments recorded before
+ * provenance existed.
+ */
+asr?: AsrProvenance | null }
 /**
  * Application settings.
  */

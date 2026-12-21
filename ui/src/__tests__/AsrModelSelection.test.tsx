@@ -31,6 +31,8 @@ vi.mock("../ipc/bindings", () => {
 import { useRecordingStore } from "../state/recording";
 import { commands } from "../ipc/bindings";
 import {
+  asrRequirement,
+  forcedCohereNeedsWarning,
   forcedParakeetNeedsWarning,
   readAsrModelSelection,
   withAsrModelSelection,
@@ -119,5 +121,64 @@ describe("ASR model selection", () => {
     await useRecordingStore.getState().setAsrModelSelection("qwen_06b");
 
     expect(commands.updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("forces Cohere with no fallback, requiring only that model", () => {
+    const settings = {
+      ...BASE_SETTINGS,
+      asr_model_selection: "cohere_full",
+      transcription_language: "English",
+    } as Settings;
+    expect(asrRequirement(settings)).toEqual({
+      kind: "all",
+      purposes: ["cohere_full"],
+    });
+  });
+
+  it("routes explicit languages to Cohere, then Qwen 1.7B, then rejects", () => {
+    const routed = (language: string) =>
+      ({
+        ...BASE_SETTINGS,
+        asr_model_selection: "routed_nano",
+        transcription_language: language,
+      }) as Settings;
+    expect(asrRequirement(routed("English"))).toEqual({
+      kind: "all",
+      purposes: ["cohere_nano"],
+    });
+    expect(asrRequirement(routed("Hindi"))).toEqual({
+      kind: "all",
+      purposes: ["qwen_17b"],
+    });
+    expect(asrRequirement(routed("Klingon"))).toEqual({
+      kind: "unsupported",
+      language: "Klingon",
+    });
+  });
+
+  it("routed Auto-detect requires Cohere, Qwen 1.7B and VoxLingua together", () => {
+    const settings = {
+      ...BASE_SETTINGS,
+      asr_model_selection: "routed_full",
+      transcription_language: "auto",
+    } as Settings;
+    expect(asrRequirement(settings)).toEqual({
+      kind: "all",
+      purposes: ["cohere_full", "qwen_17b", "voxlingua107"],
+    });
+  });
+
+  it("keeps Auto's fallback as any available candidate", () => {
+    const settings = { ...BASE_SETTINGS, transcription_language: "English" } as Settings;
+    expect(asrRequirement(settings)).toEqual({
+      kind: "any",
+      purposes: ["parakeet_tdt_v3", "qwen_06b", "qwen_17b"],
+    });
+  });
+
+  it("warns only for forced Cohere outside its supported language set", () => {
+    expect(forcedCohereNeedsWarning("cohere_nano", "Klingon")).toBe(true);
+    expect(forcedCohereNeedsWarning("cohere_nano", "English")).toBe(false);
+    expect(forcedCohereNeedsWarning("qwen_06b", "Klingon")).toBe(false);
   });
 });

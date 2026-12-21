@@ -19,7 +19,7 @@ import { OUTPUT_LANGUAGES } from "../shell/OutputLanguagePicker";
 import { writeSegmentDrag } from "../editor/transcript-dnd";
 import { speakerColorIndex } from "./speaker-color";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import type { MeetingId, Segment } from "../ipc/bindings";
+import type { AsrProvenance, MeetingId, Segment } from "../ipc/bindings";
 import "./TranscriptPane.css";
 import { AudioMeter } from "../shell/AudioMeter";
 import { ContextMenu } from "../shell/ContextMenu";
@@ -440,6 +440,84 @@ function StopGlyph() {
   );
 }
 
+/** One labelled line of a segment's recognition details. */
+type AsrDetailRow = {
+  key: string;
+  label: string;
+  value: string;
+  note: string | null;
+};
+
+/**
+ * The recognition-details lines for one segment. Each language keeps its own
+ * label: only the language the engine itself returned is labelled as reported
+ * by the engine. The routing estimate and the user's selection are never
+ * presented as a detection, and an estimate that disagrees with the engine is
+ * shown alongside it rather than replaced.
+ */
+function asrDetailRows(asr: AsrProvenance): AsrDetailRow[] {
+  const rows: AsrDetailRow[] = [
+    { key: "model", label: "Model", value: asr.model_id, note: null },
+  ];
+  const selection = asr.user_language || null;
+  if (selection !== null) {
+    rows.push({ key: "selection", label: "Language selection", value: selection, note: null });
+  }
+  const requested = asr.requested_language || null;
+  if (requested !== null) {
+    rows.push({ key: "requested", label: "Requested language", value: requested, note: null });
+  }
+  const estimate = asr.routing_language || null;
+  if (estimate !== null) {
+    rows.push({
+      key: "estimate",
+      label: "Routing estimate",
+      value: estimate,
+      note: "Estimated before recognition.",
+    });
+  }
+  const reported = asr.detected_language || null;
+  if (reported !== null) {
+    const conflicts = estimate !== null && estimate !== reported;
+    rows.push({
+      key: "reported",
+      label: "Engine-reported language",
+      value: reported,
+      note: conflicts ? `Differs from the routing estimate (${estimate}).` : null,
+    });
+  }
+  return rows;
+}
+
+/**
+ * Recognition details for one segment: a native disclosure, so it is operable
+ * by keyboard and screen reader without a hover-only tooltip. Its clicks are
+ * kept from the row's jump-to-paragraph handler.
+ */
+function RecognitionDetails({ asr }: { asr: AsrProvenance }) {
+  return (
+    <details
+      className="transcript-pane__asr"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <summary>Recognition details</summary>
+      <dl>
+        {asrDetailRows(asr).map((row) => (
+          <div key={row.key}>
+            <dt>{row.label}</dt>
+            <dd>
+              {row.value}
+              {row.note !== null && (
+                <span className="transcript-pane__asr-note"> {row.note}</span>
+              )}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
+}
+
 /** Props for one virtualised transcript row (see {@link TranscriptRow}). */
 type TranscriptRowProps = {
   seg: Segment;
@@ -647,6 +725,7 @@ const TranscriptRow = memo(
             seg.text
           )}
         </span>
+        {seg.asr && <RecognitionDetails asr={seg.asr} />}
         {/*
           Per-segment audio re-listen (#0023): a quiet play/stop glyph at the
           row's right edge, revealed on row hover. Only on a saved, idle

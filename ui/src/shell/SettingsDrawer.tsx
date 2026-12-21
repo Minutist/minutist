@@ -21,6 +21,8 @@ import { useRecordingStore } from "../state/recording";
 import { readDiarizationEnabled } from "../state/diarization-settings";
 import { readGpuAcceleration } from "../state/gpu-acceleration-settings";
 import {
+  asrSelectionHelp,
+  forcedCohereNeedsWarning,
   forcedParakeetNeedsWarning,
   readAsrModelSelection,
 } from "../state/asr-model-selection-settings";
@@ -302,12 +304,29 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
               <option value="qwen_17b">
                 {modelForPurpose("qwen_17b").display_name}
               </option>
+              <option value="cohere_nano">
+                {modelForPurpose("cohere_nano").display_name}
+              </option>
+              <option value="cohere_full">
+                {modelForPurpose("cohere_full").display_name}
+              </option>
+              <option value="routed_nano">
+                Routed: Nano + Qwen 1.7B
+              </option>
+              <option value="routed_full">
+                Routed: Full + Qwen 1.7B
+              </option>
             </select>
             <p className="settings-drawer__hint">
               Auto uses {modelForPurpose("parakeet_tdt_v3").display_name} for
               supported selected languages, otherwise a broad-language speech
               model. GPU acceleration controls placement, not the Auto model choice.
             </p>
+            {asrModelSelection !== "auto" && (
+              <p className="settings-drawer__hint">
+                {asrSelectionHelp(settings)}
+              </p>
+            )}
             {forcedParakeetNeedsWarning(
               asrModelSelection,
               transcriptionLanguage,
@@ -315,6 +334,15 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
               <p className="settings-drawer__hint" role="alert">
                 This model does not support the selected language. It remains
                 selected, but transcription may be unreliable.
+              </p>
+            )}
+            {forcedCohereNeedsWarning(
+              asrModelSelection,
+              transcriptionLanguage,
+            ) && (
+              <p className="settings-drawer__hint" role="alert">
+                This model does not list the selected language as supported. It
+                remains selected, but transcription may be unreliable.
               </p>
             )}
           </div>

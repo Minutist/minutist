@@ -1,7 +1,7 @@
 import { useModelsStore } from "../state/models";
 import {
-  asrModelCandidates,
-  hasAvailableAsrModel,
+  asrRequirement,
+  missingAsrModelIds,
 } from "../state/asr-model-selection-settings";
 import type { Settings } from "../ipc/bindings";
 import { bundledModels, modelForPurpose } from "../state/model-catalogue";
@@ -129,8 +129,10 @@ export function ModelDownloadCard({
 }
 
 /**
- * First-run ASR download prompt for the current selection. It disappears once
- * an installed model is permitted by the resolved Auto fallback policy.
+ * First-run ASR download prompt for the current selection. Each missing model
+ * the selection needs gets its own card; nothing downloads automatically. An
+ * explicit language no routed model supports gets an actionable message
+ * instead, and nothing is downloaded.
  */
 export function ModelDownloadStatus({
   settings = null,
@@ -138,14 +140,24 @@ export function ModelDownloadStatus({
   settings?: Settings | null;
 }) {
   const models = useModelsStore((s) => s.models);
-  const modelId =
-    settings === null
-      ? modelForPurpose("qwen_06b").id
-      : asrModelCandidates(settings)[0];
-  const ready =
-    settings === null
-      ? useModelsStore.getState().isAsrModelReady
-      : hasAvailableAsrModel(models, settings);
-  if (ready) return null;
-  return <ModelDownloadCard modelId={modelId} />;
+  if (settings === null) {
+    if (useModelsStore.getState().isAsrModelReady) return null;
+    return <ModelDownloadCard modelId={modelForPurpose("qwen_06b").id} />;
+  }
+  const requirement = asrRequirement(settings);
+  if (requirement.kind === "unsupported") {
+    return (
+      <p className="model-download-status__message" role="alert">
+        No transcription model supports {requirement.language} in the routed
+        selection. Choose a supported language or another transcription model.
+      </p>
+    );
+  }
+  return (
+    <>
+      {missingAsrModelIds(models, settings).map((id) => (
+        <ModelDownloadCard key={id} modelId={id} />
+      ))}
+    </>
+  );
 }

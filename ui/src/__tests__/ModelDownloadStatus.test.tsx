@@ -186,4 +186,53 @@ describe("ModelDownloadStatus", () => {
     );
     ensureModel.mockRestore();
   });
+
+  it("offers a download card for each missing model a routed Auto selection needs", () => {
+    act(() => {
+      useModelsStore.setState({
+        models: [makeAvailableModel()],
+        isAsrModelReady: false,
+        downloadInProgress: {},
+      });
+    });
+
+    render(
+      <ModelDownloadStatus
+        settings={
+          {
+            asr_model_selection: "routed_nano",
+            transcription_language: "auto",
+          } as unknown as Settings
+        }
+      />,
+    );
+
+    expect(screen.getAllByRole("button", { name: "Download" })).toHaveLength(3);
+  });
+
+  it("shows an actionable message and no download for an unsupported routed language", () => {
+    act(() => {
+      useModelsStore.setState({
+        models: [makeMissingModel()],
+        isAsrModelReady: false,
+        downloadInProgress: {},
+      });
+    });
+
+    render(
+      <ModelDownloadStatus
+        settings={
+          {
+            asr_model_selection: "routed_full",
+            transcription_language: "Klingon",
+          } as unknown as Settings
+        }
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Klingon");
+    expect(
+      screen.queryByRole("button", { name: "Download" }),
+    ).not.toBeInTheDocument();
+  });
 });

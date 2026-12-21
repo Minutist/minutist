@@ -7,7 +7,7 @@
  * the active-transcript saved-meeting branch.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, cleanup, fireEvent } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent, within } from "@testing-library/react";
 import { act } from "react";
 
 // ---------------------------------------------------------------------------
@@ -759,5 +759,96 @@ describe("TranscriptPane row context menu (#0034)", () => {
       fireEvent.keyDown(document, { key: "Escape" });
     });
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Recognition provenance (per-segment ASR details)
+// ---------------------------------------------------------------------------
+
+describe("TranscriptPane recognition provenance", () => {
+  afterEach(() => {
+    cleanup();
+    act(() => {
+      useRecordingStore.setState({ transcript: [] });
+    });
+  });
+
+  function renderWith(segments: Segment[]) {
+    act(() => {
+      useRecordingStore.setState({ transcript: segments });
+    });
+    render(<TranscriptPane />);
+    return screen.getAllByRole("listitem");
+  }
+
+  it("shows no recognition details for a segment recorded before provenance existed", () => {
+    const rows = renderWith([makeSegment(0, "legacy")]);
+    expect(rows[0].querySelector("details")).toBeNull();
+    expect(screen.queryByText("Recognition details")).not.toBeInTheDocument();
+  });
+
+  it("keeps a routing estimate that conflicts with the engine-reported language, labelled separately", () => {
+    const seg: Segment = {
+      ...makeSegment(0, "bonjour"),
+      asr: { model_id: "qwen_17b", routing_language: "fr", detected_language: "en" },
+    };
+    const [row] = renderWith([seg]);
+
+    const estimate = within(row).getByText("Routing estimate").closest("div");
+    expect(estimate).toHaveTextContent("fr");
+    expect(estimate).not.toHaveTextContent("Detected");
+
+    const reported = within(row).getByText("Engine-reported language").closest("div");
+    expect(reported).toHaveTextContent("en");
+    expect(reported).toHaveTextContent("Differs from the routing estimate (fr).");
+
+    expect(within(row).queryByText("Language selection")).not.toBeInTheDocument();
+    expect(within(row).queryByText("Requested language")).not.toBeInTheDocument();
+  });
+
+  it("shows each segment's own provenance in a meeting that mixes old and new segments", () => {
+    const rows = renderWith([
+      {
+        ...makeSegment(0, "explicit"),
+        asr: {
+          model_id: "cohere_full",
+          user_language: "de",
+          requested_language: "de",
+          detected_language: "de",
+        },
+      },
+      {
+        ...makeSegment(5_000, "routed"),
+        asr: { model_id: "routed_nano", routing_language: "es" },
+      },
+      makeSegment(10_000, "legacy"),
+    ]);
+    expect(rows).toHaveLength(3);
+    expect(screen.getAllByText("Recognition details")).toHaveLength(2);
+
+    expect(within(rows[0]).getByText("cohere_full")).toBeInTheDocument();
+    expect(within(rows[1]).getByText("routed_nano")).toBeInTheDocument();
+    expect(within(rows[1]).queryByText("cohere_full")).not.toBeInTheDocument();
+    expect(rows[2].querySelector("details")).toBeNull();
+  });
+
+  it("shows explicit language selection and engine report without a routing estimate", () => {
+    const [row] = renderWith([
+      {
+        ...makeSegment(0, "hallo"),
+        asr: {
+          model_id: "cohere_full",
+          user_language: "de",
+          requested_language: "de",
+          routing_language: null,
+          detected_language: "de",
+        },
+      },
+    ]);
+    expect(within(row).getByText("Language selection")).toBeInTheDocument();
+    expect(within(row).getByText("Requested language")).toBeInTheDocument();
+    expect(within(row).getByText("Engine-reported language")).toBeInTheDocument();
+    expect(within(row).queryByText("Routing estimate")).not.toBeInTheDocument();
   });
 });

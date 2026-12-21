@@ -1,28 +1,18 @@
+import catalogue from "../../../resources/models.json";
 import { useRecordingStore } from "../state/recording";
 import { readTranscriptionLanguage } from "../state/transcription-language-settings";
 
 /**
- * Supported ASR languages offered by the dropdown.
- *
- * A UI-side constant list, decoupled from the wire type (the Rust field is a
- * plain String). Each value other than "auto" is a full English language name
- * sent verbatim to the backend; "auto" is the sentinel the Rust resolver maps to
- * `None` (auto-detect, no prefix). Keep "Auto-detect" first.
+ * Languages offered by the dropdown, derived from the bundled ASR manifest
+ * (`resources/models.json` `asr_languages`) so every catalogue language is
+ * selectable. Each value is a full English language name sent verbatim to the
+ * backend; "auto" is the sentinel the Rust resolver maps to `None`
+ * (auto-detect, no prefix). Choices a forced model does not cover are flagged by
+ * the existing settings warnings rather than filtered out here.
  */
-const LANGUAGES = [
-  "English",
-  "Chinese",
-  "Spanish",
-  "French",
-  "German",
-  "Italian",
-  "Portuguese",
-  "Japanese",
-  "Korean",
-  "Russian",
-  "Dutch",
-  "Arabic",
-];
+const LANGUAGES: readonly string[] = Object.keys(catalogue.asr_languages).sort(
+  (a, b) => a.localeCompare(b),
+);
 
 /**
  * Labelled `<select>` for choosing the ASR transcription-language hint.

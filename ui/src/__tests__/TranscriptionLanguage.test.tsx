@@ -13,7 +13,7 @@
  * `architecture/components.md` — the `settings` and `asr-runtime` sections).
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { act } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 
 // ---------------------------------------------------------------------------
 // Tauri API mocks — declared before importing any module that pulls in
@@ -47,6 +47,7 @@ vi.mock("../ipc/bindings", () => {
   };
 });
 
+
 import { useRecordingStore } from "../state/recording";
 import { commands } from "../ipc/bindings";
 import {
@@ -54,6 +55,7 @@ import {
   withTranscriptionLanguage,
 } from "../state/transcription-language-settings";
 import type { Settings } from "../ipc/bindings";
+import { LanguagePicker } from "../shell/LanguagePicker";
 
 const okVoid = Promise.resolve({ status: "ok" as const, data: null });
 const okSettings = (s: Settings) =>
@@ -158,5 +160,27 @@ describe("transcription_language hint round-trip", () => {
     });
     await useRecordingStore.getState().setTranscriptionLanguage("Spanish");
     expect(commands.updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("offers Hindi in the picker and persists it when selected", async () => {
+    act(() => {
+      useRecordingStore.setState({ settings: BASE_SETTINGS });
+    });
+    vi.mocked(commands.updateSettings).mockReturnValueOnce(okVoid);
+
+    render(<LanguagePicker />);
+    const select = screen.getByRole("combobox", {
+      name: "Transcription language",
+    });
+    expect(screen.getByRole("option", { name: "Hindi" })).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.change(select, { target: { value: "Hindi" } });
+    });
+
+    expect(commands.updateSettings).toHaveBeenCalledWith({
+      ...BASE_SETTINGS,
+      transcription_language: "Hindi",
+    });
   });
 });

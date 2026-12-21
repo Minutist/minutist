@@ -26,6 +26,16 @@
 //! a stream without the jump: the decoder sees no packets to decode for the gap
 //! interval and therefore produces no silence. Option (b) is the correct choice
 //! for accurate decoded duration.
+//!
+//! # Kill safety (issue 0024)
+//!
+//! `PacketWriter` holds packets in an open Ogg page, and the production target
+//! is a `BufWriter<File>`, so encoded audio can sit in user-space buffers when
+//! a force-kill lands — the file then ends mid-page with no EOS. Every
+//! [`PAGE_FLUSH_GRANULE`] granule units (1 s of audio) the encoder closes the
+//! page with `EndPage` and flushes the writer through to the OS; `finalise`
+//! flushes after the EOS packet as well. A killed recording therefore keeps a
+//! decodable prefix up to the last flush.
 
 use std::io::Write;
 use std::time::Instant;
@@ -54,6 +64,9 @@ const GRANULE_PER_FRAME: u64 = FRAME_SAMPLES as u64 * 48_000 / SAMPLE_RATE as u6
 const BITRATE_BPS: i32 = 32_000;
 /// Maximum encoded packet size in bytes (generous upper bound for 32 kbps).
 const MAX_PACKET_BYTES: usize = 4000;
+/// Granule units between forced page closes + writer flushes (#0024): 50
+/// frames = 1 s of audio. Bounds what an unclean shutdown can lose.
+const PAGE_FLUSH_GRANULE: u64 = 50 * GRANULE_PER_FRAME;
 
 /// Internal state of the encoder regarding pause.
 enum PauseState {
@@ -325,14 +338,24 @@ impl<W: Write> OggOpusEncoder<W> {
 
         self.granule += GRANULE_PER_FRAME;
 
+        // Every PAGE_FLUSH_GRANULE units (1 s), close the page and flush the
+        // writer so the completed pages reach the OS (#0024). A page that
+        // fills by lacing alone closes identically; the flush is what makes
+        // the close durable past a `BufWriter`.
+        let periodic_flush = self.granule % PAGE_FLUSH_GRANULE == 0;
+        let end_info = if periodic_flush {
+            PacketWriteEndInfo::EndPage
+        } else {
+            PacketWriteEndInfo::NormalPacket
+        };
+
         self.writer
-            .write_packet(
-                packet,
-                self.serial,
-                PacketWriteEndInfo::NormalPacket,
-                self.granule,
-            )
+            .write_packet(packet, self.serial, end_info, self.granule)
             .map_err(Error::Io)?;
+
+        if periodic_flush {
+            self.writer.inner_mut().flush().map_err(Error::Io)?;
+        }
 
         Ok(())
     }
@@ -355,6 +378,9 @@ impl<W: Write> OggOpusEncoder<W> {
             )
             .map_err(Error::Io)?;
 
+        // Make the EOS page (and everything before it) durable (#0024).
+        self.writer.inner_mut().flush().map_err(Error::Io)?;
+
         Ok(())
     }
 
@@ -362,5 +388,76 @@ impl<W: Write> OggOpusEncoder<W> {
     /// frames written for pause gaps).
     pub fn granule(&self) -> u64 {
         self.granule
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufWriter;
+
+    /// #0024 regression over the production-shaped target: a `BufWriter`
+    /// (large capacity, so it never flushes on its own) around the sink.
+    /// Mid-recording, the bytes visible *through* the BufWriter must already
+    /// decode — the periodic page close flushes them, so a kill before
+    /// `finalise` keeps a recoverable prefix. After `finalise`, the stream
+    /// must end with a valid EOS page at an exact 48 kHz granule multiple.
+    #[test]
+    fn periodic_flush_survives_kill_and_finalise_emits_eos() {
+        let mut sink = Vec::<u8>::new();
+        let mut enc =
+            OggOpusEncoder::new(BufWriter::with_capacity(1 << 20, &mut sink)).expect("encoder");
+
+        // 125 frames = 2.5 s. Flushes fire at frames 50 and 100, so exactly
+        // 2 s of pages are visible before finalise; 101–125 sit in the buffer.
+        let samples: Vec<f32> = (0..40_000).map(|i| (i as f32 * 0.02).sin() * 0.5).collect();
+        enc.push_samples(&samples).expect("push");
+
+        // Inspect what the BufWriter has handed to the sink so far.
+        let visible = enc.writer.inner().get_ref().to_vec();
+        let pcm = crate::reader::decode_opus_ogg_for_test(&visible)
+            .expect("tolerant decode of flushed prefix");
+        let secs = pcm.len() as f64 / SAMPLE_RATE as f64;
+        assert!(
+            (secs - 2.0).abs() <= 0.5,
+            "flushed prefix decoded {secs:.3} s; expected ~2 s (frame-100 flush point)"
+        );
+
+        enc.finalise().expect("finalise");
+        // `finalise` consumed the encoder; its BufWriter dropped (flushing),
+        // and the EOS flush already pushed everything into `sink`.
+
+        // Walk pages: the stream must end with an EOS-flagged page whose
+        // granule is a nonzero multiple of the 48 kHz frame increment.
+        let mut pos = 0;
+        let mut saw_eos = false;
+        while pos < sink.len() {
+            assert!(pos + 27 <= sink.len(), "truncated page header at {pos}");
+            assert_eq!(&sink[pos..pos + 4], b"OggS", "bad capture pattern at {pos}");
+            let seg_count = sink[pos + 26] as usize;
+            assert!(
+                pos + 27 + seg_count <= sink.len(),
+                "truncated lacing at {pos}"
+            );
+            let body: usize = sink[pos + 27..pos + 27 + seg_count]
+                .iter()
+                .map(|&s| s as usize)
+                .sum();
+            assert!(
+                pos + 27 + seg_count + body <= sink.len(),
+                "truncated body at {pos}"
+            );
+            if sink[pos + 5] & 0x04 != 0 {
+                saw_eos = true;
+                let granule =
+                    u64::from_le_bytes(sink[pos + 6..pos + 14].try_into().expect("granule"));
+                assert!(
+                    granule > 0 && granule % GRANULE_PER_FRAME == 0,
+                    "EOS granule {granule} not a 48 kHz frame multiple"
+                );
+            }
+            pos += 27 + seg_count + body;
+        }
+        assert!(saw_eos, "no EOS page after finalise");
     }
 }

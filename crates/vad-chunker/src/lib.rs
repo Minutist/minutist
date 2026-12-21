@@ -1035,10 +1035,8 @@ mod tests {
             .filter(|e| matches!(e, VadEvent::SegmentEnd { .. }))
             .count();
 
-        assert!(
-            ends >= 1,
-            "flush_end_of_stream must emit SegmentEnd for in-progress segment; got {ends}"
-        );
+        assert_eq!(ends, 1, "the in-progress utterance must close exactly once");
+        assert!(chunker.flush_end_of_stream().unwrap().is_empty());
     }
 
     // -----------------------------------------------------------------------

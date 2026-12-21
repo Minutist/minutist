@@ -1,2 +1,8 @@
 [alias]
 gen-bindings = "run -p minutist --bin generate-bindings"
+
+[env]
+# Default only: force = false keeps any caller-provided TRANSCRIBE_CMAKE_ARGS.
+# GGML_NATIVE=ON builds ggml for the build host's CPU (-march=native); a binary
+# built on a Ryzen AI 370 (AVX-512/VNNI-capable) SIGILLs on a 5900X.
+TRANSCRIBE_CMAKE_ARGS = { value = "-DGGML_NATIVE=OFF", force = false }

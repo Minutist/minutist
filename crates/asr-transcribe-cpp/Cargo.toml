@@ -21,13 +21,13 @@ minutist-common = { path = "../common" }
 # GPU backend per-platform at build time instead (vulkan on Windows/Linux, see
 # `[features]` above), so default-features is off here as it is for
 # llama-cpp-2 / sherpa-rs elsewhere in this workspace.
-transcribe-cpp = { version = "=0.2.3", default-features = false }
+transcribe-cpp = { version = "=0.6.0", default-features = false }
 tracing = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Keep transcribe's GGML symbols inside DLLs, separate from the statically linked
 # llama.cpp runtime used for text inference.
-transcribe-cpp = { version = "=0.2.3", default-features = false, features = ["shared"] }
+transcribe-cpp = { version = "=0.6.0", default-features = false, features = ["shared"] }
 
 [dev-dependencies]
 hound = { workspace = true }

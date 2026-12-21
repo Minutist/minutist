@@ -423,6 +423,7 @@ impl ParakeetBackend {
             &ModelOptions {
                 backend: config.backend,
                 device: None,
+                ..Default::default()
             },
         )
         .map_err(|e| map_load_error(parakeet_model_id(), e))?;
@@ -510,6 +511,7 @@ impl QwenBackend {
             &ModelOptions {
                 backend: config.backend,
                 device: None,
+                ..Default::default()
             },
         )
         .map_err(|error| map_load_error(&config.model_id, error))?;

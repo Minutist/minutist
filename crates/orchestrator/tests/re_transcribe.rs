@@ -1,70 +1,35 @@
 //! Integration tests for the Phase 4 offline `Orchestrator::re_transcribe`.
 //!
-//! Four scenarios, per `architecture/cross-cutting.md` — Automated-testing
-//! policy:
-//!
-//! 1. **save → drop → open round-trip** (DEFAULT suite, no model). A synthetic
-//!    meeting folder (metadata + transcript) is written, the orchestrator state
-//!    is dropped, and `persistence::read_meeting_state` (the `open_meeting`
-//!    backing) returns a `MeetingState` matching what was written.
+//! 1. **save → drop → open round-trip** (DEFAULT suite, no model).
 //! 2. **`re_transcribe` over the LibriSpeech fixture** (GATED on
-//!    `MINUTIST_TC_QWEN_PATH`). Records a real-speech meeting through the live
-//!    pipeline so `audio.opus` exists, then re-runs transcription offline and
-//!    asserts `transcript.json` is rewritten
-//!    and at least one `AppEvent::TranscriptSegment` is emitted. Synthetic tones
-//!    fail the real Silero VAD, so real speech is required — hence the gate.
-//! 3. **`re_transcribe` refuses during a live recording** (DEFAULT suite, no
-//!    model). With the orchestrator not `Idle`, `re_transcribe` returns
-//!    `AppError::InvalidInput` without touching the meeting.
-//! 4. **`re_transcribe_with_backend` over the LibriSpeech fixture, stub ASR**
-//!    (DEFAULT suite, no model). The offline counterpart of scenario 2 with the
-//!    ASR model replaced by a `StubAsrBackend` (the same seam
-//!    `pipeline_stub_test.rs` uses for the live path). A synthetic meeting
-//!    folder whose `audio.opus` is the committed LibriSpeech fixture encoded via
-//!    the persistence Opus encoder is built, its `transcript.json` is emptied,
-//!    and the offline re-transcribe drives the **real** Silero VAD over the real
-//!    speech and asserts `transcript.json` is rewritten with the stub text, an
-//!    `AppEvent::TranscriptSegment` is emitted, and the index excerpt is
-//!    refreshed. This is the model-free coverage of the offline
-//!    `re_transcribe_buffer` → `transcribe_one_flush` → `write_transcript` →
-//!    index-upsert path that scenario 2 gates on a real model.
+//!    `MINUTIST_TC_QWEN_PATH` and/or `MINUTIST_TC_COHERE_NANO_PATH`): records a
+//!    real-speech meeting so `audio.opus` exists, re-runs transcription
+//!    offline, and asserts `transcript.json` is rewritten with real text and
+//!    provenance for the staged model, an `AppEvent::TranscriptSegment` is
+//!    emitted, the index excerpt is refreshed, and the rewrite survives a
+//!    fresh reload with text and provenance intact. Cohere Nano rewrites must
+//!    also carry native word timing.
+//! 3. **`re_transcribe` refuses during a live recording** (DEFAULT suite).
+//! 4. **`re_transcribe_with_backend`, stub ASR** (DEFAULT suite, no model).
+//! 5. **`transcribe_pcm_window_with_backend`, stub ASR** (DEFAULT suite).
 //!
-//! The model-staging helpers (manifest with real SHA-256, hard-link/symlink the
-//! model files into the registry cache) mirror `transcription_e2e.rs`.
+//! Model staging is shared with `transcription_e2e.rs` via `asr::stage_model`.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use audio_capture::{AudioFrameBatch, AudioStreams};
-use minutist_common::{
-    AppError, AppEvent, AudioFormat, MeetingId, MeetingMeta, ModelFileEntry, ModelId, ModelKind,
-    ModelManifestEntry, Segment,
-};
-use model_registry::ModelRegistry;
+use minutist_common::{AppError, AppEvent, AudioFormat, MeetingId, MeetingMeta, Segment};
 use orchestrator::test_support::{
     build_meeting, load_fixture_wav, test_orchestrator, StubAsrBackend,
 };
-use orchestrator::Orchestrator;
 use persistence::MeetingIndex;
-use settings::{JsonFileStore, SettingsHandle};
 use tokio::sync::{broadcast, mpsc};
 
-// ---------------------------------------------------------------------------
-// Env-var gate
-// ---------------------------------------------------------------------------
+use asr::{e2e_orchestrator, model_env_vars, stage_model};
 
-fn model_env_vars() -> Option<std::path::PathBuf> {
-    // Treat an EMPTY value as unset (skip) so `VAR=""` does not stage an empty
-    // path and panic; only a non-empty path counts as "set".
-    non_empty_env("MINUTIST_TC_QWEN_PATH").map(std::path::PathBuf::from)
-}
-
-/// Read `name` from the environment, returning `None` when it is unset OR set
-/// to an empty string, so `VAR=""` is equivalent to "unset" for the gate.
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
+#[path = "support/asr.rs"]
+mod asr;
 
 // ---------------------------------------------------------------------------
 // Synthetic meeting folder (no audio) for the save → open round-trip
@@ -210,158 +175,52 @@ async fn re_transcribe_refused_while_recording() {
 }
 
 // ---------------------------------------------------------------------------
-// Model-staging helpers (mirror transcription_e2e.rs)
-// ---------------------------------------------------------------------------
-
-fn sha256_of_file(path: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let bytes =
-        std::fs::read(path).unwrap_or_else(|e| panic!("failed to read model file {path:?}: {e}"));
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-fn build_manifest_entry(model_path: &Path) -> ModelManifestEntry {
-    let model_size = std::fs::metadata(model_path).expect("stat model").len();
-
-    ModelManifestEntry {
-        id: ModelId::from("qwen3-asr-0.6b-q8_0"),
-        kind: ModelKind::Asr,
-        purpose: None,
-        runtime: Some(minutist_common::ModelRuntime {
-            format: minutist_common::ModelFormat::TranscribeGguf,
-            weights: "Qwen3-ASR-0.6B-Q8_0.gguf".into(),
-            projector: None,
-        }),
-        languages: Vec::new(),
-        gpu_memory_bytes: None,
-        display_name: "Qwen3-ASR 0.6B (Q8_0)".to_string(),
-        license: "apache-2.0".to_string(),
-        total_size_bytes: model_size,
-        files: vec![ModelFileEntry {
-            filename: "Qwen3-ASR-0.6B-Q8_0.gguf".to_string(),
-            url: "file:///unused-in-test".to_string(),
-            size: model_size,
-            sha256: sha256_of_file(model_path),
-        }],
-    }
-}
-
-fn symlink_model_files(cache_dir: &Path, model_path: &Path) {
-    let model_cache = cache_dir.join("asr").join("qwen3-asr-0.6b-q8_0");
-    std::fs::create_dir_all(&model_cache).expect("create model cache dir");
-    link_or_copy(model_path, &model_cache.join("Qwen3-ASR-0.6B-Q8_0.gguf"));
-}
-
-fn link_or_copy(src: &Path, dst: &Path) {
-    if std::fs::hard_link(src, dst).is_ok() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::symlink(src, dst).is_ok() {
-            return;
-        }
-    }
-    #[cfg(windows)]
-    {
-        if std::os::windows::fs::symlink_file(src, dst).is_ok() {
-            return;
-        }
-    }
-    std::fs::copy(src, dst).unwrap_or_else(|e| panic!("link/copy {src:?} -> {dst:?}: {e}"));
-}
-
-fn samples_to_streams(
-    samples: Vec<f32>,
-    batch_size: usize,
-) -> (AudioStreams, tokio::task::JoinHandle<()>) {
-    let (sample_tx, sample_rx) = mpsc::channel::<AudioFrameBatch>(256);
-    let (_meter_tx, meter_rx) = mpsc::channel(64);
-
-    let streams = AudioStreams {
-        samples: sample_rx,
-        meter: meter_rx,
-    };
-
-    let handle = tokio::task::spawn_blocking(move || {
-        let sample_rate = 16_000u64;
-        let mut start_ms = 0u64;
-        for chunk in samples.chunks(batch_size) {
-            let duration_ms = (chunk.len() as u64 * 1000) / sample_rate;
-            let batch = AudioFrameBatch {
-                samples: chunk.to_vec(),
-                start_ms,
-                end_ms: start_ms + duration_ms,
-            };
-            if sample_tx.blocking_send(batch).is_err() {
-                break;
-            }
-            start_ms += duration_ms;
-        }
-    });
-
-    (streams, handle)
-}
-
-fn e2e_orchestrator(
-    persistence_root: std::path::PathBuf,
-    model_cache: std::path::PathBuf,
-    manifest_entry: ModelManifestEntry,
-) -> (Orchestrator, broadcast::Receiver<AppEvent>) {
-    let settings_path = persistence_root.join(".e2e_settings.json");
-    let store = JsonFileStore::new(settings_path);
-    let settings = SettingsHandle::new(store).expect("SettingsHandle construction");
-
-    let (event_tx, event_rx) = broadcast::channel::<AppEvent>(512);
-    let registry = ModelRegistry::new(model_cache, vec![manifest_entry], event_tx.clone())
-        .expect("ModelRegistry construction");
-
-    let orch =
-        Orchestrator::with_event_tx(settings, persistence_root, Arc::new(registry), event_tx);
-    (orch, event_rx)
-}
-
-// ---------------------------------------------------------------------------
 // 2. re_transcribe over the LibriSpeech fixture (GATED)
 // ---------------------------------------------------------------------------
 
-/// Record a real-speech meeting, then re-transcribe it offline. Verifies that
-/// `re_transcribe` rewrites `transcript.json` and emits at least one
-/// `AppEvent::TranscriptSegment`. Gated on the ASR model env vars; the no-op
-/// skip path is what CI runs.
+/// Record a real-speech meeting, then re-transcribe it offline — once per
+/// gated real model. The no-op skip path is what CI runs.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "model-gated: set MINUTIST_TC_QWEN_PATH"]
+#[ignore = "model-gated: set MINUTIST_TC_QWEN_PATH and/or MINUTIST_TC_COHERE_NANO_PATH"]
 async fn re_transcribe_rewrites_transcript_over_fixture() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let model_path = match model_env_vars() {
-        Some(path) => path,
-        None => {
-            eprintln!(
-                "skipping re_transcribe_rewrites_transcript_over_fixture; \
-                 MINUTIST_TC_QWEN_PATH is not set"
-            );
-            return;
-        }
-    };
-    assert!(model_path.exists(), "model path missing: {model_path:?}");
+    let models = model_env_vars();
+    if models.is_empty() {
+        eprintln!(
+            "skipping re_transcribe_rewrites_transcript_over_fixture; neither \
+             MINUTIST_TC_QWEN_PATH nor MINUTIST_TC_COHERE_NANO_PATH is set"
+        );
+        return;
+    }
+
+    for model in models {
+        run_retranscribe_for_model(&model).await;
+    }
+}
+
+async fn run_retranscribe_for_model(model: &asr::GatedModel) {
+    let model_id = model.id();
+    eprintln!("running re-transcribe fixture against {model_id:?}");
+
+    assert!(model.path.exists(), "model path missing: {:?}", model.path);
 
     let dir = tempfile::tempdir().expect("tempdir");
     let persistence_root = dir.path().join("meetings");
     std::fs::create_dir_all(&persistence_root).expect("create persistence root");
     let model_cache = dir.path().join("models");
 
-    eprintln!("computing SHA-256 of Qwen model (this takes a few seconds)…");
-    let manifest_entry = build_manifest_entry(&model_path);
-    symlink_model_files(&model_cache, &model_path);
+    let manifest_entry = stage_model(model, &model_cache);
 
-    let (orch, mut event_rx) =
-        e2e_orchestrator(persistence_root.clone(), model_cache, manifest_entry);
+    let (orch, mut event_rx) = e2e_orchestrator(
+        persistence_root.clone(),
+        model_cache,
+        manifest_entry,
+        model.selection,
+    )
+    .await;
 
-    let asr_model_id = ModelId::from("qwen3-asr-0.6b-q8_0");
-    orch.ensure_model(&asr_model_id)
+    orch.ensure_model(&model_id)
         .await
         .expect("ensure_model must succeed with pre-staged files");
 
@@ -371,7 +230,7 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     for _ in 0..6 {
         samples.extend_from_slice(&clip);
     }
-    let (streams, _feeder) = samples_to_streams(samples, 1600);
+    let (streams, _feeder) = asr_feed(samples);
     let _meeting_id = orch
         .start_with_streams(streams)
         .await
@@ -397,7 +256,7 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     }
     assert!(
         got_live_segment,
-        "live pipeline must emit a transcript segment"
+        "live pipeline must emit a transcript segment for {model_id:?}"
     );
 
     let meta = orch.stop().await.expect("stop recording");
@@ -414,6 +273,14 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     assert!(
         !live_transcript.is_empty(),
         "live transcript must be non-empty"
+    );
+    assert!(
+        live_transcript
+            .iter()
+            .filter(|s| !s.text.trim().is_empty())
+            .all(|s| s.asr.as_ref().is_some_and(|a| a.model_id == model_id.0)),
+        "live transcript segments must carry the staged model's provenance \
+         before the offline rewrite"
     );
     std::fs::write(
         meeting_dir.join("transcript.json"),
@@ -448,9 +315,32 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     assert!(
         rewritten
             .iter()
-            .all(|s| s.asr.as_ref().is_some_and(|a| !a.model_id.is_empty())),
-        "re_transcribe must persist ASR provenance on every segment"
+            .filter(|s| !s.text.trim().is_empty())
+            .all(|s| s.asr.as_ref().is_some_and(|a| a.model_id == model_id.0)),
+        "re_transcribe must persist the staged model's ASR provenance on every \
+         text-bearing segment; got: {rewritten:?}"
     );
+
+    // Native word timing must survive the offline end-of-stream flush
+    // (Cohere Nano only).
+    if model.emits_native_word_timing() {
+        assert!(
+            rewritten.iter().any(|s| !s.words.is_empty()),
+            "Cohere Nano emits word-level timestamps; the offline rewrite must \
+             carry at least one segment with native word timing"
+        );
+        for (i, seg) in rewritten.iter().enumerate() {
+            for (j, word) in seg.words.iter().enumerate() {
+                assert!(
+                    word.end_ms >= word.start_ms,
+                    "rewritten segment[{i}].words[{j}] has end_ms ({}) < \
+                     start_ms ({})",
+                    word.end_ms,
+                    word.start_ms
+                );
+            }
+        }
+    }
 
     // At least one TranscriptSegment event must have been emitted by re_transcribe.
     let mut got_retranscribe_event = false;
@@ -478,6 +368,57 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     let rows = index.list_meetings().await.expect("list");
     let row = rows.iter().find(|r| r.id == meeting_id).expect("indexed");
     assert!(row.excerpt.is_some(), "index excerpt must be refreshed");
+
+    // -- Reload: the rewritten transcript survives a fresh read from disk,
+    //    with text and the staged model's provenance intact. --
+    let state = persistence::read_meeting_state(&meeting_dir)
+        .expect("read_meeting_state after re-transcribe");
+    assert_eq!(
+        state.transcript.len(),
+        rewritten.len(),
+        "reloaded transcript must match the rewritten transcript.json"
+    );
+    for (i, seg) in state.transcript.iter().enumerate() {
+        assert_eq!(
+            seg.text, rewritten[i].text,
+            "reloaded segment[{i}] text must survive the reload"
+        );
+        if !seg.text.trim().is_empty() {
+            assert_eq!(
+                seg.asr.as_ref().map(|a| a.model_id.as_str()),
+                Some(model_id.0.as_str()),
+                "reloaded segment[{i}] must keep the staged model's provenance"
+            );
+        }
+    }
+}
+
+/// Chunk real-speech samples into 100 ms batches and feed them as an
+/// `AudioStreams`; dropping the feeder signals end-of-stream.
+fn asr_feed(samples: Vec<f32>) -> (AudioStreams, tokio::task::JoinHandle<()>) {
+    let (sample_tx, sample_rx) = mpsc::channel::<AudioFrameBatch>(256);
+    let (_meter_tx, meter_rx) = mpsc::channel(64);
+    let streams = AudioStreams {
+        samples: sample_rx,
+        meter: meter_rx,
+    };
+    let handle = tokio::task::spawn_blocking(move || {
+        let sample_rate = 16_000u64;
+        let mut start_ms = 0u64;
+        for chunk in samples.chunks(1600) {
+            let duration_ms = (chunk.len() as u64 * 1000) / sample_rate;
+            let batch = AudioFrameBatch {
+                samples: chunk.to_vec(),
+                start_ms,
+                end_ms: start_ms + duration_ms,
+            };
+            if sample_tx.blocking_send(batch).is_err() {
+                break;
+            }
+            start_ms += duration_ms;
+        }
+    });
+    (streams, handle)
 }
 
 // ---------------------------------------------------------------------------

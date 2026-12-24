@@ -1088,3 +1088,6 @@ fn split_mixed_qwen_segment(
 
 /// `± window_ms` energy-snap search span for a speaker-change cut (#0015 phase 4).
 const SNAP_SEARCH_WINDOW_MS: u64 = 150;
+
+#[cfg(test)]
+mod d0_baseline;

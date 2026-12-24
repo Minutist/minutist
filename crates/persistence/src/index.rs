@@ -581,6 +581,8 @@ fn synthesize_metadata(folder: &Path, meeting_id: MeetingId) -> Result<(), Error
         speaker_names: std::collections::BTreeMap::new(),
         notes_format: 0,
         collection_id: None,
+        // Left empty: recovery also fires for a synced folder whose files landed
+        // without metadata, so these values must not be published to peers.
         app_version: String::new(),
         // A recovered local recording; the lifecycle field defaults to the
         // local-processed state (owned by the sync/producer-gate work).

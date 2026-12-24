@@ -240,6 +240,7 @@ async fn adopt_materialises_metadata_for_audio_only_meetings() {
     meta.started_at = "2026-08-01T09:00:00Z".to_string();
     meta.ended_at = Some("2026-08-01T09:30:00Z".to_string());
     meta.duration_ms = 1_800_000;
+    meta.app_version = "0.1.0".to_string();
     notes_crdt::write_metadata(&folder, &meta).expect("write metadata");
     std::fs::write(folder.join("audio.opus"), b"recorded-audio").expect("write audio");
 

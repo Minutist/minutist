@@ -295,8 +295,7 @@ pub fn read_meeting_state(meeting_dir: &Path) -> AppResult<MeetingState> {
     }
 
     let notes = NotesStore::load(root, meta.uuid)?.map(|data| {
-        let notes_json = serde_json::to_string(&data.json)
-            .unwrap_or_else(|_| "{}".to_string());
+        let notes_json = serde_json::to_string(&data.json).unwrap_or_else(|_| "{}".to_string());
         NotesDocument {
             notes_json,
             notes_markdown: data.markdown,
@@ -428,8 +427,8 @@ fn decode_opus_ogg(data: &[u8]) -> Result<DecodedAudio, String> {
             continue;
         }
 
-        let input = audiopus::packet::Packet::try_from(pkt.data.as_slice())
-            .map_err(|e| e.to_string())?;
+        let input =
+            audiopus::packet::Packet::try_from(pkt.data.as_slice()).map_err(|e| e.to_string())?;
         let output =
             audiopus::MutSignals::try_from(frame_buf.as_mut_slice()).map_err(|e| e.to_string())?;
 
@@ -490,26 +489,155 @@ const RESAMPLE_CHUNK_IN: usize = 1024;
 const MAX_PLAUSIBLE_SAMPLE_RATE_HZ: u32 = 192_000;
 const MIN_PLAUSIBLE_SAMPLE_RATE_HZ: u32 = 1_000;
 
+/// Iterate the ISO-BMFF boxes laid end to end in `data` as `(fourcc, body)`,
+/// stopping at the first header whose size does not fit.
+fn mp4_boxes(mut data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
+        let kind: [u8; 4] = data.get(4..8)?.try_into().ok()?;
+        let (header, size) = match size {
+            0 => (8, data.len()),
+            1 => {
+                let large = u64::from_be_bytes(data.get(8..16)?.try_into().ok()?);
+                (16, usize::try_from(large).ok()?)
+            }
+            n => (8, n as usize),
+        };
+        let body = data.get(header..size)?;
+        data = &data[size..];
+        Some((kind, body))
+    })
+}
+
+/// Body of the first box reached by following `path` down from `data`.
+fn mp4_find<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
+    path.iter().try_fold(data, |data, want| {
+        mp4_boxes(data)
+            .find(|(kind, _)| kind == *want)
+            .map(|(_, body)| body)
+    })
+}
+
+fn be_u32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Encoder priming (the AAC counterpart of Opus's `pre_skip`) as recorded in
+/// an `.m4a` container.
+#[derive(Default)]
+struct Priming {
+    count: u64,
+    /// Units per second of `count`; `None` when it counts source samples.
+    timescale: Option<u32>,
+}
+
+impl Priming {
+    fn samples_at(&self, native_rate: u32) -> usize {
+        let timescale = u64::from(self.timescale.unwrap_or(native_rate).max(1));
+        usize::try_from(self.count.saturating_mul(u64::from(native_rate)) / timescale)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+/// Read the priming from the audio track's edit list, else from `iTunSMPB`.
+/// A file carrying neither yields zero.
+fn parse_aac_priming(data: &[u8]) -> Priming {
+    let Some(moov) = mp4_find(data, &[b"moov"]) else {
+        return Priming::default();
+    };
+    elst_priming(moov)
+        .filter(|priming| priming.count > 0)
+        .or_else(|| itunsmpb_priming(moov))
+        .unwrap_or_default()
+}
+
+/// `media_time` of the audio track's first non-empty `elst` entry, in the
+/// track's `mdhd` timescale.
+fn elst_priming(moov: &[u8]) -> Option<Priming> {
+    let trak = mp4_boxes(moov)
+        .filter(|(kind, _)| kind == b"trak")
+        .map(|(_, body)| body)
+        .find(|trak| {
+            mp4_find(trak, &[b"mdia", b"hdlr"]).and_then(|hdlr| hdlr.get(8..12))
+                == Some(&b"soun"[..])
+        })?;
+    let mdhd = mp4_find(trak, &[b"mdia", b"mdhd"])?;
+    let timescale = be_u32(mdhd, if *mdhd.first()? == 1 { 20 } else { 12 })?;
+
+    let elst = mp4_find(trak, &[b"edts", b"elst"])?;
+    let version = *elst.first()?;
+    // Entry: segment_duration, media_time (both u32 or both u64), media_rate.
+    let entry_len = if version == 1 { 20 } else { 12 };
+    let media_time = elst
+        .get(8..)?
+        .chunks_exact(entry_len)
+        .take(be_u32(elst, 4)? as usize)
+        .find_map(|entry| {
+            let media_time = if version == 1 {
+                i64::from_be_bytes(entry[8..16].try_into().ok()?)
+            } else {
+                i64::from(i32::from_be_bytes(entry[4..8].try_into().ok()?))
+            };
+            // -1 marks an empty edit, which skips no media.
+            u64::try_from(media_time).ok()
+        })?;
+    Some(Priming {
+        count: media_time,
+        timescale: Some(timescale),
+    })
+}
+
+/// Encoder delay from the `iTunSMPB` freeform metadata item: space-separated
+/// hex fields (reserved, delay, padding, length, ...) counted in samples at
+/// the source rate.
+fn itunsmpb_priming(moov: &[u8]) -> Option<Priming> {
+    // `meta` is a FullBox: version and flags precede its children.
+    let meta = mp4_find(moov, &[b"udta", b"meta"])?.get(4..)?;
+    let item = mp4_boxes(mp4_find(meta, &[b"ilst"])?)
+        .filter(|(kind, _)| kind == b"----")
+        .map(|(_, body)| body)
+        .find(|item| {
+            mp4_find(item, &[b"name"]).and_then(|name| name.get(4..)) == Some(&b"iTunSMPB"[..])
+        })?;
+    // `data` carries a 4-byte type and a 4-byte locale before the value.
+    let value = std::str::from_utf8(mp4_find(item, &[b"data"])?.get(8..)?).ok()?;
+    let count = u64::from_str_radix(value.split_whitespace().nth(1)?, 16).ok()?;
+    Some(Priming {
+        count,
+        timescale: None,
+    })
+}
+
 /// Decode an AAC-in-MP4 (`.m4a`) byte buffer into a 16 kHz mono f32 PCM
-/// vector: probe the container, decode every packet on the first audio
-/// track, downmix to mono, then resample from the track's native rate to
-/// 16 kHz if it differs.
+/// vector: [`decode_aac_m4a_native`], then resample from the track's native
+/// rate to 16 kHz if it differs.
 ///
-/// Unlike [`decode_opus_ogg`], there is no pre-skip/pause-padding contract
-/// here — see [`read_audio_pcm`]'s doc comment for what that means for a
-/// phone-recorded meeting's decoded duration. There is also no encoder
-/// priming-delay trim (the AAC equivalent of Opus's `pre_skip`): symphonia
-/// 0.6's `isomp4`/`aac` combination does not implement gapless trimming (its
-/// own docs list both as `Gapless: No`), so every decoded `.m4a` carries a
-/// small (~1024–2112 sample, i.e. tens of ms) leading offset versus the
-/// source recording. Tracked alongside the pause-timeline gap (issue 0050).
+/// Unlike [`decode_opus_ogg`], there is no pause-padding contract here; see
+/// [`read_audio_pcm`]'s doc comment for what that means for a phone-recorded
+/// meeting's decoded duration.
 fn decode_aac_m4a(data: Vec<u8>) -> Result<Vec<f32>, String> {
+    let (mono, native_rate) = decode_aac_m4a_native(data)?;
+    if native_rate == SAMPLE_RATE_OUT_HZ as u32 {
+        Ok(mono)
+    } else {
+        resample_mono_to_16k(&mono, native_rate)
+    }
+}
+
+/// Probe the container, decode every packet on the first audio track and
+/// downmix to mono at the track's native rate, with the encoder priming from
+/// [`parse_aac_priming`] removed. symphonia's `isomp4`/`aac` pair does no
+/// gapless trimming of its own.
+fn decode_aac_m4a_native(data: Vec<u8>) -> Result<(Vec<f32>, u32), String> {
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::errors::Error as SymphoniaError;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
+
+    // Read before the demuxer takes ownership of the bytes.
+    let priming = parse_aac_priming(&data);
 
     let cursor = std::io::Cursor::new(data);
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
@@ -601,11 +729,8 @@ fn decode_aac_m4a(data: Vec<u8>) -> Result<Vec<f32>, String> {
         );
     }
 
-    if native_rate == SAMPLE_RATE_OUT_HZ as u32 {
-        Ok(mono)
-    } else {
-        resample_mono_to_16k(&mono, native_rate)
-    }
+    mono.drain(..mono.len().min(priming.samples_at(native_rate)));
+    Ok((mono, native_rate))
 }
 
 /// Resample a whole mono f32 buffer from `native_rate` to 16 kHz via rubato's
@@ -650,9 +775,8 @@ fn resample_mono_to_16k(input: &[f32], native_rate: u32) -> Result<Vec<f32>, Str
     // Exact expected output length for `input.len()` real samples at this
     // rate ratio; anything beyond it in `out` is an artefact of the last
     // chunk's zero-padding.
-    let expected_len =
-        (input.len() as u64 * SAMPLE_RATE_OUT_HZ as u64).div_ceil(native_rate.max(1) as u64)
-            as usize;
+    let expected_len = (input.len() as u64 * SAMPLE_RATE_OUT_HZ as u64)
+        .div_ceil(native_rate.max(1) as u64) as usize;
     out.truncate(expected_len.min(out.len()));
     Ok(out)
 }
@@ -665,6 +789,16 @@ pub(crate) fn decode_opus_ogg_for_test(data: &[u8]) -> Result<DecodedAudio, Stri
 #[cfg(test)]
 pub(crate) fn decode_aac_m4a_for_test(data: &[u8]) -> Result<Vec<f32>, String> {
     decode_aac_m4a(data.to_vec())
+}
+
+#[cfg(test)]
+pub(crate) fn decode_aac_m4a_native_for_test(data: &[u8]) -> Result<(Vec<f32>, u32), String> {
+    decode_aac_m4a_native(data.to_vec())
+}
+
+#[cfg(test)]
+pub(crate) fn aac_priming_samples_for_test(data: &[u8], native_rate: u32) -> usize {
+    parse_aac_priming(data).samples_at(native_rate)
 }
 
 #[cfg(test)]

@@ -394,8 +394,10 @@ fn test_transcript_writer_append_flush() {
 
     let mut tw = TranscriptWriter::open(&folder).expect("open TranscriptWriter");
     tw.append(make_segment(0, 500, "hello")).expect("append 1");
-    tw.append(make_segment(600, 1200, "world")).expect("append 2");
-    tw.append(make_segment(1300, 2000, "foo")).expect("append 3");
+    tw.append(make_segment(600, 1200, "world"))
+        .expect("append 2");
+    tw.append(make_segment(1300, 2000, "foo"))
+        .expect("append 3");
     tw.flush().expect("flush");
 
     let path = folder.path().join("transcript.json");
@@ -404,7 +406,12 @@ fn test_transcript_writer_append_flush() {
     let json = std::fs::read_to_string(&path).expect("read transcript.json");
     let segments: Vec<Segment> = serde_json::from_str(&json).expect("deserialise transcript.json");
 
-    assert_eq!(segments.len(), 3, "expected 3 segments, got {}", segments.len());
+    assert_eq!(
+        segments.len(),
+        3,
+        "expected 3 segments, got {}",
+        segments.len()
+    );
     assert_eq!(segments[0].start_ms, 0);
     assert_eq!(segments[0].text, "hello");
     assert_eq!(segments[1].text, "world");
@@ -530,7 +537,10 @@ fn test_open_writes_in_progress_metadata_before_first_sample() {
     let meta: MeetingMeta = serde_json::from_str(&json).expect("parse metadata.json");
 
     assert_eq!(meta.uuid, id);
-    assert_eq!(meta.duration_ms, 0, "an in-progress stub has no duration yet");
+    assert_eq!(
+        meta.duration_ms, 0,
+        "an in-progress stub has no duration yet"
+    );
     assert!(
         meta.title.is_empty(),
         "the draft's title is empty until the user types one or it defaults at finalise"
@@ -540,8 +550,7 @@ fn test_open_writes_in_progress_metadata_before_first_sample() {
         "open() promotes the draft to actively-recording in the same call"
     );
     // `started_at` must be a well-formed RFC 3339 timestamp.
-    chrono::DateTime::parse_from_rfc3339(&meta.started_at)
-        .expect("started_at must be RFC 3339");
+    chrono::DateTime::parse_from_rfc3339(&meta.started_at).expect("started_at must be RFC 3339");
 
     drop(writer);
 }
@@ -564,8 +573,14 @@ fn test_finalise_overwrites_the_in_progress_metadata() {
     let json = std::fs::read_to_string(folder.metadata_path()).expect("read metadata.json");
     let back: MeetingMeta = serde_json::from_str(&json).expect("parse metadata.json");
 
-    assert_eq!(back.duration_ms, 12_345, "finalise must overwrite the stub's duration_ms = 0");
-    assert_eq!(back.title, meta.title, "finalise must overwrite the stub's default title");
+    assert_eq!(
+        back.duration_ms, 12_345,
+        "finalise must overwrite the stub's duration_ms = 0"
+    );
+    assert_eq!(
+        back.title, meta.title,
+        "finalise must overwrite the stub's default title"
+    );
     assert_eq!(back.started_at, meta.started_at);
 }
 
@@ -592,7 +607,10 @@ fn test_create_draft_produces_a_resumable_unstarted_meeting() {
     assert_eq!(meta.duration_ms, 0);
 
     let ydoc_path = folder.path().join("notes.ydoc");
-    assert!(ydoc_path.is_file(), "the draft must seed notes.ydoc immediately");
+    assert!(
+        ydoc_path.is_file(),
+        "the draft must seed notes.ydoc immediately"
+    );
     let bytes = std::fs::read(&ydoc_path).expect("read notes.ydoc");
     let doc = notes_crdt::ydoc::decode_ydoc(&bytes).expect("decode notes.ydoc");
     assert!(
@@ -626,9 +644,12 @@ fn test_open_for_recording_promotes_a_draft() {
 
     let meeting_dir = root.join(id.0.to_string());
     let meta = crate::reader::read_metadata(&meeting_dir).expect("read metadata.json");
-    assert!(meta.recording_started, "promotion must flip recording_started");
-    let started_at =
-        chrono::DateTime::parse_from_rfc3339(&meta.started_at).expect("started_at must be RFC 3339");
+    assert!(
+        meta.recording_started,
+        "promotion must flip recording_started"
+    );
+    let started_at = chrono::DateTime::parse_from_rfc3339(&meta.started_at)
+        .expect("started_at must be RFC 3339");
     assert!(
         started_at >= before_promote,
         "started_at must be the real promotion-time capture start"
@@ -674,8 +695,13 @@ fn test_open_for_recording_rejects_an_already_recorded_meeting() {
     let folder = writer.finalise(dummy_meta(id, 1_000)).expect("finalise");
 
     let audio_path = folder.audio_path();
-    let recorded_bytes = std::fs::metadata(&audio_path).expect("stat audio.opus").len();
-    assert!(recorded_bytes > 0, "sanity: the recording actually wrote audio");
+    let recorded_bytes = std::fs::metadata(&audio_path)
+        .expect("stat audio.opus")
+        .len();
+    assert!(
+        recorded_bytes > 0,
+        "sanity: the recording actually wrote audio"
+    );
 
     assert!(
         MeetingWriter::open_for_recording(root, id, opus_format()).is_err(),
@@ -683,7 +709,9 @@ fn test_open_for_recording_rejects_an_already_recorded_meeting() {
     );
 
     // The real recording must be untouched by the refused attempt.
-    let bytes_after = std::fs::metadata(&audio_path).expect("stat audio.opus").len();
+    let bytes_after = std::fs::metadata(&audio_path)
+        .expect("stat audio.opus")
+        .len();
     assert_eq!(
         bytes_after, recorded_bytes,
         "a refused re-promotion must not touch the existing audio.opus"
@@ -905,7 +933,10 @@ fn test_read_audio_pcm_includes_silent_gap_deterministic() {
     //    ringing is largest.
     let sil_start = speech_a.len() + pause_samples / 4;
     let sil_end = speech_a.len() + (pause_samples * 3) / 4;
-    assert!(sil_end <= pcm.len(), "pause window must lie within the decoded buffer");
+    assert!(
+        sil_end <= pcm.len(),
+        "pause window must lie within the decoded buffer"
+    );
     let max_abs = pcm[sil_start..sil_end]
         .iter()
         .fold(0.0f32, |m, &s| m.max(s.abs()));
@@ -1009,7 +1040,10 @@ fn test_parse_opus_head_pre_skip_scales_to_output_rate() {
 
     let pre_skip_16k = reader::parse_opus_head_pre_skip_for_test(&head);
     // 3840 * 16000 / 48000 = 1280 samples = 80 ms at 16 kHz.
-    assert_eq!(pre_skip_16k, 1280, "pre_skip must scale 48k→16k to 1280 samples");
+    assert_eq!(
+        pre_skip_16k, 1280,
+        "pre_skip must scale 48k→16k to 1280 samples"
+    );
 
     // A short/malformed header degrades to no trim (0), never a panic.
     assert_eq!(reader::parse_opus_head_pre_skip_for_test(b"OpusHea"), 0);
@@ -1362,7 +1396,10 @@ fn test_read_meeting_state_round_trips_with_notes() {
     // notes_json is the opaque document re-serialised; parse it back and compare.
     let parsed: serde_json::Value =
         serde_json::from_str(&notes.notes_json).expect("parse notes_json");
-    assert_eq!(parsed, notes_json, "notes.json did not round-trip via MeetingState");
+    assert_eq!(
+        parsed, notes_json,
+        "notes.json did not round-trip via MeetingState"
+    );
 }
 
 #[test]
@@ -1381,7 +1418,10 @@ fn test_read_meeting_state_without_notes_yields_none() {
 
     let folder_dir = root.join(id.0.to_string());
     let state = reader::read_meeting_state(&folder_dir).expect("read state");
-    assert!(state.notes.is_none(), "expected notes: None for a notes-free meeting");
+    assert!(
+        state.notes.is_none(),
+        "expected notes: None for a notes-free meeting"
+    );
     assert_eq!(state.transcript.len(), 1);
 }
 
@@ -1420,16 +1460,28 @@ fn test_read_meeting_state_seeds_legacy_notes_and_flips_format() {
     let state = reader::read_meeting_state(&folder_dir).expect("read state");
 
     // Seed happened: notes.ydoc now exists and metadata records format 1.
-    assert!(folder.path().join("notes.ydoc").exists(), "open must seed notes.ydoc");
-    assert_eq!(state.meta.notes_format, 1, "notes_format must flip to 1 on seed");
+    assert!(
+        folder.path().join("notes.ydoc").exists(),
+        "open must seed notes.ydoc"
+    );
+    assert_eq!(
+        state.meta.notes_format, 1,
+        "notes_format must flip to 1 on seed"
+    );
     let on_disk = reader::read_metadata(&folder_dir).expect("re-read metadata");
-    assert_eq!(on_disk.notes_format, 1, "metadata.json must persist notes_format = 1");
+    assert_eq!(
+        on_disk.notes_format, 1,
+        "metadata.json must persist notes_format = 1"
+    );
 
     // The notes survive (now derived from notes.ydoc).
     let notes = state.notes.expect("notes present");
     let parsed: serde_json::Value =
         serde_json::from_str(&notes.notes_json).expect("parse notes_json");
-    assert_eq!(parsed, notes_json, "seeded notes must derive the original document");
+    assert_eq!(
+        parsed, notes_json,
+        "seeded notes must derive the original document"
+    );
 }
 
 #[test]
@@ -1447,8 +1499,14 @@ fn test_read_meeting_state_seed_is_noop_when_no_notes() {
     let folder_dir = root.join(id.0.to_string());
     let state = reader::read_meeting_state(&folder_dir).expect("read state");
 
-    assert!(!folder.path().join("notes.ydoc").exists(), "no notes => no seed");
-    assert_eq!(state.meta.notes_format, 0, "no-notes meeting stays at format 0");
+    assert!(
+        !folder.path().join("notes.ydoc").exists(),
+        "no notes => no seed"
+    );
+    assert_eq!(
+        state.meta.notes_format, 0,
+        "no-notes meeting stays at format 0"
+    );
     assert!(state.notes.is_none());
 }
 
@@ -1459,7 +1517,10 @@ fn test_read_transcript_absent_is_empty() {
     let folder = notes_crdt::MeetingFolder::create(tempdir.path(), id).expect("folder");
     // No transcript.json written.
     let segs = reader::read_transcript(folder.path()).expect("read transcript");
-    assert!(segs.is_empty(), "absent transcript.json must read as empty Vec");
+    assert!(
+        segs.is_empty(),
+        "absent transcript.json must read as empty Vec"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,7 +1560,10 @@ fn test_summary_write_read_round_trip() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.ends_with(".tmp"))
         .collect();
-    assert!(residue.is_empty(), "expected no .tmp residue, found {residue:?}");
+    assert!(
+        residue.is_empty(),
+        "expected no .tmp residue, found {residue:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1525,7 +1589,8 @@ fn test_write_metadata_round_trip_leaves_siblings_untouched() {
     let transcript_path = folder.transcript_path();
     let notes_path = folder.notes_path();
     std::fs::write(&audio_path, b"OPUS-PLACEHOLDER-BYTES").expect("write audio sibling");
-    std::fs::write(&transcript_path, b"[{\"placeholder\":true}]").expect("write transcript sibling");
+    std::fs::write(&transcript_path, b"[{\"placeholder\":true}]")
+        .expect("write transcript sibling");
     std::fs::write(&notes_path, b"{\"placeholder\":true}").expect("write notes sibling");
 
     let audio_before = std::fs::read(&audio_path).expect("read audio before");
@@ -1580,7 +1645,10 @@ fn test_write_metadata_round_trip_leaves_siblings_untouched() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.ends_with(".tmp"))
         .collect();
-    assert!(residue.is_empty(), "expected no .tmp residue, found {residue:?}");
+    assert!(
+        residue.is_empty(),
+        "expected no .tmp residue, found {residue:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,12 +1672,19 @@ async fn test_index_migration_idempotent_over_file() {
 
     {
         let index = MeetingIndex::open(&db_path).await.expect("open 1");
-        index.upsert(&list_entry("A", "2026-06-01T09:00:00Z")).await.expect("upsert");
+        index
+            .upsert(&list_entry("A", "2026-06-01T09:00:00Z"))
+            .await
+            .expect("upsert");
     }
     // Re-open: migration runner runs again, must not wipe data or error.
     let index = MeetingIndex::open(&db_path).await.expect("open 2");
     let meetings = index.list_meetings().await.expect("list");
-    assert_eq!(meetings.len(), 1, "re-running migrations must preserve data");
+    assert_eq!(
+        meetings.len(),
+        1,
+        "re-running migrations must preserve data"
+    );
     assert_eq!(meetings[0].title, "A");
 }
 
@@ -1657,7 +1732,11 @@ async fn test_index_prior_schema_migrates_without_data_loss() {
 
     let index = MeetingIndex::open(&db_path).await.expect("open + migrate");
     let meetings = index.list_meetings().await.expect("list");
-    assert_eq!(meetings.len(), 1, "legacy row must survive forward migration");
+    assert_eq!(
+        meetings.len(),
+        1,
+        "legacy row must survive forward migration"
+    );
     assert_eq!(meetings[0].title, "Legacy meeting");
     assert_eq!(meetings[0].excerpt.as_deref(), Some("legacy excerpt"));
     // Migration 4 (`deleted_at`) must default every pre-existing row to
@@ -1900,10 +1979,7 @@ async fn test_reconcile_orphans_recovers_audio_and_transcript_folder_without_met
     assert_eq!(entry.excerpt.as_deref(), Some("hello"));
 
     // Idempotent: the folder is now indexed, so a second reconcile is a no-op.
-    assert_eq!(
-        index.reconcile_orphans(root).await.expect("reconcile 2"),
-        0
-    );
+    assert_eq!(index.reconcile_orphans(root).await.expect("reconcile 2"), 0);
 }
 
 /// A folder with only `audio.opus` (no transcript, no metadata) is still
@@ -1922,7 +1998,10 @@ async fn test_reconcile_orphans_recovers_audio_only_folder_without_metadata() {
 
     let index = MeetingIndex::open(":memory:").await.expect("open");
     let added = index.reconcile_orphans(root).await.expect("reconcile");
-    assert_eq!(added, 1, "the audio-only orphan must be recovered and indexed");
+    assert_eq!(
+        added, 1,
+        "the audio-only orphan must be recovered and indexed"
+    );
 
     let listed = index.list_meetings().await.expect("list");
     assert_eq!(listed.len(), 1);
@@ -1943,7 +2022,10 @@ async fn test_reconcile_orphans_skips_folder_with_no_recording_data() {
 
     let index = MeetingIndex::open(":memory:").await.expect("open");
     let added = index.reconcile_orphans(root).await.expect("reconcile");
-    assert_eq!(added, 0, "a folder with no metadata and no recording data must be skipped");
+    assert_eq!(
+        added, 0,
+        "a folder with no metadata and no recording data must be skipped"
+    );
     assert_eq!(index.list_meetings().await.expect("list").len(), 0);
 }
 
@@ -1953,7 +2035,10 @@ async fn test_reconcile_orphans_missing_root_is_empty() {
     let missing = tempdir.path().join("does-not-exist");
     let index = MeetingIndex::open(":memory:").await.expect("open");
     assert_eq!(
-        index.reconcile_orphans(&missing).await.expect("reconcile missing"),
+        index
+            .reconcile_orphans(&missing)
+            .await
+            .expect("reconcile missing"),
         0
     );
 }
@@ -2028,10 +2113,7 @@ async fn test_reconcile_orphans_backfills_degenerate_duration_for_an_already_ind
     assert_eq!(on_disk.title, "Kept title");
 
     // Idempotent: a second reconcile finds nothing left to backfill.
-    assert_eq!(
-        index.reconcile_orphans(root).await.expect("reconcile 2"),
-        0
-    );
+    assert_eq!(index.reconcile_orphans(root).await.expect("reconcile 2"), 0);
 }
 
 /// A meeting still at `ProcessingLifecycle::Local` must NEVER be backfilled,
@@ -2116,7 +2198,10 @@ async fn test_rebuild_from_disk_is_atomic_for_concurrent_readers() {
     let rebuild = async {
         // A few rebuilds back-to-back to widen the race window.
         for _ in 0..5 {
-            index.rebuild_from_disk(root).await.expect("concurrent rebuild");
+            index
+                .rebuild_from_disk(root)
+                .await
+                .expect("concurrent rebuild");
         }
     };
 
@@ -2143,7 +2228,10 @@ async fn test_index_rebuild_from_missing_root_is_empty() {
     let tempdir = TempDir::new().expect("tempdir");
     let missing = tempdir.path().join("does-not-exist");
     let index = MeetingIndex::open(":memory:").await.expect("open");
-    let n = index.rebuild_from_disk(&missing).await.expect("rebuild missing");
+    let n = index
+        .rebuild_from_disk(&missing)
+        .await
+        .expect("rebuild missing");
     assert_eq!(n, 0, "missing meetings root yields an empty index");
 }
 
@@ -2175,7 +2263,10 @@ async fn test_rename_meeting_updates_folder_and_index() {
     // metadata.json on disk reflects the new title.
     let folder_dir = root.join(id.0.to_string());
     let meta = reader::read_metadata(&folder_dir).expect("read meta");
-    assert_eq!(meta.title, "Renamed title", "metadata.json title not updated");
+    assert_eq!(
+        meta.title, "Renamed title",
+        "metadata.json title not updated"
+    );
 
     // index row reflects the new title too.
     let listed = index.list_meetings().await.expect("list");
@@ -2214,7 +2305,10 @@ async fn test_soft_delete_then_restore_leaves_the_folder_untouched() {
         .await
         .expect("soft delete");
 
-    assert!(folder_dir.exists(), "soft delete must not remove the folder");
+    assert!(
+        folder_dir.exists(),
+        "soft delete must not remove the folder"
+    );
     let listed = index.list_meetings().await.expect("list");
     assert_eq!(listed.len(), 1, "soft-deleted row stays in the index");
     assert!(listed[0].deleted_at.is_some(), "deleted_at must be set");
@@ -2251,7 +2345,9 @@ async fn test_purge_meeting_removes_folder_and_index() {
     index.rebuild_from_disk(root).await.expect("rebuild");
     assert_eq!(index.list_meetings().await.expect("list").len(), 1);
 
-    let voiceprints = crate::VoiceprintStore::open(":memory:").await.expect("open voiceprints");
+    let voiceprints = crate::VoiceprintStore::open(":memory:")
+        .await
+        .expect("open voiceprints");
     crate::meeting_ops::purge_meeting(root, root, &index, Some(&voiceprints), id)
         .await
         .expect("purge");
@@ -2325,9 +2421,18 @@ async fn test_sweep_expired_deletions_purges_only_past_ttl() {
             .expect("sweep");
 
     assert_eq!(purged, vec![stale]);
-    assert!(!root.join(stale.0.to_string()).exists(), "stale folder must be purged");
-    assert!(root.join(fresh.0.to_string()).exists(), "fresh trash must survive the sweep");
-    assert!(root.join(kept.0.to_string()).exists(), "a never-deleted meeting must survive the sweep");
+    assert!(
+        !root.join(stale.0.to_string()).exists(),
+        "stale folder must be purged"
+    );
+    assert!(
+        root.join(fresh.0.to_string()).exists(),
+        "fresh trash must survive the sweep"
+    );
+    assert!(
+        root.join(kept.0.to_string()).exists(),
+        "a never-deleted meeting must survive the sweep"
+    );
     let remaining_ids: Vec<_> = index
         .list_meetings()
         .await
@@ -2380,12 +2485,22 @@ async fn test_sweep_expired_deletions_no_index_purges_only_past_ttl() {
     })
     .expect("mark fresh deleted");
 
-    let purged = crate::meeting_ops::sweep_expired_deletions_no_index(root, root, 7).expect("sweep");
+    let purged =
+        crate::meeting_ops::sweep_expired_deletions_no_index(root, root, 7).expect("sweep");
 
     assert_eq!(purged, vec![stale]);
-    assert!(!root.join(stale.0.to_string()).exists(), "stale folder must be purged");
-    assert!(root.join(fresh.0.to_string()).exists(), "fresh trash must survive the sweep");
-    assert!(root.join(kept.0.to_string()).exists(), "a never-deleted meeting must survive the sweep");
+    assert!(
+        !root.join(stale.0.to_string()).exists(),
+        "stale folder must be purged"
+    );
+    assert!(
+        root.join(fresh.0.to_string()).exists(),
+        "fresh trash must survive the sweep"
+    );
+    assert!(
+        root.join(kept.0.to_string()).exists(),
+        "a never-deleted meeting must survive the sweep"
+    );
     assert!(
         crate::purged::PurgedStore::is_purged(root, stale).expect("is_purged"),
         "purge must record a tombstone"
@@ -2415,17 +2530,12 @@ const AAC_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/aac_sine_440hz_2s.m
 fn test_aac_m4a_decode_resamples_to_16k_mono() {
     let pcm = reader::decode_aac_m4a_for_test(AAC_FIXTURE).expect("decode aac fixture");
 
-    // Source is 44.1 kHz mono, 2.0 s → resampled to 16 kHz mono is ~32000
-    // samples plus the untrimmed AAC encoder priming delay (see
-    // decode_aac_m4a's doc comment — symphonia's isomp4/aac combination
-    // doesn't implement gapless trimming): ~1024-2112 source samples is
-    // ~371-766 samples at 16 kHz, so the tolerance below is exactly that
-    // known, tracked residual (issue 0050) — not a vague fudge factor.
-    let expected = 2.0 * SAMPLE_RATE_16K as f64;
-    let got = pcm.len() as f64;
+    // 2.0 s is 32000 samples at 16 kHz. The fixture runs on to the end of its
+    // last AAC frame (~21 ms), and the FFT resampler works in whole blocks.
     assert!(
-        (got - expected) < 1000.0 && (got - expected) > -100.0,
-        "expected ~{expected} samples at 16 kHz for a 2 s clip (+ up to ~800 for the untrimmed AAC priming delay), got {got}"
+        pcm.len().abs_diff(2 * SAMPLE_RATE_16K as usize) < 500,
+        "expected ~2 s at 16 kHz, got {} samples",
+        pcm.len()
     );
 
     // A real sine tone decodes to a non-silent, non-clipped signal — not an
@@ -2437,10 +2547,108 @@ fn test_aac_m4a_decode_resamples_to_16k_mono() {
     assert!(peak <= 1.0 + 1e-3, "decoded buffer clips, peak={peak}");
 }
 
+/// The fixture holds 88 AAC frames of 1024 samples and an edit list skipping
+/// the first 1024 (`media_time` in its 44.1 kHz track timescale).
+#[test]
+fn test_aac_m4a_decode_trims_edit_list_priming() {
+    let (trimmed, rate) =
+        reader::decode_aac_m4a_native_for_test(AAC_FIXTURE).expect("decode aac fixture");
+    assert_eq!(rate, 44_100);
+    assert_eq!(trimmed.len(), 88 * 1024 - 1024);
+
+    // The same stream with `media_time` zeroed carries no priming signal.
+    let mut unmarked = AAC_FIXTURE.to_vec();
+    let elst = unmarked
+        .windows(4)
+        .position(|w| w == b"elst")
+        .expect("fixture has an edit list");
+    // fourcc, version/flags, entry_count, segment_duration, then media_time.
+    unmarked[elst + 16..elst + 20].fill(0);
+    let (untrimmed, _) =
+        reader::decode_aac_m4a_native_for_test(&unmarked).expect("decode unmarked fixture");
+    assert_eq!(untrimmed.len(), 88 * 1024);
+    assert_eq!(trimmed, untrimmed[1024..]);
+}
+
+fn mp4_box(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    let size = u32::try_from(body.len() + 8).unwrap();
+    [&size.to_be_bytes()[..], kind, &body].concat()
+}
+
+/// An audio `trak` in `timescale` units whose edit list holds `media_times`.
+fn audio_trak(timescale: u32, media_times: &[i32]) -> Vec<u8> {
+    let mut elst = vec![0; 4];
+    elst.extend(u32::try_from(media_times.len()).unwrap().to_be_bytes());
+    for media_time in media_times {
+        elst.extend(0u32.to_be_bytes());
+        elst.extend(media_time.to_be_bytes());
+        elst.extend([0, 1, 0, 0]);
+    }
+    let mdhd = [&[0; 12][..], &timescale.to_be_bytes(), &[0; 8]].concat();
+    let hdlr = [&[0; 8][..], b"soun", &[0; 13]].concat();
+    mp4_box(
+        b"trak",
+        &[
+            &mp4_box(b"edts", &[&mp4_box(b"elst", &[&elst])]),
+            &mp4_box(
+                b"mdia",
+                &[&mp4_box(b"mdhd", &[&mdhd]), &mp4_box(b"hdlr", &[&hdlr])],
+            ),
+        ],
+    )
+}
+
+fn itunsmpb_udta(value: &str) -> Vec<u8> {
+    let item = mp4_box(
+        b"----",
+        &[
+            &mp4_box(b"mean", &[&[0; 4], b"com.apple.iTunes"]),
+            &mp4_box(b"name", &[&[0; 4], b"iTunSMPB"]),
+            &mp4_box(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], value.as_bytes()]),
+        ],
+    );
+    let meta = mp4_box(b"meta", &[&[0; 4], &mp4_box(b"ilst", &[&item])]);
+    mp4_box(b"udta", &[&meta])
+}
+
+#[test]
+fn test_aac_priming_parsing() {
+    let samples = |parts: &[&[u8]], rate| {
+        reader::aac_priming_samples_for_test(&mp4_box(b"moov", parts), rate)
+    };
+    let smpb = itunsmpb_udta(" 00000000 00000840 000001C0 0000000000015888");
+
+    // Edit-list units are the track timescale, not samples.
+    assert_eq!(samples(&[&audio_trak(44_100, &[2112])], 44_100), 2112);
+    assert_eq!(samples(&[&audio_trak(1_000, &[48])], 48_000), 2304);
+    // A leading empty edit skips no media.
+    assert_eq!(samples(&[&audio_trak(44_100, &[-1, 1024])], 44_100), 1024);
+    // iTunSMPB counts source samples, whatever the source rate.
+    assert_eq!(samples(&[&smpb], 44_100), 2112);
+    assert_eq!(samples(&[&smpb], 48_000), 2112);
+    // The edit list wins, so a file recording both is trimmed once.
+    assert_eq!(
+        samples(&[&audio_trak(44_100, &[1024]), &smpb], 44_100),
+        1024
+    );
+    assert_eq!(samples(&[&audio_trak(44_100, &[0]), &smpb], 44_100), 2112);
+    // Neither source, or a truncated container: nothing to trim.
+    assert_eq!(samples(&[&audio_trak(44_100, &[])], 44_100), 0);
+    let whole = mp4_box(b"moov", &[&smpb]);
+    assert_eq!(
+        reader::aac_priming_samples_for_test(&whole[..whole.len() - 1], 44_100),
+        0
+    );
+}
+
 #[test]
 fn test_aac_m4a_decode_rejects_garbage_without_panicking() {
     let result = reader::decode_aac_m4a_for_test(b"not an mp4 container");
-    assert!(result.is_err(), "garbage input must not decode successfully");
+    assert!(
+        result.is_err(),
+        "garbage input must not decode successfully"
+    );
 }
 
 /// `read_audio_pcm` resolves and dispatches by extension — an `audio.m4a`
@@ -2550,7 +2758,9 @@ fn test_finalise_seeds_the_meta_crdt_for_sync_convergence() {
     // the assertion below can tell it apart from `dummy_meta`'s fixed value.
     let before_open = chrono::Utc::now();
     let mut writer = MeetingWriter::open(tempdir.path(), id, format).expect("open writer");
-    writer.push_samples(&sine_samples(1.0)).expect("push_samples");
+    writer
+        .push_samples(&sine_samples(1.0))
+        .expect("push_samples");
     let meta = dummy_meta(id, 1_000);
     writer.finalise(meta.clone()).expect("finalise");
 

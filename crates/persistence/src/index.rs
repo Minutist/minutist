@@ -416,59 +416,26 @@ impl MeetingIndex {
             }
             let already_known = indexed_duration.is_some();
 
-            if !path.join("metadata.json").exists() {
-                if already_known {
-                    // Indexed, but metadata.json has since vanished — not
-                    // this reconciler's concern; leave the stale row alone.
-                    continue;
-                }
-                let has_recording_data = minutist_common::resolve_audio_path(&path).is_some()
-                    || path.join("transcript.json").exists();
-                if !has_recording_data {
-                    // No metadata and no recording data — unrelated clutter,
-                    // not a meeting folder.
-                    continue;
-                }
-
-                if let Err(e) = synthesize_metadata(&path, meeting_id) {
+            match repair_folder_metadata(meetings_root, &path, meeting_id, already_known) {
+                Ok(Repair::Recovered) => tracing::info!(
+                    target: "persistence",
+                    meeting_id = %id,
+                    "recovered incomplete recording (self-heal)"
+                ),
+                Ok(Repair::Backfilled) => tracing::info!(
+                    target: "persistence",
+                    meeting_id = %id,
+                    "backfilled duration/speaker_count from transcript (self-heal)"
+                ),
+                Ok(Repair::Unindexed) => {}
+                Ok(Repair::Skip) => continue,
+                Err(e) => {
                     tracing::warn!(
                         target: "persistence",
                         folder = %path.display(),
                         error = %e,
                         "failed to recover incomplete recording during orphan reconcile"
                     );
-                    continue;
-                }
-
-                tracing::info!(
-                    target: "persistence",
-                    meeting_id = %id,
-                    "recovered incomplete recording (self-heal)"
-                );
-            } else {
-                // metadata.json exists but the indexed (or on-disk, if not yet
-                // indexed) duration is degenerate — backfill it from the
-                // transcript now that one may exist since it was last checked
-                // (issue 0064).
-                let backfilled = match backfill_degenerate_duration(meetings_root, meeting_id) {
-                    Ok(applied) => applied,
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "persistence",
-                            folder = %path.display(),
-                            error = %e,
-                            "duration backfill failed during orphan reconcile"
-                        );
-                        false
-                    }
-                };
-                if backfilled {
-                    tracing::info!(
-                        target: "persistence",
-                        meeting_id = %id,
-                        "backfilled duration/speaker_count from transcript (self-heal)"
-                    );
-                } else if already_known {
                     continue;
                 }
             }
@@ -629,6 +596,63 @@ fn synthesize_metadata(folder: &Path, meeting_id: MeetingId) -> Result<(), Error
     crate::metadata::write_metadata_to_path(&folder.join("metadata.json"), &meta)
 }
 
+/// What [`repair_folder_metadata`] leaves for the reconciler to do.
+enum Repair {
+    /// `metadata.json` was missing and has been synthesised: index the folder.
+    Recovered,
+    /// A degenerate duration was filled from the transcript: refresh the row.
+    Backfilled,
+    /// Nothing to repair, but the folder is not indexed yet: index it.
+    Unindexed,
+    /// Nothing to index or refresh.
+    Skip,
+}
+
+/// The one decision about a meeting folder's `metadata.json` during
+/// [`MeetingIndex::reconcile_orphans`], for a folder that is either not indexed
+/// or indexed with a zero duration.
+///
+/// A missing file is created ([`synthesize_metadata`]) only for an unindexed
+/// folder that holds recording data: an indexed row whose file has since
+/// vanished is left alone, and a folder with neither audio nor transcript is not
+/// a meeting. An existing file only ever has a degenerate duration backfilled
+/// ([`backfill_degenerate_duration`]); a failed backfill is logged and does not
+/// stop an unindexed folder being indexed.
+///
+/// The two writes stay separate: synthesis has no file to lock against, while
+/// the backfill must run under the metadata lock.
+fn repair_folder_metadata(
+    meetings_root: &Path,
+    folder: &Path,
+    meeting_id: MeetingId,
+    already_indexed: bool,
+) -> Result<Repair, Error> {
+    if !folder.join("metadata.json").exists() {
+        let has_recording_data = minutist_common::resolve_audio_path(folder).is_some()
+            || folder.join("transcript.json").exists();
+        if already_indexed || !has_recording_data {
+            return Ok(Repair::Skip);
+        }
+        synthesize_metadata(folder, meeting_id)?;
+        return Ok(Repair::Recovered);
+    }
+    match backfill_degenerate_duration(meetings_root, meeting_id) {
+        Ok(true) => return Ok(Repair::Backfilled),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(
+            target: "persistence",
+            folder = %folder.display(),
+            error = %e,
+            "duration backfill failed during orphan reconcile"
+        ),
+    }
+    Ok(if already_indexed {
+        Repair::Skip
+    } else {
+        Repair::Unindexed
+    })
+}
+
 /// `(duration_ms, speaker_count)` implied by a folder's transcript segments —
 /// the last segment's end offset (`0` when there are no segments), and the
 /// count of distinct `speaker_id`s. Shared by [`synthesize_metadata`] (no
@@ -743,8 +767,7 @@ fn backfill_degenerate_duration(meetings_root: &Path, meeting_id: MeetingId) -> 
 /// metadata can be read.
 fn recovered_started_at(folder: &Path) -> String {
     let transcript_mtime = file_mtime_utc(&folder.join("transcript.json"));
-    let audio_mtime = minutist_common::resolve_audio_path(folder)
-        .and_then(|p| file_mtime_utc(&p));
+    let audio_mtime = minutist_common::resolve_audio_path(folder).and_then(|p| file_mtime_utc(&p));
 
     let earliest = match (transcript_mtime, audio_mtime) {
         (Some(t), Some(a)) => Some(t.min(a)),
@@ -825,7 +848,10 @@ fn row_to_entry(row: &libsql::Row) -> Result<MeetingListEntry, Error> {
     let excerpt: Option<String> = row.get(5)?;
     // `collection_id` is nullable (NULL = unfiled); parse the stored UUID string.
     let collection_id: Option<String> = row.get(6)?;
-    let collection_id = collection_id.as_deref().map(parse_collection_id).transpose()?;
+    let collection_id = collection_id
+        .as_deref()
+        .map(parse_collection_id)
+        .transpose()?;
     let recording_started: i64 = row.get(7)?;
     // `deleted_at` is nullable (NULL = active).
     let deleted_at: Option<String> = row.get(8)?;

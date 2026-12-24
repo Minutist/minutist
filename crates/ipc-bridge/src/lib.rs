@@ -435,7 +435,7 @@ pub use ipc_state::{
     open_meeting_index, open_voiceprints, ChatRuntimeState, ConnectedState, DiagnosticsInfo,
     IpcState, McpServerInfo, OrchestratorRecordingControl,
 };
-pub use lifecycle::spawn_lifecycle_subscriber;
+pub use lifecycle::{reconcile_received_transcript, spawn_lifecycle_subscriber};
 pub use live_agent::{spawn_live_agent, LiveAgentHandles, LiveCopilotHandle};
 /// Re-exports so `app-main` can name these types without direct deps on
 /// `persistence` and `summariser`. `MeetingIndex` and `LlamaSummariser` already

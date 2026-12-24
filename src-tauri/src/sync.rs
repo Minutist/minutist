@@ -309,6 +309,19 @@ impl ConnectedSync {
             Ok(engine) => {
                 let engine = Arc::new(engine);
 
+                // `sync` writes a received transcript.json itself; reconcile the
+                // derived state here. Installed before any peer is added, so no
+                // transcript arrives ahead of it.
+                let hook_meetings_dir = subscriber_meetings_dir.clone();
+                let hook_event_tx = self.event_tx.clone();
+                engine.set_transcript_hook(move |meeting_id| {
+                    ipc_bridge::reconcile_received_transcript(
+                        &hook_meetings_dir,
+                        meeting_id,
+                        &hook_event_tx,
+                    );
+                });
+
                 // One cancellation token shared by this bind's background loops
                 // (the account-refresh loop v2, when account-paired). Stored in
                 // `Runtime` below; a prior bind's token is `cancel()`-led before we

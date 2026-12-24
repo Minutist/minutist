@@ -44,7 +44,7 @@ use crate::address_lookup::{PeerDirectory, PeerSource};
 #[cfg(feature = "test-support")]
 use crate::backoff::BackoffPolicy;
 use crate::backoff::BackoffRegistry;
-use crate::blobs::{BlobExchange, BlobStore};
+use crate::blobs::{BlobExchange, BlobStore, TranscriptHook};
 use crate::content_key::{ContentKey, FrameCipher};
 use crate::enrolment::{EnrolmentStore, PendingEnrolment, Verdict};
 use crate::enrolment_proto;
@@ -119,6 +119,10 @@ pub struct SyncEngine {
     /// `is_purged` closure. The consumer supplies a
     /// [`crate::blobs::PurgeGuard`] at construction.
     purge: Arc<dyn crate::blobs::PurgeGuard>,
+    /// The consumer's reaction to a received transcript, shared with the accept
+    /// hook so both sides of an artifacts exchange report it. See
+    /// [`Self::set_transcript_hook`].
+    transcript_hook: Arc<TranscriptHook>,
 }
 
 /// The error a device that holds no content key gives for anything but
@@ -611,6 +615,7 @@ impl SyncEngine {
         let (peer_events, _rx) = broadcast::channel(PEER_EVENTS_CAP);
         let (lifecycle_events, _lrx) = broadcast::channel(LIFECYCLE_EVENTS_CAP);
         let keys = KeyStore::new(content_key);
+        let transcript_hook = Arc::new(TranscriptHook::default());
         let router = Self::build_router(
             &endpoint,
             &blobs,
@@ -628,6 +633,7 @@ impl SyncEngine {
                 lifecycle_events: lifecycle_events.clone(),
                 app_data_dir: app_data_dir.clone(),
                 purge: Arc::clone(&purge),
+                transcript_hook: Arc::clone(&transcript_hook),
             },
         );
         Self {
@@ -643,7 +649,19 @@ impl SyncEngine {
             peer_events,
             lifecycle_events,
             purge,
+            transcript_hook,
         }
+    }
+
+    /// Install the reaction to an artifacts pull replacing a meeting's
+    /// `transcript.json`, on either side of the exchange. It runs inline in the
+    /// pull, before the exchange completes, so it must be quick. The first
+    /// installation wins.
+    ///
+    /// Install it before the first [`Self::add_peer`]: an unpaired peer is
+    /// rejected, so no transcript can arrive ahead of the hook.
+    pub fn set_transcript_hook(&self, hook: impl Fn(MeetingId) + Send + Sync + 'static) {
+        self.transcript_hook.set(hook);
     }
 
     /// The current frame cipher, by value.
@@ -730,6 +748,7 @@ impl SyncEngine {
             peer,
             root: &self.meetings_root,
             purge: &*self.purge,
+            transcript_hook: &self.transcript_hook,
         }
     }
 
@@ -2015,6 +2034,9 @@ struct AcceptHook {
     /// The device's purge guard, shared with [`SyncEngine`]: every responder
     /// consults it before writing a purged meeting's files back (issue 0063).
     purge: Arc<dyn crate::blobs::PurgeGuard>,
+    /// Shared with [`SyncEngine`], so a hook installed after the router spawned
+    /// is seen by every responder.
+    transcript_hook: Arc<TranscriptHook>,
 }
 
 impl ProtocolHandler for AcceptHook {
@@ -2089,6 +2111,7 @@ impl AcceptHook {
             peer,
             root: &self.meetings_root,
             purge: &*self.purge,
+            transcript_hook: &self.transcript_hook,
         }
     }
 

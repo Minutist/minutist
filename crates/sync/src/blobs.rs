@@ -121,6 +121,8 @@ pub(crate) struct BlobExchange<'a> {
     /// writing a purged meeting's files back (issue 0063). Always supplied by
     /// the engine; never optional at a call site.
     pub(crate) purge: &'a dyn PurgeGuard,
+    /// Run by the artifacts pull after it replaces a meeting's transcript.
+    pub(crate) transcript_hook: &'a TranscriptHook,
 }
 
 impl<'a> BlobExchange<'a> {
@@ -168,6 +170,35 @@ pub struct NoPurge;
 impl PurgeGuard for NoPurge {
     fn is_purged(&self, _id: MeetingId) -> bool {
         false
+    }
+}
+
+/// The consumer's reaction to an artifacts pull replacing a meeting's
+/// `transcript.json`, empty until [`crate::SyncEngine::set_transcript_hook`].
+///
+/// The pull writes the file directly, so whatever the consumer derives from the
+/// segment array (the desktop's `translations.json`) is stale afterwards, and
+/// `sync` has no `persistence` or UI edge to reconcile it itself.
+#[derive(Default)]
+pub(crate) struct TranscriptHook(OnceLock<Box<dyn Fn(MeetingId) + Send + Sync>>);
+
+impl TranscriptHook {
+    /// Install the reaction. The first installation wins.
+    pub(crate) fn set(&self, hook: impl Fn(MeetingId) + Send + Sync + 'static) {
+        let _ = self.0.set(Box::new(hook));
+    }
+
+    /// Report that `id`'s transcript bytes were replaced.
+    pub(crate) fn replaced(&self, id: MeetingId) {
+        if let Some(hook) = self.0.get() {
+            hook(id);
+        }
+    }
+}
+
+impl std::fmt::Debug for TranscriptHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TranscriptHook")
     }
 }
 

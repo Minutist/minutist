@@ -62,7 +62,7 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use minutist_common::{HostRef, MeetingId, ProcessingLifecycle};
 use uuid::Uuid;
 
-use crate::blobs::{record_artifact_authority, ArtifactManifest, BlobExchange};
+use crate::blobs::{record_artifact_authority, ArtifactManifest, BlobExchange, TRANSCRIPT_REL};
 use crate::notes_proto::StreamKind;
 use crate::timeouts::{FRAME_IO_TIMEOUT, PEER_PULL_TIMEOUT, RESPONDER_CLOSE_TIMEOUT};
 use crate::{discovery_proto, Error, Result};
@@ -173,6 +173,10 @@ async fn pull_superseding(
             )
             .await?;
 
+        if entry.rel_path == TRANSCRIPT_REL {
+            ex.transcript_hook.replaced(meeting_id);
+        }
+
         // Record the authority that arrived with these bytes so a later import on
         // this device re-advertises it faithfully (never re-derived from
         // metadata.json, DESIGN §2 C1).
@@ -184,16 +188,6 @@ async fn pull_superseding(
             entry.produced_by.clone(),
             entry.produced_at.clone(),
         )?;
-
-        // TODO(DESIGN §4, build-order step 5: consumer read-sync): a received
-        // transcript.json bypasses persistence's `write_transcript`, which clears
-        // the per-device `translations.json`; reconcile (clear/regenerate) the
-        // stale translations and emit a reload signal so an open UI re-reads. Both
-        // land with the consumer read-sync slice; `sync` has no UI/persistence edge
-        // to drive them here. This is a content-correctness gap, not polish (a
-        // stale translation would key to the wrong segments): it is a release gate,
-        // and the consumer read-sync slice must land before artifact sync and
-        // translations are both enabled in a shipping build.
     }
     Ok(())
 }

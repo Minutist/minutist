@@ -1,4 +1,5 @@
-//! Persisting processing-lifecycle and deletion states received over sync.
+//! Persisting what arrives over sync: processing-lifecycle states, deletion
+//! states, and the local reconcile after a received transcript.
 //!
 //! The connected build's `ConnectedSync` (in app-main) holds the `sync` crate's
 //! `SyncEngine` and subscribes to its lifecycle-event stream, handing the
@@ -12,12 +13,36 @@
 //! serve loop; it depends on both `sync` and `persistence` directly and does not
 //! link `ipc-bridge`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use minutist_common::{AppEvent, DeletionState, MeetingId, ProcessingLifecycle};
 use persistence::MeetingIndex;
 use tokio::sync::broadcast;
+
+/// Reconcile this device's derived state after sync replaced a meeting's
+/// `transcript.json`: clear `translations.json`, whose entries are keyed by the
+/// old segment indices, and emit [`AppEvent::TranscriptReady`] so an open view
+/// re-reads the transcript.
+///
+/// Run from the engine's transcript hook (app-main), so it covers both sides of
+/// an artifacts exchange.
+pub fn reconcile_received_transcript(
+    meetings_dir: &Path,
+    meeting_id: MeetingId,
+    event_tx: &broadcast::Sender<AppEvent>,
+) {
+    let meeting_dir = meetings_dir.join(meeting_id.0.to_string());
+    if let Err(e) = persistence::clear_translations(&meeting_dir) {
+        tracing::warn!(
+            target: "ipc-bridge",
+            meeting_id = %meeting_id.0,
+            error = %e,
+            "failed to clear translations.json for a received transcript"
+        );
+    }
+    let _ = event_tx.send(AppEvent::TranscriptReady { meeting_id });
+}
 
 /// Drain the sync engine's lifecycle-event stream, persisting each
 /// host-authoritative `(MeetingId, ProcessingLifecycle, DeletionState)` to the

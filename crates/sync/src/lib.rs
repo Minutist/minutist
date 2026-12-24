@@ -28,6 +28,8 @@
 //!   the bytes and is never re-derived from `metadata.json`, whose `Processed`
 //!   stamp propagates over Discovery independently: deriving from it would let a
 //!   stale relay copy clobber a newer producer copy.
+//!   A pull that replaces `transcript.json` runs the consumer's
+//!   [`SyncEngine::set_transcript_hook`] closure.
 //!
 //! The blobs ALPN ([`blobs`]) moves bytes for media and artifacts. Its accept side
 //! takes the same paired-peer check as the primary ALPN, which `iroh-blobs`' own

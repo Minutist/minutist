@@ -716,6 +716,15 @@ crate is an unconditional workspace member, but the `app-main -> sync` edge
 build wires a no-op implementation instead. See `cross-cutting.md` — "Build
 variants".
 
+**Received-transcript reconcile:** the artifacts pull writes `transcript.json`
+directly, not through `persistence::write_transcript`, which leaves the
+per-device `translations.json` keyed to the previous segment array.
+`SyncEngine::set_transcript_hook` takes a consumer closure that the pull runs,
+on either side of the exchange, only when it replaces a transcript's bytes. The
+desktop installs `ipc_bridge::reconcile_received_transcript`, which clears the
+translations and emits `TranscriptReady`; the hub and the phone hold no
+translations and install none.
+
 **Device pairing:** two additive mechanisms feed the one `PeerDirectory`.
 `sync::account` defines an `AccountEndpointSource` trait the consumer
 implements (the account-service HTTP fetcher bound to the device's

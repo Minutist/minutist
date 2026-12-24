@@ -380,3 +380,101 @@ async fn artifacts_sync_creates_no_placeholder_for_a_content_less_meeting() {
     a.shutdown().await.expect("shutdown a");
     b.shutdown().await.expect("shutdown b");
 }
+
+#[tokio::test]
+async fn transcript_hook_fires_only_when_received_transcript_bytes_change() {
+    // B's translations are keyed by transcript segment index, so the hook must
+    // run when a pull replaces transcript.json and at no other time, whether B is
+    // answering a peer's push or pulling itself.
+    let dir_a = tempfile::TempDir::new().expect("tempdir a");
+    let dir_b = tempfile::TempDir::new().expect("tempdir b");
+    let root_a = dir_a.path();
+    let root_b = dir_b.path();
+
+    let meeting = MeetingId::new();
+    let v1 = br#"[{"v":1}]"#;
+    seed_processed(
+        root_a,
+        meeting,
+        v1,
+        b"# Summary v1",
+        "host-a",
+        "2026-06-30T10:00:00Z",
+    )
+    .await;
+    MeetingFolder::ensure(root_b, meeting).expect("ensure folder b");
+    let meeting_b = root_b.join(meeting.0.to_string());
+    let translations = std::collections::HashMap::from([(0, "Hola".to_string())]);
+
+    let (a, b) = paired_engines(root_a, root_b).await;
+    let replaced = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&replaced);
+    let hook_dir = meeting_b.clone();
+    b.set_transcript_hook(move |id| {
+        persistence::clear_translations(&hook_dir).expect("clear translations");
+        seen.lock().expect("hook log").push(id);
+    });
+
+    a.sync_artifacts(direct_addr(&b), meeting)
+        .await
+        .expect("push v1 a -> b");
+    assert_eq!(*replaced.lock().expect("hook log"), [meeting]);
+    persistence::merge_translations(&meeting_b, "Spanish", &translations).expect("translate");
+
+    // Only the summary is newer: the transcript bytes are unchanged.
+    std::fs::write(
+        root_a.join(meeting.0.to_string()).join("summary.md"),
+        b"# Summary v2",
+    )
+    .expect("rewrite summary");
+    persistence::meeting_ops::apply_processing_lifecycle(
+        root_a,
+        meeting,
+        ProcessingLifecycle::Processed {
+            processed_by: HostRef("host-a".to_string()),
+            at: "2026-06-30T11:00:00Z".to_string(),
+        },
+    )
+    .await
+    .expect("reprocess to T2");
+    a.sync_artifacts(direct_addr(&b), meeting)
+        .await
+        .expect("push summary a -> b");
+    assert_eq!(
+        read_artifact(root_b, meeting, "summary.md"),
+        b"# Summary v2"
+    );
+    assert_eq!(*replaced.lock().expect("hook log"), [meeting]);
+    assert!(
+        meeting_b.join("translations.json").exists(),
+        "an unchanged transcript must keep its translations"
+    );
+
+    // A newer transcript, pulled by B itself.
+    std::fs::write(
+        root_a.join(meeting.0.to_string()).join("transcript.json"),
+        br#"[{"v":2}]"#,
+    )
+    .expect("rewrite transcript");
+    persistence::meeting_ops::apply_processing_lifecycle(
+        root_a,
+        meeting,
+        ProcessingLifecycle::Processed {
+            processed_by: HostRef("host-a".to_string()),
+            at: "2026-06-30T12:00:00Z".to_string(),
+        },
+    )
+    .await
+    .expect("reprocess to T3");
+    b.sync_artifacts(direct_addr(&a), meeting)
+        .await
+        .expect("pull transcript b <- a");
+    assert_eq!(*replaced.lock().expect("hook log"), [meeting, meeting]);
+    assert!(
+        !meeting_b.join("translations.json").exists(),
+        "a replaced transcript must drop its translations"
+    );
+
+    a.shutdown().await.expect("shutdown a");
+    b.shutdown().await.expect("shutdown b");
+}

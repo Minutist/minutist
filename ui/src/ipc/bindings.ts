@@ -1271,11 +1271,13 @@ export type AppEvent =
  */
 { kind: "meeting_deletion_changed"; meeting_id: MeetingId } | 
 /**
- * An offline re-transcribe finished rewriting `transcript.json`. The webview
- * re-reads the meeting's transcript (list excerpt + any open-meeting view),
- * mirroring `DiarizationComplete`. Emitted by both the user-triggered
- * re-transcribe and the background post-stop repair, so a repaired
- * transcript surfaces without a manual refresh even when diarization is off.
+ * `transcript.json` was rewritten by an offline re-transcribe or replaced
+ * by a copy received over sync. The webview re-reads the meeting's
+ * transcript (list excerpt + any open-meeting view), mirroring
+ * `DiarizationComplete`. Emitted by both the user-triggered re-transcribe
+ * and the background post-stop repair, so a repaired transcript surfaces
+ * without a manual refresh even when diarization is off, and by the desktop
+ * reconcile of a received transcript.
  */
 { kind: "transcript_ready"; meeting_id: MeetingId } | 
 /**

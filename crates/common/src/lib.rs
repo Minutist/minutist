@@ -1445,6 +1445,15 @@ pub enum AppEvent {
         meeting_id: MeetingId,
         speaker_count: u32,
     },
+    /// The next chunk of the summary being generated for this meeting, in order.
+    /// The producer batches model tokens into chunks. Lossy (broadcast bus): the
+    /// webview shows the accumulated text only until `SummaryReady`, when the
+    /// persisted `summary.md` replaces it, or `SummaryUnavailable`, which
+    /// discards it.
+    SummaryToken {
+        meeting_id: MeetingId,
+        token: String,
+    },
     /// Summary generation finished; `summary.md` now exists for this meeting.
     SummaryReady { meeting_id: MeetingId },
     /// A post-stop AUTOMATIC summary has been scheduled for this meeting. Emitted
@@ -1455,10 +1464,11 @@ pub enum AppEvent {
     /// "Summarise" affordance. A terminal `SummaryReady` (a summary was written)
     /// or `SummaryUnavailable` (deferred / failed) clears the busy state.
     SummaryQueued { meeting_id: MeetingId },
-    /// A post-stop automatic summary will NOT produce a summary: it was deferred
-    /// (a new recording started and claimed the model) or it failed. The webview
-    /// clears the queued/busy state and falls back to the manual `Summarise`
-    /// action. Distinct from `SummaryReady`, which means `summary.md` now exists.
+    /// A summarise run will NOT produce a summary: it failed (user-triggered or
+    /// automatic), or a post-stop auto-summary was deferred (a new recording
+    /// started and claimed the model). The webview clears the queued/busy state
+    /// and any streamed text, and falls back to the manual `Summarise` action.
+    /// Distinct from `SummaryReady`, which means `summary.md` now exists.
     SummaryUnavailable { meeting_id: MeetingId },
     /// A stopped meeting finished finalising on disk (`transcript.json` +
     /// `metadata.json` written, `audio.opus` closed). The webview refreshes the
@@ -1471,11 +1481,13 @@ pub enum AppEvent {
     /// The webview refreshes the meeting list so the row moves into/out of
     /// the Deleted bucket without waiting for an unrelated refresh.
     MeetingDeletionChanged { meeting_id: MeetingId },
-    /// An offline re-transcribe finished rewriting `transcript.json`. The webview
-    /// re-reads the meeting's transcript (list excerpt + any open-meeting view),
-    /// mirroring `DiarizationComplete`. Emitted by both the user-triggered
-    /// re-transcribe and the background post-stop repair, so a repaired
-    /// transcript surfaces without a manual refresh even when diarization is off.
+    /// `transcript.json` was rewritten by an offline re-transcribe or replaced
+    /// by a copy received over sync. The webview re-reads the meeting's
+    /// transcript (list excerpt + any open-meeting view), mirroring
+    /// `DiarizationComplete`. Emitted by both the user-triggered re-transcribe
+    /// and the background post-stop repair, so a repaired transcript surfaces
+    /// without a manual refresh even when diarization is off, and by the desktop
+    /// reconcile of a received transcript.
     TranscriptReady { meeting_id: MeetingId },
     /// A long-running per-meeting operation made progress. The webview renders a
     /// per-meeting-row indicator: a determinate bar when `fraction` is `Some`

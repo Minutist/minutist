@@ -40,7 +40,9 @@
 //! the `auto-` prefix `iroh-blobs` mints for an un-named tag (see
 //! [`Self::import_path`] for why that path never runs here). [`BlobStore::open`]
 //! deletes any `auto-`-prefixed tag on load ([`reclaim_stray_auto_tags`]); the
-//! prefix match cannot remove a deterministic meeting tag.
+//! prefix match cannot remove a deterministic meeting tag. It also unpins the
+//! tags of any meeting whose folder is gone ([`reclaim_orphaned_meeting_tags`]),
+//! covering a deletion that never reached `delete_meeting_blobs`.
 //!
 //! # Transport
 //!
@@ -50,7 +52,7 @@
 //! ([`crate::media_proto`]); there is no blob discovery, since the peer's
 //! [`EndpointId`] plus the hash is all the downloader needs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -64,6 +66,7 @@ use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::store::GcConfig;
 use iroh_blobs::HashAndFormat;
 use minutist_common::{resolve_audio_path, HostRef, MeetingId, SUPPORTED_AUDIO_EXTS};
+use uuid::Uuid;
 
 use crate::timeouts::BLOB_DOWNLOAD_TIMEOUT;
 use crate::{Error, Result};
@@ -231,7 +234,8 @@ impl BlobStore {
     /// [`Self::delete_meeting_blobs`] or superseded by a re-tag actually reclaims
     /// its blob's bytes (see the module doc, "Retention (GC) and reclamation").
     /// Also reconciles away any stray `auto-`-prefixed tag left in the store
-    /// ([`reclaim_stray_auto_tags`]).
+    /// ([`reclaim_stray_auto_tags`]) and the tags of meetings no longer on disk
+    /// ([`reclaim_orphaned_meeting_tags`]).
     ///
     /// Creates the directory tree if absent. The meetings root is expected to be
     /// absolute (the app passes the XDG meetings root; tests pass a tempdir).
@@ -248,6 +252,7 @@ impl BlobStore {
             .await
             .map_err(|e| Error::Endpoint(format!("opening blob store at {path:?}: {e}")))?;
         reclaim_stray_auto_tags(&store).await?;
+        reclaim_orphaned_meeting_tags(&store, meetings_root).await?;
         Ok(Self {
             store,
             hash_memo: Arc::new(Mutex::new(HashMap::new())),
@@ -751,6 +756,47 @@ async fn reclaim_stray_auto_tags(store: &Store) -> Result<()> {
             target: "sync",
             removed,
             "reclaimed stray auto-named blob tags left by a pre-fix import"
+        );
+    }
+    Ok(())
+}
+
+/// Delete the `meeting/{id}/...` tags of every meeting whose folder is absent
+/// from `meetings_root`, called once from [`BlobStore::open`] before any import
+/// or download can be in flight. A tag whose name carries no meeting id is left
+/// alone.
+async fn reclaim_orphaned_meeting_tags(store: &Store, meetings_root: &Path) -> Result<()> {
+    let err = |e: &dyn std::fmt::Display| Error::Protocol(format!("reconciling blob tags: {e}"));
+    let mut tags = store
+        .tags()
+        .list_prefix("meeting/")
+        .await
+        .map_err(|e| err(&e))?;
+    let mut orphaned = BTreeSet::new();
+    while let Some(tag) = tags.next().await {
+        let tag = tag.map_err(|e| err(&e))?;
+        let id = std::str::from_utf8(tag.name.0.as_ref())
+            .ok()
+            .and_then(|name| name.split('/').nth(1))
+            .and_then(|id| Uuid::parse_str(id).ok());
+        if let Some(id) = id {
+            if !meetings_root.join(id.to_string()).is_dir() {
+                orphaned.insert(id);
+            }
+        }
+    }
+    for id in &orphaned {
+        store
+            .tags()
+            .delete_prefix(meeting_tag_prefix(MeetingId(*id)))
+            .await
+            .map_err(|e| err(&e))?;
+    }
+    if !orphaned.is_empty() {
+        tracing::info!(
+            target: "sync",
+            meetings = orphaned.len(),
+            "unpinned blobs of meetings no longer on disk"
         );
     }
     Ok(())
@@ -2060,5 +2106,31 @@ mod tests {
                 .is_some(),
             "the deterministic meeting tag must survive the reconciliation"
         );
+    }
+
+    /// Reopening the store unpins the tags of a meeting whose folder is gone and
+    /// keeps those of a meeting still on disk.
+    #[tokio::test]
+    async fn reclaim_orphaned_meeting_tags_unpins_only_absent_meetings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let store = BlobStore::open(root).await.expect("open store");
+        let held = MeetingId::new();
+        let gone = MeetingId::new();
+        std::fs::create_dir(root.join(held.0.to_string())).expect("mk folder");
+        for id in [held, gone] {
+            store
+                .tag(&audio_tag(id), Hash::from([0x33u8; 32]))
+                .await
+                .expect("seed tag");
+        }
+
+        reclaim_orphaned_meeting_tags(&store.store, root)
+            .await
+            .expect("reconcile");
+
+        let tags = store.store.tags();
+        assert!(tags.get(audio_tag(held)).await.expect("get").is_some());
+        assert!(tags.get(audio_tag(gone)).await.expect("get").is_none());
     }
 }

@@ -1541,6 +1541,16 @@ impl SyncEngine {
     /// skippable separate round. [`Self::discover_all`] drives it standalone as the
     /// hub's periodic recovery sweep.
     pub async fn discover_with(&self, peer: impl Into<EndpointAddr>) -> Result<Vec<MeetingId>> {
+        let theirs = self.discover_entries(peer.into()).await?;
+        Ok(theirs.into_iter().map(|e| e.meeting_id).collect())
+    }
+
+    /// [`Self::discover_with`], returning the peer's whole entries for a caller
+    /// that needs their states as well as their ids.
+    async fn discover_entries(
+        &self,
+        peer: EndpointAddr,
+    ) -> Result<Vec<discovery_proto::DiscoveryEntry>> {
         let conn = self.dial(peer).await?;
         let peer_id = conn.remote_id();
         let result =
@@ -1551,13 +1561,14 @@ impl SyncEngine {
             Err(_) => self.record_exchange_failure(peer_id),
         }
         let theirs = result?;
-        let ids = theirs.iter().map(|e| e.meeting_id).collect();
-        for entry in theirs {
-            let _ =
-                self.lifecycle_events
-                    .send((entry.meeting_id, entry.processing, entry.deletion));
+        for entry in &theirs {
+            let _ = self.lifecycle_events.send((
+                entry.meeting_id,
+                entry.processing.clone(),
+                entry.deletion.clone(),
+            ));
         }
-        Ok(ids)
+        Ok(theirs)
     }
 
     /// The known peers this sweep should dial: every registered id except those in
@@ -1637,7 +1648,9 @@ impl SyncEngine {
         peer_id: &str,
         is_purged: &impl Fn(MeetingId) -> bool,
     ) -> Result<usize> {
-        let theirs = self.discover_with_peer(peer_id).await?;
+        let theirs = self
+            .discover_entries(self.peer_relay_addr(peer_id)?)
+            .await?;
         let mine = discovery_proto::list_meeting_ids(&self.meetings_root);
         let discovered = theirs.len();
         let mut adopted = 0usize;
@@ -1645,7 +1658,8 @@ impl SyncEngine {
         let mut skipped_complete = 0usize;
         let mut skipped_purged = 0usize;
         let mut abandoned = 0usize;
-        for (i, meeting_id) in theirs.into_iter().enumerate() {
+        for (i, entry) in theirs.into_iter().enumerate() {
+            let meeting_id = entry.meeting_id;
             // A cheap early exit over the invariant `dial` enforces: once the peer
             // is suppressed every remaining exchange would be refused in-memory
             // anyway, so stop instead of logging a warning per meeting.
@@ -1671,6 +1685,11 @@ impl SyncEngine {
                 skipped_purged += 1;
                 continue;
             }
+            let metadata_path = self
+                .meetings_root
+                .join(meeting_id.0.to_string())
+                .join("metadata.json");
+            let had_metadata = metadata_path.is_file();
             if let Err(e) = self.sync_notes_to_peer(peer_id, meeting_id).await {
                 tracing::warn!(target: "sync", peer = peer_id, meeting_id = %meeting_id.0, error = %e, "adopt: notes pull failed; skipping meeting");
                 continue;
@@ -1680,6 +1699,13 @@ impl SyncEngine {
             }
             if let Err(e) = self.sync_artifacts_to_peer(peer_id, meeting_id).await {
                 tracing::warn!(target: "sync", peer = peer_id, meeting_id = %meeting_id.0, error = %e, "adopt: artifacts pull failed");
+            }
+            // The discovery above emitted this state before there was a
+            // `metadata.json` to apply it to; emit it again now there is one.
+            if !had_metadata && metadata_path.is_file() {
+                let _ = self
+                    .lifecycle_events
+                    .send((meeting_id, entry.processing, entry.deletion));
             }
             // Count genuinely-new adoptions separately from re-completions of a
             // held-but-incomplete meeting, so the return stays "meetings newly

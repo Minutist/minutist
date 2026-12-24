@@ -121,6 +121,15 @@ async fn pull_missing(
             )
             .await?;
     }
+    // The export above creates the folder but no `metadata.json`. Seed the
+    // arrival placeholder so a meeting this device received as media alone (a
+    // recording with no notes, from a peer that publishes no metadata for it)
+    // is listed and accepts the lifecycle Discovery carries. A meeting with no
+    // content has no folder and gets none.
+    if ex.root.join(meeting_id.0.to_string()).is_dir() {
+        notes_crdt::MeetingFolder::ensure(ex.root, meeting_id)
+            .map_err(|e| Error::Protocol(format!("ensuring media meeting folder: {e}")))?;
+    }
     Ok(())
 }
 

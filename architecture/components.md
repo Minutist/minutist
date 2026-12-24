@@ -726,6 +726,14 @@ desktop installs `ipc_bridge::reconcile_received_transcript`, which clears the
 translations and emits `TranscriptReady`; the hub and the phone hold no
 translations and install none.
 
+**Adopted-meeting metadata:** `metadata.json` itself never crosses the wire.
+Its descriptive fields travel in the `notes.ydoc` meta map, so before a notes
+exchange a finished recording with neither `notes.ydoc` nor `notes.json` gets a
+`notes.ydoc` seeded from its `metadata.json`. A media pull that leaves a meeting
+folder without `metadata.json` (a peer that published none) seeds the arrival
+placeholder. `adopt_from_peer` emits the lifecycle again once the file it applies
+to exists.
+
 **Device pairing:** two additive mechanisms feed the one `PeerDirectory`.
 `sync::account` defines an `AccountEndpointSource` trait the consumer
 implements (the account-service HTTP fetcher bound to the device's

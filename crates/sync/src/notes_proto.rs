@@ -20,6 +20,10 @@
 //! yrs merge is commutative and idempotent, so the exchange is order-independent
 //! and re-running it is a no-op once both sides have converged.
 //!
+//! The same doc's meta map is the only transport for a meeting's descriptive
+//! metadata, so a finished recording with no notes gets a `notes.ydoc` seeded
+//! from its `metadata.json` before its state is read.
+//!
 //! # Wire protocol
 //!
 //! One reconciliation runs over a single bidirectional QUIC stream, driven by
@@ -142,6 +146,7 @@ impl StreamKind {
 /// update derived from a fresh `yrs` doc stands in so the state-vector / diff
 /// math has a valid operand on both sides.
 fn local_v1_state(root: &Path, meeting_id: MeetingId) -> Result<Vec<u8>> {
+    seed_metadata_ydoc(root, meeting_id)?;
     match NotesStore::read_ydoc_state(root, meeting_id) {
         Ok(Some(state)) => Ok(state),
         Ok(None) => Ok(empty_v1_state()),
@@ -149,6 +154,34 @@ fn local_v1_state(root: &Path, meeting_id: MeetingId) -> Result<Vec<u8>> {
             "reading local notes.ydoc state: {e}"
         ))),
     }
+}
+
+/// Give a finished recording that has no notes a `notes.ydoc` carrying its
+/// descriptive metadata, so the notes exchange transports that metadata to a
+/// peer (the doc's meta map is its only transport).
+///
+/// Only `metadata.json` that describes a real recording (`ended_at` or a
+/// duration) is published: the arrival placeholder of
+/// [`notes_crdt::MeetingFolder::ensure`] has neither, and its invented values must
+/// never enter the CRDT. A meeting with a `notes.json` is left to the
+/// `notes.json` migration.
+fn seed_metadata_ydoc(root: &Path, meeting_id: MeetingId) -> Result<()> {
+    let dir = root.join(meeting_id.0.to_string());
+    if dir.join("notes.ydoc").exists() || dir.join("notes.json").exists() {
+        return Ok(());
+    }
+    let Ok(meta) = notes_crdt::read_metadata(&dir) else {
+        return Ok(());
+    };
+    if meta.ended_at.is_none() && meta.duration_ms == 0 {
+        return Ok(());
+    }
+    notes_crdt::meta_crdt::edit_meta_ydoc(root, meeting_id, |doc| {
+        if !notes_crdt::meta_crdt::has_descriptive(doc) {
+            notes_crdt::meta_crdt::write_descriptive(doc, &meta);
+        }
+    })
+    .map_err(|e| Error::Protocol(format!("seeding notes.ydoc with metadata: {e}")))
 }
 
 /// The lib0-v1 whole-state update of an empty Yjs document: the operand for a
@@ -202,13 +235,13 @@ fn is_noop_update(diff: &[u8]) -> Result<bool> {
 /// folder, so without the guard any peer still holding a purged meeting's
 /// notes resurrects it as a placeholder on the next sync (issue 0063). Both
 /// the initiator and the responder side funnel through here.
-fn apply_inbound(
+async fn apply_inbound(
     root: &Path,
     meeting_id: MeetingId,
-    diff: &[u8],
+    diff: Vec<u8>,
     purge: &dyn PurgeGuard,
 ) -> Result<()> {
-    if is_noop_update(diff)? {
+    if is_noop_update(&diff)? {
         return Ok(());
     }
     if purge.is_purged(meeting_id) {
@@ -219,6 +252,16 @@ fn apply_inbound(
         );
         return Ok(());
     }
+    // Off the async executor: the read-modify-write is synchronous `std::fs` and
+    // waits on the per-meeting notes lock, which an editor autosave may hold.
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || merge_into_notes(&root, meeting_id, &diff))
+        .await
+        .map_err(|e| Error::Protocol(format!("notes apply task failed: {e}")))?
+}
+
+/// The blocking half of [`apply_inbound`].
+fn merge_into_notes(root: &Path, meeting_id: MeetingId, diff: &[u8]) -> Result<()> {
     notes_crdt::MeetingFolder::ensure(root, meeting_id)
         .map_err(|e| Error::Protocol(format!("ensuring inbound meeting folder: {e}")))?;
     let notes_md = match NotesStore::load(root, meeting_id) {
@@ -303,7 +346,7 @@ pub(crate) async fn initiate_notes_sync(
 
     // Read the diff we are missing and merge it last (initiator is last reader).
     let diff_for_us = framer.read(&mut recv).await?;
-    apply_inbound(root, meeting_id, &diff_for_us, purge)?;
+    apply_inbound(root, meeting_id, diff_for_us, purge).await?;
     Ok(())
 }
 
@@ -361,7 +404,7 @@ pub(crate) async fn respond_notes_sync(
 
     // Apply the initiator's diff (we converge), then send the diff it is missing.
     let diff_for_us = framer.read(recv).await?;
-    apply_inbound(root, meeting_id, &diff_for_us, purge)?;
+    apply_inbound(root, meeting_id, diff_for_us, purge).await?;
 
     let diff_for_init = diff_against(&local_state, &init_sv)?;
     framer.write(send, &diff_for_init).await?;
@@ -392,6 +435,17 @@ pub(crate) async fn respond_notes_sync(
 mod tests {
     use super::*;
     use yrs::updates::decoder::Decode;
+
+    #[test]
+    fn arrival_placeholder_is_never_published_into_the_ydoc() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let id = MeetingId::new();
+        let folder = notes_crdt::MeetingFolder::ensure(tmp.path(), id).expect("ensure");
+
+        local_v1_state(tmp.path(), id).expect("state");
+
+        assert!(!folder.join("notes.ydoc").exists());
+    }
 
     #[test]
     fn stream_kind_tags_are_the_wire_contract() {

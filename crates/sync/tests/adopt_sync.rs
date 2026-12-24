@@ -186,3 +186,95 @@ async fn adopt_never_resurrects_a_locally_purged_meeting() {
     a.shutdown().await.expect("shutdown a");
     b.shutdown().await.expect("shutdown b");
 }
+
+/// Adopting a recording that has no notes brings its `metadata.json` too, and
+/// emits the lifecycle once there is a file to apply it to. A source that holds
+/// no metadata for its audio still leaves the replica an arrival placeholder.
+#[tokio::test]
+async fn adopt_materialises_metadata_for_audio_only_meetings() {
+    let (_relay_map, relay_url, _relay_guard) = iroh::test_utils::run_relay_server()
+        .await
+        .expect("spawn local test relay");
+    let relay_url = relay_url.to_string();
+    let relay: RelayUrl = relay_url.parse().expect("relay url parses");
+
+    let dir_a = tempfile::TempDir::new().expect("tempdir a");
+    let dir_b = tempfile::TempDir::new().expect("tempdir b");
+    let id_a = DeviceIdentity::load_or_generate(dir_a.path()).expect("identity a");
+    let id_b = DeviceIdentity::load_or_generate(dir_b.path()).expect("identity b");
+
+    let cfg = |dir: &Path| SyncConfig {
+        app_data_dir: dir.to_path_buf(),
+        relay_url: relay_url.clone(),
+        relay_auth_token: None,
+        meetings_root: dir.to_path_buf(),
+        backoff_policy: Default::default(),
+        relay_ips: Vec::new(),
+    };
+    let a = SyncEngine::start_insecure(
+        cfg(dir_a.path()),
+        id_a,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine A binds");
+    let b = SyncEngine::start_insecure(
+        cfg(dir_b.path()),
+        id_b,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine B binds");
+
+    a.add_peer(EndpointAddr::new(b.endpoint_id()).with_relay_url(relay.clone()));
+    b.add_peer(EndpointAddr::new(a.endpoint_id()).with_relay_url(relay.clone()));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // A recording with metadata and audio, never noted.
+    let recorded = MeetingId(Uuid::new_v4());
+    let folder = MeetingFolder::ensure(dir_a.path(), recorded).expect("ensure");
+    let mut meta = notes_crdt::read_metadata(&folder).expect("read metadata");
+    meta.title = "Audio only".to_string();
+    meta.started_at = "2026-08-01T09:00:00Z".to_string();
+    meta.ended_at = Some("2026-08-01T09:30:00Z".to_string());
+    meta.duration_ms = 1_800_000;
+    notes_crdt::write_metadata(&folder, &meta).expect("write metadata");
+    std::fs::write(folder.join("audio.opus"), b"recorded-audio").expect("write audio");
+
+    // Audio with no metadata.json at all.
+    let bare = MeetingId(Uuid::new_v4());
+    let bare_folder = dir_a.path().join(bare.0.to_string());
+    std::fs::create_dir(&bare_folder).expect("mk folder");
+    std::fs::write(bare_folder.join("audio.opus"), b"bare-audio").expect("write audio");
+
+    let mut lifecycle = b.subscribe_lifecycle_events();
+    let adopted = tokio::time::timeout(
+        Duration::from_secs(30),
+        b.adopt_from_peer(&a.endpoint_id().to_string(), &|_: MeetingId| false),
+    )
+    .await
+    .expect("adopt timed out")
+    .expect("adopt failed");
+    assert_eq!(adopted, 2);
+
+    let got = notes_crdt::read_metadata(&dir_b.path().join(recorded.0.to_string()))
+        .expect("B has the recording's metadata");
+    assert_eq!(got.title, "Audio only");
+    assert_eq!(got.started_at, "2026-08-01T09:00:00Z");
+    assert_eq!(got.duration_ms, 1_800_000);
+
+    let placeholder = notes_crdt::read_metadata(&dir_b.path().join(bare.0.to_string()))
+        .expect("B has a placeholder for the bare audio");
+    assert_eq!(placeholder.duration_ms, 0);
+
+    let mut emitted = 0;
+    while let Ok((id, _, _)) = lifecycle.try_recv() {
+        emitted += usize::from(id == recorded);
+    }
+    assert_eq!(emitted, 2, "once at discovery, once after the files landed");
+
+    a.shutdown().await.expect("shutdown a");
+    b.shutdown().await.expect("shutdown b");
+}

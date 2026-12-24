@@ -83,7 +83,8 @@
 //!   A held meeting is skipped only when fully materialised (`notes.ydoc` +
 //!   `metadata.json` + `audio.opus`), so a half-synced meeting is re-attempted
 //!   rather than stranded on folder existence and a sweep self-heals across
-//!   restarts.
+//!   restarts. A recording with no notes still carries its metadata across: see
+//!   [`notes_proto`].
 //!
 //! [`SyncEngine::subscribe_peer_events`] and
 //! [`SyncEngine::subscribe_lifecycle_events`] are bounded broadcast channels a

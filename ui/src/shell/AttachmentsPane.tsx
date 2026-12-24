@@ -20,6 +20,7 @@ import { useAttachmentsStore } from "../state/attachments";
 import { MAX_ATTACHMENT_BYTES } from "../ipc/attachments";
 import type { AttachmentEntry, MeetingId } from "../ipc/bindings";
 import { formatBytes } from "../lib/format";
+import { typeLabel } from "../editor/attachment-ref";
 import "./AttachmentsPane.css";
 
 /**
@@ -264,7 +265,7 @@ function AttachmentRow({ entry, onOpen, onRemove }: AttachmentRowProps) {
     <li className="attachments-pane__row">
       <div className="attachments-pane__row-main">
         <span className="attachments-pane__ext" aria-hidden="true">
-          {entry.ext}
+          {typeLabel(entry.original_filename, entry.ext)}
         </span>
         <div className="attachments-pane__row-text">
           <span className="attachments-pane__name" title={entry.original_filename}>

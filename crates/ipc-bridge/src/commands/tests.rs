@@ -144,7 +144,8 @@ fn register_attachment_stores_bytes_once_and_serves_them_to_the_notes_node() {
     let second = register_attachment(root, meeting_id, &bytes, "zip", "b.zip".to_string())
         .expect("second add");
 
-    assert_eq!(first.ext, "zip");
+    assert_eq!(first.ext, "bin");
+    assert_eq!(first.original_filename, "a.ZIP");
     assert_eq!(first.byte_len, bytes.len() as u64);
     assert!(matches!(first.conversion, ConversionState::Pending));
     assert_eq!(
@@ -157,14 +158,38 @@ fn register_attachment_stores_bytes_once_and_serves_them_to_the_notes_node() {
         std::fs::read_dir(MeetingFolder::open(root, meeting_id).attachments_dir())
             .expect("read attachments dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".zip"))
+            .filter(|name| name.ends_with(".bin"))
             .collect();
-    assert_eq!(originals, vec![format!("{}.zip", first.hash)]);
+    assert_eq!(originals, vec![format!("{}.bin", first.hash)]);
 
     // The `<hash>.<ext>` ref the notes node carries resolves to the bytes.
     let path = format!("/{}%2F{}.{}", meeting_id.0, second.hash, second.ext);
     let served = crate::resolve_attachment_asset(root, &path).expect("resolve");
     assert_eq!(served.bytes, bytes);
+}
+
+#[test]
+fn register_attachment_never_stores_a_launchable_extension() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path();
+    let meeting_id = MeetingId::new();
+    MeetingFolder::create(root, meeting_id).expect("folder");
+
+    let exe = register_attachment(root, meeting_id, b"MZ", "exe", "setup.exe".to_string())
+        .expect("add exe");
+    let pdf = register_attachment(root, meeting_id, b"%PDF", "PDF", "a.PDF".to_string())
+        .expect("add pdf");
+
+    assert_eq!(exe.ext, "bin");
+    assert_eq!(exe.original_filename, "setup.exe");
+    assert_eq!(pdf.ext, "pdf");
+    assert_eq!(
+        persistence::read_manifest(root, meeting_id).expect("manifest"),
+        vec![exe.clone(), pdf],
+    );
+    let dir = MeetingFolder::open(root, meeting_id).attachments_dir();
+    assert!(dir.join(format!("{}.bin", exe.hash)).is_file());
+    assert!(!dir.join(format!("{}.exe", exe.hash)).exists());
 }
 
 #[test]

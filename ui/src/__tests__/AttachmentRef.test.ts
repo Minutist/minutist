@@ -335,6 +335,22 @@ describe("AttachmentRef node view", () => {
     );
   });
 
+  it("badges a file stored as .bin with its original extension", () => {
+    editor.commands.insertContent({
+      type: "attachmentRef",
+      attrs: {
+        attachmentId: "att-11",
+        filename: "abc123.bin",
+        originalFilename: "setup.EXE",
+        ext: "bin",
+        byteLen: 100,
+      },
+    });
+    expect(
+      editor.view.dom.querySelector(".attachment-ref__icon")?.textContent,
+    ).toBe("EXE");
+  });
+
   it("clicking a file card's expand affordance calls onOpenAttachment with the attachment id", () => {
     const onOpenAttachment = vi.fn();
     const withCallback = makeEditor(onOpenAttachment);

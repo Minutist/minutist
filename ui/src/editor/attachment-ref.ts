@@ -101,6 +101,16 @@ export function isImageExt(ext: string): boolean {
 }
 
 /**
+ * The file type to show for an attachment: the original name's extension,
+ * since the stored `ext` is `bin` for types the app will not open. Falls back
+ * to `ext` for a name without one.
+ */
+export function typeLabel(originalFilename: string, ext: string): string {
+  const match = /\.([a-z0-9]{1,16})$/i.exec(originalFilename);
+  return match ? match[1]!.toLowerCase() : ext;
+}
+
+/**
  * Show a full-size lightbox overlay for `src`. Dismissed by a click anywhere
  * on the overlay or the Escape key. A minimal in-app implementation — no
  * dependency beyond the DOM — since this is the only place in the editor that
@@ -146,7 +156,8 @@ function buildCard(attrs: AttachmentRefAttrs, detail: string): HTMLDivElement {
   const icon = document.createElement("span");
   icon.className = "attachment-ref__icon";
   icon.setAttribute("aria-hidden", "true");
-  icon.textContent = attrs.ext ? attrs.ext.toUpperCase() : "FILE";
+  const type = typeLabel(attrs.originalFilename, attrs.ext);
+  icon.textContent = type ? type.toUpperCase() : "FILE";
 
   const text = document.createElement("div");
   text.className = "attachment-ref__text";

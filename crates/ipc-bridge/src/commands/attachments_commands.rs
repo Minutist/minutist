@@ -17,9 +17,8 @@ const MAX_ATTACHMENT_EXT_LEN: usize = 16;
 ///
 /// Strips a single leading dot and lower-cases. Any file type can be attached,
 /// so the only constraint is shape: 1 to 16 ASCII alphanumerics, because the
-/// extension becomes part of the on-disk `<hash>.<ext>` name. Anything else is
-/// `AppError::InvalidInput`. A type `doc_convert` cannot read is stored all the
-/// same and its conversion ends `Failed`.
+/// extension can become part of the on-disk `<hash>.<ext>` name. Anything else
+/// is `AppError::InvalidInput`.
 pub(crate) fn normalise_attachment_ext(ext: &str) -> Result<String, AppError> {
     let trimmed = ext.trim();
     let cleaned = trimmed
@@ -75,7 +74,10 @@ pub(crate) fn check_attachment_limits(
 /// blocking body of [`add_attachment`].
 ///
 /// The bytes are content-addressed (`attachments/<hash>.<ext>`), so adding the
-/// same file again stores no second copy.
+/// same file again stores no second copy. A type [`opens_in_default_app`]
+/// rejects is stored as `<hash>.bin` and its conversion ends `Failed`; the real
+/// name stays in `original_filename`. v1.9.3 opens a stored original without
+/// checking its type, so no launchable extension may reach disk or the manifest.
 pub(crate) fn register_attachment(
     meetings_dir: &std::path::Path,
     meeting_id: MeetingId,
@@ -83,7 +85,10 @@ pub(crate) fn register_attachment(
     ext: &str,
     original_filename: String,
 ) -> Result<AttachmentEntry, AppError> {
-    let ext = normalise_attachment_ext(ext)?;
+    let mut ext = normalise_attachment_ext(ext)?;
+    if !opens_in_default_app(&ext) {
+        ext = "bin".to_string();
+    }
     check_attachment_limits(&original_filename, bytes.len())?;
     let hash = persistence::save_attachment_original(meetings_dir, meeting_id, bytes, &ext)?;
     let entry = AttachmentEntry {

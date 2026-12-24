@@ -113,3 +113,13 @@ persistence = { path = "../crates/persistence" }
 # Same test-only rationale as `persistence` above: `sync.rs`'s tests read
 # `NotesStore` / `MeetingFolder` / `ydoc` directly from the leaf.
 notes-crdt = { path = "../crates/notes-crdt" }
+# Gated real-model producer-gate E2E in `sync.rs`'s test module (the phone-
+# recording election chain). Test-only feature activations / edges, mirroring
+# how `ipc-bridge`'s own dev-dependencies enable `orchestrator`'s `test-source`
+# seam and `sync`'s relay-less `test-support` engine path: none of these is a
+# production edge for app-main, and none widens a public API.
+orchestrator = { path = "../crates/orchestrator", features = ["test-source"] }
+summariser = { path = "../crates/summariser" }
+sync = { path = "../crates/sync", features = ["test-support"] }
+# `sync/test-support` compiles the test-relay TLS path, which needs this.
+iroh = { version = "=1.0.3", features = ["test-utils"] }

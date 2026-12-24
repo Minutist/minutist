@@ -852,6 +852,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use minutist_common::AsrModelSelection;
     use minutist_common::MeetingId;
     use notes_crdt::{MeetingFolder, NotesStore};
     use persistence::save_note_asset;
@@ -1453,5 +1454,321 @@ mod tests {
             !snapshot_b.pending.iter().any(|p| p.peer_id == peer_a),
             "A must no longer be pending on B after refuse_enrolment"
         );
+    }
+
+    /// The full producer-gate chain with REAL inference: a phone recording
+    /// lands in this host's meetings root as `PendingProcessing`, and
+    /// `election::run_election_loop` — driven by the
+    /// real [`DesktopElectionDriver`] over a real bound engine and a real
+    /// orchestrator — claims it, runs `Orchestrator::reprocess` (ASR +
+    /// diarization), then `ipc_bridge::run_held_summarise`, then
+    /// `push_artifacts`, and finishes at `Processed` on this host.
+    ///
+    /// GATED like `reprocess_then_held_summary_stamps_both_model_ids`: it
+    /// skips (with an `eprintln!`) unless `MINUTIST_TC_COHERE_NANO_PATH` and
+    /// `MINUTIST_TEST_MODELS` are set, so a plain `cargo test` never loads a
+    /// model. It never touches the user's real app data: every directory is a
+    /// fresh `TempDir`.
+    ///
+    /// The engine is built through the relay-less `test-support` path
+    /// (`SyncEngine::start_direct`), the same construction the phone-style
+    /// `crates/sync/tests/{artifacts_sync,blobs_size_cap}.rs` use, so the
+    /// election loop exercises the real driver + loop without a relay.
+    ///
+    /// ```sh
+    /// MINUTIST_TC_COHERE_NANO_PATH=<nano.gguf> \
+    /// MINUTIST_TEST_MODELS=<installed model root> \
+    ///   cargo test -p minutist --bin minutist election_e2e -- --ignored --nocapture
+    /// ```
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires MINUTIST_TC_COHERE_NANO_PATH and MINUTIST_TEST_MODELS with Gemma and diarization weights"]
+    async fn election_e2e_phone_recording_reaches_processed() {
+        use minutist_common::{model_for_purpose, ModelPurpose};
+
+        let nano_path =
+            PathBuf::from(std::env::var_os("MINUTIST_TC_COHERE_NANO_PATH").expect("Nano weights"));
+        let installed =
+            PathBuf::from(std::env::var_os("MINUTIST_TEST_MODELS").expect("installed model root"));
+
+        // --- isolated temporary storage: never the real app-data root --------
+        let tempdir = tempfile::TempDir::new().expect("tempdir");
+        let meetings_dir = tempdir.path().join("meetings");
+        std::fs::create_dir_all(&meetings_dir).expect("create meetings dir");
+        let app_data = tempdir.path().join("app-data");
+        std::fs::create_dir_all(&app_data).expect("create app-data dir");
+
+        // Seed the meeting the way a capture device leaves it: a finalised
+        // recording marked `PendingProcessing`, with the audio gate satisfied.
+        // The phone's M4A form would be ideal, but the only public M4A fixture
+        // (`crates/persistence/tests/fixtures/aac_sine_440hz_2s.m4a`) is a 2 s
+        // sine tone, not speech: ASR over it would not reliably produce the
+        // non-empty, word-timed transcript this test asserts, and no workspace
+        // helper encodes AAC in-process (persistence owns an Opus encoder but
+        // no AAC one). Per the assignment's fallback this uses the LibriSpeech
+        // `audio.opus` that `build_meeting` writes. The election audio gate is
+        // extension-agnostic (`resolve_audio_path` covers `audio.opus` and
+        // `audio.m4a`; the m4a admission is unit-tested in `crates/election`'s
+        // `scan_candidates_admits_a_phone_recording_synced_as_m4a`).
+        let samples = orchestrator::test_support::load_fixture_wav();
+        let meeting_id = orchestrator::test_support::build_meeting(
+            &meetings_dir,
+            "phone recording",
+            &samples,
+            &[],
+            &[],
+        );
+        let meeting_dir = meetings_dir.join(meeting_id.0.to_string());
+        persistence::meeting_ops::apply_processing_lifecycle(
+            &meetings_dir,
+            meeting_id,
+            minutist_common::ProcessingLifecycle::PendingProcessing,
+        )
+        .await
+        .expect("seed PendingProcessing");
+
+        // --- settings: force Cohere Nano, enable diarization -----------------
+        let settings = connector_enabled_settings(&app_data).await;
+        settings
+            .update(|s| {
+                s.asr_model_selection = AsrModelSelection::CohereNano;
+                s.diarization_enabled = true;
+                s.auto_summarise_on_stop = true;
+            })
+            .await
+            .expect("update settings");
+
+        // --- model registry: temporary cache with real files -----------------
+        let model_cache = tempdir.path().join("models");
+        let nano_entry = model_for_purpose(ModelPurpose::CohereNano);
+        let llm_entry = model_for_purpose(ModelPurpose::DefaultLlm);
+        let seg_entry = model_for_purpose(ModelPurpose::DiarizeSegmentation);
+        let emb_entry = model_for_purpose(ModelPurpose::DiarizeEmbedding);
+        for (kind, entry) in [
+            ("asr", nano_entry),
+            ("llm", llm_entry),
+            ("diarize", seg_entry),
+            ("diarize", emb_entry),
+        ] {
+            let relative = PathBuf::from(kind).join(&entry.id.0);
+            let dir = model_cache.join(&relative);
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in &entry.files {
+                let src = if entry.id == nano_entry.id {
+                    nano_path.clone()
+                } else {
+                    installed.join(&relative).join(&file.filename)
+                };
+                link_or_copy(
+                    &src.canonicalize().expect("installed model file"),
+                    &dir.join(&file.filename),
+                );
+            }
+        }
+
+        let (event_tx, _event_rx) =
+            tokio::sync::broadcast::channel::<minutist_common::AppEvent>(64);
+        let registry = std::sync::Arc::new(
+            model_registry::ModelRegistry::new(
+                model_cache,
+                vec![
+                    nano_entry.clone(),
+                    llm_entry.clone(),
+                    seg_entry.clone(),
+                    emb_entry.clone(),
+                ],
+                event_tx.clone(),
+            )
+            .expect("ModelRegistry"),
+        );
+
+        let orchestrator = std::sync::Arc::new(orchestrator::Orchestrator::with_event_tx(
+            settings.clone(),
+            meetings_dir.clone(),
+            std::sync::Arc::clone(&registry),
+            event_tx.clone(),
+        ));
+        let index = std::sync::Arc::new(
+            persistence::MeetingIndex::open(":memory:")
+                .await
+                .expect("MeetingIndex"),
+        );
+
+        let summariser_cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+        let embedder_cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+        let chat_handles = ipc_bridge::ChatHandles {
+            orchestrator: std::sync::Arc::clone(&orchestrator),
+            index: std::sync::Arc::clone(&index),
+            meetings_dir: meetings_dir.clone(),
+            event_tx: event_tx.clone(),
+            settings: settings.clone(),
+            summariser: std::sync::Arc::clone(&summariser_cell),
+            embedder: embedder_cell,
+        };
+
+        // --- the real engine + the real desktop driver -----------------------
+        // Relay-less direct bind (test-support), the phone-style construction the
+        // engine-level integration tests use, so the loop runs without a relay.
+        let identity = sync::DeviceIdentity::load_or_generate(&app_data).expect("device identity");
+        let engine = std::sync::Arc::new(
+            sync::SyncEngine::start_direct(identity, None, meetings_dir.clone())
+                .await
+                .expect("start_direct"),
+        );
+        let driver: std::sync::Arc<dyn election::ElectionDriver> =
+            std::sync::Arc::new(DesktopElectionDriver {
+                engine: std::sync::Arc::clone(&engine),
+                chat_handles,
+                host: minutist_common::HostRef(engine.endpoint_id().to_string()),
+            });
+
+        // A held summariser capped at max_tokens 32 on CPU, exactly as the
+        // ipc-bridge gated test builds it, so the driver's post-reprocess
+        // summarise pass runs through the real GGUF without a long decode.
+        let dir = orchestrator.ensure_model_path(&llm_entry.id).await.unwrap();
+        let held = summariser::LlamaSummariser::open(
+            llm_entry.weights_path(&dir).unwrap(),
+            summariser::SummariserConfig {
+                max_tokens: 32,
+                n_ctx: 4096,
+                n_gpu_layers: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // The driver's post-reprocess summarise pass resolves the held
+        // summariser through this same cell, so seeding it here is what makes
+        // `run_held_summarise` run over the real GGUF (no reload, no download).
+        assert!(summariser_cell.set(std::sync::Arc::new(held)).is_ok());
+
+        // Short intervals: the loop polls quickly so the claim lands without a
+        // 60 s wait; a long lease/renew so the renewer never ticks mid-process.
+        let config = election::ElectionConfig {
+            poll: Duration::from_millis(50),
+            lease: Duration::from_secs(1800),
+            renew: Duration::from_secs(3600),
+        };
+        let loop_handle = tokio::spawn(election::run_election_loop(
+            config,
+            std::sync::Arc::clone(&driver),
+            meetings_dir.clone(),
+            election::Capability::Eligible,
+        ));
+
+        // Wait (bounded) for the meeting to reach `Processed` by this host. Real
+        // ASR + diarization + a held-summary decode on CPU, so this is generous.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let mut processed = false;
+        let mut processed_by = minutist_common::HostRef(String::new());
+        while tokio::time::Instant::now() < deadline {
+            if let Some(minutist_common::ProcessingLifecycle::Processed {
+                processed_by: host,
+                ..
+            }) = persistence::read_metadata(&meeting_dir)
+                .ok()
+                .map(|m| m.processing)
+            {
+                processed_by = host;
+                processed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        loop_handle.abort();
+        assert!(
+            processed,
+            "the PendingProcessing phone meeting must reach Processed within the budget"
+        );
+        assert_eq!(
+            processed_by,
+            minutist_common::HostRef(engine.endpoint_id().to_string()),
+            "Processed must be stamped by this host"
+        );
+
+        // --- transcript: non-empty, Cohere Nano id + hash, native word timings -
+        let segments = persistence::read_transcript(&meeting_dir).expect("read transcript");
+        assert!(!segments.is_empty(), "the transcript must be non-empty");
+        assert!(
+            segments.iter().any(|s| !s.words.is_empty()),
+            "Cohere Nano must emit native word timings"
+        );
+        for (i, seg) in segments.iter().enumerate() {
+            for (j, word) in seg.words.iter().enumerate() {
+                assert!(
+                    word.end_ms >= word.start_ms,
+                    "segment[{i}].words[{j}] has end_ms < start_ms"
+                );
+            }
+        }
+
+        let meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
+        let asr_descriptor = meta.asr_model.as_ref().expect("asr_model stamped");
+        assert_eq!(asr_descriptor.name, nano_entry.id.0);
+        let nano_weights = &nano_entry.runtime.as_ref().unwrap().weights;
+        let nano_file = nano_entry
+            .files
+            .iter()
+            .find(|f| &f.filename == nano_weights)
+            .unwrap();
+        assert_eq!(asr_descriptor.version, nano_file.sha256);
+
+        // --- summary.md exists with the Gemma id + hash -----------------------
+        let summary = persistence::read_summary(&meeting_dir)
+            .expect("read summary")
+            .expect("summary.md must exist");
+        assert!(!summary.is_empty(), "summary.md must be non-empty");
+        let llm_descriptor = meta.llm_model.as_ref().expect("llm_model stamped");
+        assert_eq!(llm_descriptor.name, llm_entry.id.0);
+        let llm_weights = &llm_entry.runtime.as_ref().unwrap().weights;
+        let llm_file = llm_entry
+            .files
+            .iter()
+            .find(|f| &f.filename == llm_weights)
+            .unwrap();
+        assert_eq!(llm_descriptor.version, llm_file.sha256);
+
+        // --- both survive a title edit + reload --------------------------------
+        persistence::meeting_ops::update_metadata(&meetings_dir, meeting_id, |m| {
+            m.title = "phone recording edited".into();
+        })
+        .expect("edit metadata");
+        let meta2 = persistence::read_metadata(&meeting_dir).expect("read metadata after edit");
+        assert_eq!(meta2.title, "phone recording edited");
+        assert_eq!(
+            meta2
+                .asr_model
+                .as_ref()
+                .map(|d| (d.name.as_str(), d.version.as_str())),
+            meta.asr_model
+                .as_ref()
+                .map(|d| (d.name.as_str(), d.version.as_str()))
+        );
+        assert_eq!(
+            meta2
+                .llm_model
+                .as_ref()
+                .map(|d| (d.name.as_str(), d.version.as_str())),
+            meta.llm_model
+                .as_ref()
+                .map(|d| (d.name.as_str(), d.version.as_str()))
+        );
+    }
+
+    /// Make `dst` resolve to the same bytes as `src`, preferring zero-copy.
+    /// Mirrors the `ipc-bridge` gated test's helper (kept local so this module
+    /// stays self-contained).
+    fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            if std::os::unix::fs::symlink(src, dst).is_ok() {
+                return;
+            }
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(src, dst).is_ok() {
+                return;
+            }
+        }
+        std::fs::copy(src, dst).unwrap_or_else(|e| panic!("link/copy {src:?} -> {dst:?}: {e}"));
     }
 }

@@ -396,6 +396,42 @@ pub(crate) fn select_available_asr_engine(
     .find(|candidate| *candidate != engine && is_available(*candidate))
 }
 
+/// Pure offline resolution of which installed engine a flush may use.
+///
+/// Encapsulates the availability gate that `init_asr_backend` applies before
+/// constructing a backend: a `Rejected` route resolves to `None`; otherwise an
+/// installed, language-compatible engine is chosen (an Auto fallback when
+/// permitted) via `select_available_asr_engine`; an `Identify` route additionally
+/// requires Parakeet Ultra and VoxLingua107 to be installed. It performs no
+/// backend construction, so the resolution matrix can exercise the product's own
+/// decision instead of a re-implementation of it.
+pub(super) fn resolve_installed_engine(
+    model_registry: &ModelRegistry,
+    config: &ResolvedAsrConfig,
+) -> Option<AsrEngine> {
+    if config.route == AsrRoute::Rejected {
+        return None;
+    }
+
+    let is_available = |id: &ModelId| -> bool { local_weights_dir(model_registry, id).is_some() };
+    // A fallback candidate must also be able to transcribe the configured
+    // language: Auto + Japanese must never fall to v3, whose catalogue list is
+    // European-only. With no manual language every candidate stays eligible —
+    // language is detected at run time.
+    let language = config.language.as_deref();
+    let engine = select_available_asr_engine(config.engine, config.allow_fallback, |candidate| {
+        is_available(&engine_model(candidate).id)
+            && language.map_or(true, |code| supports(candidate, code))
+    })?;
+    if config.route == AsrRoute::Identify
+        && !(is_available(&engine_model(AsrEngine::ParakeetUltra).id)
+            && is_available(&lid_model().id))
+    {
+        return None;
+    }
+    Some(engine)
+}
+
 /// Lazily initialise the ASR backend selected at recording start.
 ///
 /// Model resolution is offline: a model counts only when the registry reports
@@ -408,46 +444,19 @@ pub(super) async fn init_asr_backend(
     if asr_config.route == AsrRoute::Rejected {
         return Ok(None);
     }
-
-    let is_available = |id: &ModelId| -> bool { local_weights_dir(model_registry, id).is_some() };
-    // A fallback candidate must also be able to transcribe the configured
-    // language: Auto + Japanese must never fall to v3, whose catalogue list is
-    // European-only. With no manual language every candidate stays eligible —
-    // language is detected at run time.
-    let language = asr_config.language.as_deref();
-    let engine = match select_available_asr_engine(
-        asr_config.engine,
-        asr_config.allow_fallback,
-        |candidate| {
-            is_available(&engine_model(candidate).id)
-                && language.map_or(true, |code| supports(candidate, code))
-        },
-    ) {
-        Some(engine) => engine,
-        None => {
-            let message = if asr_config.allow_fallback {
-                "no Auto ASR model available; skipping flush"
-            } else {
-                "selected ASR model not downloaded; skipping flush"
-            };
-            tracing::debug!(
-                target: "orchestrator",
-                model = engine_model(asr_config.engine).id.0.as_str(),
-                "{message}"
-            );
-            return Ok(None);
-        }
-    };
-    if asr_config.route == AsrRoute::Identify
-        && !(is_available(&engine_model(AsrEngine::ParakeetUltra).id)
-            && is_available(&lid_model().id))
-    {
+    let Some(engine) = resolve_installed_engine(model_registry, &asr_config) else {
+        let message = if asr_config.allow_fallback {
+            "no Auto ASR model available; skipping flush"
+        } else {
+            "selected ASR model not downloaded; skipping flush"
+        };
         tracing::debug!(
             target: "orchestrator",
-            "routed Auto needs Parakeet Ultra and VoxLingua107 downloaded; skipping flush"
+            model = engine_model(asr_config.engine).id.0.as_str(),
+            "{message}"
         );
         return Ok(None);
-    }
+    };
     if engine != asr_config.engine {
         tracing::warn!(
             target: "orchestrator",
@@ -527,7 +536,7 @@ fn lid_model() -> &'static minutist_common::ModelManifestEntry {
 
 /// Weights path for an installed model, read from the registry's local status.
 /// Returns `None` unless the model is `Available`; never downloads.
-fn local_weights_dir(
+pub(super) fn local_weights_dir(
     model_registry: &ModelRegistry,
     model_id: &ModelId,
 ) -> Option<std::path::PathBuf> {

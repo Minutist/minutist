@@ -1371,6 +1371,135 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 1h. on-disk ASR selection compatibility with v1.9.3 (JsonFileStore)
+    // -----------------------------------------------------------------------
+
+    /// The four `asr_model_selection` values v1.9.3 knows how to parse.
+    fn v193_wire_values() -> [&'static str; 4] {
+        ["auto", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"]
+    }
+
+    /// Every selection added after v1.9.3, each paired with the on-disk key
+    /// that must carry it and the legacy key's always-`auto` placeholder.
+    fn post_v193_selections() -> [(AsrModelSelection, &'static str); 5] {
+        [
+            (AsrModelSelection::ParakeetUltra, "parakeet_ultra"),
+            (AsrModelSelection::CohereNano, "cohere_nano"),
+            (AsrModelSelection::CohereFull, "cohere_full"),
+            (AsrModelSelection::RoutedNano, "routed_nano"),
+            (AsrModelSelection::RoutedFull, "routed_full"),
+        ]
+    }
+
+    /// Save through `JsonFileStore`, reload, and assert the raw file's
+    /// `asr_model_selection` is a v1.9.3 value while the selection survives.
+    #[test]
+    fn json_store_writes_v193_compatible_asr_selection_and_round_trips() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.store");
+        let store = crate::store::JsonFileStore::new(path.clone());
+
+        for (selection, expected_choice) in post_v193_selections() {
+            let mut settings = Settings::default();
+            settings.asr_model_selection = selection;
+            settings.transcription_language = "Japanese".to_string();
+            settings.output_language = "German".to_string();
+            store.save(&settings).expect("save settings");
+
+            let raw: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read store"))
+                    .expect("parse store JSON");
+            assert!(
+                v193_wire_values().contains(&raw["asr_model_selection"].as_str().unwrap()),
+                "on-disk asr_model_selection must be a v1.9.3 value, got {}",
+                raw["asr_model_selection"]
+            );
+            assert_eq!(
+                raw["asr_model_choice"].as_str(),
+                Some(expected_choice),
+                "the real choice must be stashed for {expected_choice}"
+            );
+            assert_eq!(raw["transcription_language"], "Japanese");
+            assert_eq!(raw["output_language"], "German");
+
+            let reloaded = store.load().expect("reload settings");
+            assert_eq!(reloaded.asr_model_selection, selection);
+            assert_eq!(reloaded.transcription_language, "Japanese");
+            assert_eq!(reloaded.output_language, "German");
+        }
+    }
+
+    /// A legacy-representable selection is written plainly and carries no
+    /// stash key, even if an earlier save left one behind.
+    #[test]
+    fn json_store_writes_legacy_representable_selection_without_a_stash_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.store");
+        let store = crate::store::JsonFileStore::new(path.clone());
+
+        for (wire, selection) in [
+            ("auto", AsrModelSelection::Auto),
+            ("parakeet_tdt_v3", AsrModelSelection::ParakeetTdtV3),
+            ("qwen_06b", AsrModelSelection::Qwen06B),
+            ("qwen_17b", AsrModelSelection::Qwen17B),
+        ] {
+            let mut settings = Settings::default();
+            settings.asr_model_selection = selection;
+            store.save(&settings).expect("save settings");
+
+            let raw: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read store"))
+                    .expect("parse store JSON");
+            assert_eq!(raw["asr_model_selection"].as_str(), Some(wire));
+            assert!(
+                raw.get("asr_model_choice").is_none(),
+                "a legacy-representable selection must omit the stash key, got {}",
+                raw["asr_model_choice"]
+            );
+
+            let reloaded = store.load().expect("reload settings");
+            assert_eq!(reloaded.asr_model_selection, selection);
+        }
+    }
+
+    /// A store written by v1.9.3 (no stash key) loads unchanged.
+    #[test]
+    fn json_store_loads_an_old_store_without_the_stash_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.store");
+        std::fs::write(
+            &path,
+            r#"{ "theme": "dark", "asr_model_selection": "qwen_17b" }"#,
+        )
+        .expect("write old store");
+        let store = crate::store::JsonFileStore::new(path);
+
+        let loaded = store.load().expect("load old store");
+        assert_eq!(loaded.asr_model_selection, AsrModelSelection::Qwen17B);
+        assert_eq!(loaded.theme, Theme::Dark);
+    }
+
+    /// Legacy wins: a non-`auto` legacy key overrides a stale stash key.
+    #[test]
+    fn json_store_legacy_selection_wins_over_a_stale_stash_key() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.store");
+        std::fs::write(
+            &path,
+            r#"{ "asr_model_selection": "parakeet_tdt_v3", "asr_model_choice": "cohere_nano" }"#,
+        )
+        .expect("write mixed store");
+        let store = crate::store::JsonFileStore::new(path);
+
+        let loaded = store.load().expect("load mixed store");
+        assert_eq!(
+            loaded.asr_model_selection,
+            AsrModelSelection::ParakeetTdtV3,
+            "a non-auto legacy key must not be resurrected from the stash"
+        );
+    }
+
     #[test]
     fn live_agent_system_prompt_migrates_legacy_digest_store() {
         // A store persisted before the U2 cutover carries the digest-maintenance

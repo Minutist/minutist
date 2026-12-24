@@ -365,6 +365,266 @@ fn routed_missing_models_resolve_offline_without_downloading() {
     }
 }
 
+/// Build a manifest entry for `purpose` whose declared files are tiny
+/// stand-ins, and stage them under the registry cache so the registry's
+/// size-based availability check reports `Available`. The bundled ids and
+/// purposes are reused; only the file sizes/sha values are replaced, which
+/// is all the offline availability path consults.
+fn stage_bundled_asr_model(
+    cache_root: &std::path::Path,
+    purpose: minutist_common::ModelPurpose,
+) -> minutist_common::ModelManifestEntry {
+    use minutist_common::{model_for_purpose, ModelFileEntry, ModelKind, ModelManifestEntry};
+    let bundled = model_for_purpose(purpose);
+    let runtime = bundled
+        .runtime
+        .clone()
+        .expect("bundled ASR entry declares a runtime");
+    let weights = runtime.weights.clone();
+    let entry = ModelManifestEntry {
+        id: bundled.id.clone(),
+        kind: ModelKind::Asr,
+        purpose: bundled.purpose,
+        runtime: Some(runtime),
+        languages: bundled.languages.clone(),
+        gpu_memory_bytes: None,
+        display_name: bundled.display_name.clone(),
+        files: vec![ModelFileEntry {
+            filename: weights,
+            url: "http://unused/stand-in".into(),
+            size: 1024,
+            sha256: "00".repeat(32),
+        }],
+        total_size_bytes: 1024,
+        license: bundled.license.clone(),
+    };
+    let model_dir = cache_root.join("asr").join(&entry.id.0);
+    std::fs::create_dir_all(&model_dir).expect("create model cache dir");
+    std::fs::write(model_dir.join(&entry.files[0].filename), vec![0u8; 1024])
+        .expect("stage stand-in model file");
+    entry
+}
+
+/// Offline ASR resolution matrix: installed-model set x saved selection x
+/// language, driven through the product's own `resolve_installed_engine` (the
+/// decision `init_asr_backend` gates on), so a product regression fails here.
+/// Asserts concrete expected outcomes per installed set, plus the invariants
+/// that only an installed, language-compatible model is chosen, a clear
+/// missing/unsupported error is returned otherwise, no language is substituted,
+/// and nothing requests a download. The older two-file Qwen layout (weights at
+/// a size the stand-in manifest does not declare, plus an mmproj file) must not
+/// be treated as installed.
+#[test]
+fn offline_asr_resolution_matrix() {
+    use minutist_common::{ModelPurpose, ModelStatusState};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Installed-model sets, each a list of purposes to stage.
+    let installed_sets: [(&str, &[ModelPurpose]); 4] = [
+        ("nothing", &[]),
+        ("v3 only", &[ModelPurpose::ParakeetTdtV3]),
+        ("single-file Qwen only", &[ModelPurpose::Qwen06b]),
+        ("older two-file Qwen only", &[ModelPurpose::Qwen06b]),
+    ];
+
+    let selections = [
+        AsrModelSelection::Auto,
+        AsrModelSelection::RoutedNano,
+        AsrModelSelection::CohereNano,
+        AsrModelSelection::Qwen06B,
+        AsrModelSelection::ParakeetTdtV3,
+    ];
+
+    let languages = ["", "Auto", "English", "Japanese", "Russian", "Hindi"];
+
+    for (set_name, purposes) in installed_sets {
+        // Fresh cache per set so staged files do not leak between sets.
+        let set_cache = tmp.path().join(format!("cache-{set_name}"));
+        std::fs::create_dir_all(&set_cache).expect("create set cache");
+        let mut manifest = Vec::new();
+        for purpose in purposes {
+            manifest.push(stage_bundled_asr_model(&set_cache, *purpose));
+        }
+
+        // The older two-file Qwen layout used the SAME weights filename plus
+        // an mmproj file and differed in size from the current single-file
+        // catalogue. Availability is size-based, so stage the weights at a size
+        // the stand-in manifest (1024) does not declare and add the mmproj file:
+        // the registry must report the model Missing, not Available.
+        if set_name == "older two-file Qwen only" {
+            let qwen_entry = minutist_common::model_for_purpose(ModelPurpose::Qwen06b);
+            let model_dir = set_cache.join("asr").join(&qwen_entry.id.0);
+            std::fs::create_dir_all(&model_dir).expect("create two-file dir");
+            // Remove the single-file weights staged above; replace with a
+            // weights+mmproj pair that does not match the declared file list.
+            for file in &qwen_entry.files {
+                let _ = std::fs::remove_file(model_dir.join(&file.filename));
+            }
+            std::fs::write(model_dir.join("Qwen3-ASR-0.6B-Q8_0.gguf"), vec![0u8; 2048])
+                .expect("stage weights");
+            std::fs::write(
+                model_dir.join("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"),
+                vec![0u8; 1024],
+            )
+            .expect("stage mmproj");
+        }
+
+        let (event_tx, _event_rx) = broadcast::channel::<AppEvent>(16);
+        let registry = ModelRegistry::new(set_cache.clone(), manifest, event_tx).expect("registry");
+
+        // The older two-file layout must not be reported installed: the
+        // declared weights file is 1024 bytes but the staged file is 2048, so
+        // the size-based availability check reports Missing.
+        if set_name == "older two-file Qwen only" {
+            let qwen_id = minutist_common::model_for_purpose(ModelPurpose::Qwen06b)
+                .id
+                .clone();
+            assert!(
+                !matches!(
+                    registry.get_status(&qwen_id).expect("status").status,
+                    ModelStatusState::Available { .. }
+                ),
+                "{set_name}: a same-filename two-file layout at an undeclared size must not be reported installed"
+            );
+        }
+
+        for selection in selections {
+            for language in languages {
+                let config = resolve_asr_config(
+                    language,
+                    selection,
+                    GpuAcceleration::Off,
+                    false,
+                    cpu_plan(),
+                );
+                // Drive the product's own resolution decision; constructing a
+                // backend here would eagerly load the staged dummy files
+                // through transcribe.cpp, so the matrix asserts the resolution
+                // decision instead.
+                let chosen = resolve_installed_engine(&registry, &config);
+                let label = format!("{set_name}/{selection:?}/{language}");
+
+                if let Some(engine) = chosen {
+                    // Only an installed, language-compatible model is chosen.
+                    assert!(
+                        local_weights_dir(&registry, &engine_model(engine).id).is_some(),
+                        "{label}: chosen engine {} is not installed",
+                        engine_model(engine).id.0
+                    );
+                    if let Some(code) = config.language.as_deref() {
+                        assert!(
+                            supports(engine, code),
+                            "{label}: chosen engine {} cannot transcribe {code}",
+                            engine_model(engine).id.0
+                        );
+                    }
+                } else {
+                    // A clear missing/unsupported error, never a silent
+                    // substitution or a download request.
+                    let context = missing_model_context(&config);
+                    assert!(
+                        !context.is_empty(),
+                        "{label}: missing model must yield a clear error"
+                    );
+                    // Legacy v3/Qwen are installed-only: never suggest a
+                    // download for them.
+                    if matches!(
+                        config.engine,
+                        AsrEngine::ParakeetEuV3 | AsrEngine::Qwen06B | AsrEngine::Qwen17B
+                    ) {
+                        assert!(
+                            !context.contains("download"),
+                            "{label}: legacy engine must not suggest a download"
+                        );
+                    }
+                }
+
+                // No language is ever substituted: the resolved language is
+                // either None (auto/blank) or exactly the configured language.
+                match config.language.as_deref() {
+                    None => assert!(
+                        language.is_empty() || language.eq_ignore_ascii_case("auto"),
+                        "{label}: blank/auto must resolve to no language"
+                    ),
+                    Some(code) => {
+                        let expected = minutist_common::asr_language_code(language);
+                        assert_eq!(Some(code), expected, "{label}: language was substituted");
+                    }
+                }
+
+                // Concrete expected outcomes per installed set. Auto is the
+                // only selection that may fall back (allow_fallback), and a
+                // fallback candidate must be installed and able to transcribe
+                // the configured language.
+                match set_name {
+                    // Nothing installed: every cell resolves to None.
+                    "nothing" => assert!(
+                        chosen.is_none(),
+                        "{label}: no model is installed, nothing may resolve"
+                    ),
+                    // Only Parakeet v3 installed. v3 covers European
+                    // languages (blank/auto stay eligible); Auto reaches it
+                    // via fallback, forced v3 uses it directly. Japanese and
+                    // Hindi never resolve to v3, and no Cohere/Routed/Qwen
+                    // cell resolves because none of those engines is
+                    // installed and fallback never crosses to them.
+                    "v3 only" => {
+                        let v3_language = matches!(language, "" | "Auto" | "English" | "Russian");
+                        let expects_v3 = matches!(
+                            selection,
+                            AsrModelSelection::Auto | AsrModelSelection::ParakeetTdtV3
+                        ) && v3_language;
+                        if expects_v3 {
+                            assert_eq!(
+                                chosen,
+                                Some(AsrEngine::ParakeetEuV3),
+                                "{label}: installed v3 must resolve for Auto/forced v3 on a v3 language"
+                            );
+                        } else {
+                            assert_eq!(
+                                chosen, None,
+                                "{label}: nothing permitted resolves with v3 alone"
+                            );
+                        }
+                    }
+                    // Only a single-file Qwen 0.6B installed. Qwen covers
+                    // English/Japanese/Russian/Hindi (blank/auto stay
+                    // eligible), so Auto reaches it via fallback and forced
+                    // Qwen uses it directly. Cohere/Routed/v3 cells are None:
+                    // those engines are not installed and fallback never
+                    // crosses to them.
+                    "single-file Qwen only" => {
+                        // Auto rejects a language no new route covers
+                        // (Hindi); only the forced selection reaches Qwen.
+                        let expects_qwen = selection == AsrModelSelection::Qwen06B
+                            || (selection == AsrModelSelection::Auto && language != "Hindi");
+                        if expects_qwen {
+                            assert_eq!(
+                                chosen,
+                                Some(AsrEngine::Qwen06B),
+                                "{label}: installed Qwen must resolve for Auto/forced Qwen"
+                            );
+                        } else {
+                            assert_eq!(
+                                chosen, None,
+                                "{label}: nothing permitted resolves with Qwen alone"
+                            );
+                        }
+                    }
+                    // The older two-file Qwen layout: not installed, so every
+                    // cell resolves to None.
+                    "older two-file Qwen only" => assert!(
+                        chosen.is_none(),
+                        "{label}: the two-file layout is not installed, nothing may resolve"
+                    ),
+                    other => unreachable!("unexpected installed set {other}"),
+                }
+            }
+        }
+    }
+}
+
 // -----------------------------------------------------------------------
 // re_transcribe_fraction — the determinate progress mapping (pure, T4(a))
 // -----------------------------------------------------------------------

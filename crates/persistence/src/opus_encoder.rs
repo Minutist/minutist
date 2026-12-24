@@ -275,12 +275,37 @@ impl<W: Write> OggOpusEncoder<W> {
     /// (it is genuine silence the codec encodes contiguously, with no new
     /// priming gap), so the decoded duration gains no uncompensated lookahead
     /// per pause while still carrying the full pause silence.
+
+    /// Real silent frames encoded during a long-pause warm-up. After this many
+    /// genuine silent encodes the encoder's output has converged (its internal
+    /// state settles to a steady zero-input response), so the remaining frames
+    /// reuse the warm-up's LAST packet bytes instead of encoding them.
+    const PAUSE_WARMUP_FRAMES: u64 = 4;
+
+    /// Synthesise the pause gap: leave the paused state and write `pause_frames`
+    /// silent Opus frames so the decoded audio includes the pause interval
+    /// (option b). Warm-up frames are encoded for real; beyond the warm-up the
+    /// last packet's bytes are reused ([`Self::bulk_silent_run`]) so a
+    /// multi-hour pause cannot stall the drain loop.
     fn finish_resume(&mut self, pause_frames: u64, pause_ms: u64) -> Result<()> {
+        self.write_headers()?;
         self.pause_state = PauseState::Recording;
 
-        let silent = vec![0.0f32; FRAME_SAMPLES];
-        for _ in 0..pause_frames {
-            self.encode_frame(&silent)?;
+        let warmup = pause_frames.min(Self::PAUSE_WARMUP_FRAMES);
+        let mut last_packet: Vec<u8> = Vec::new();
+        for _ in 0..warmup {
+            last_packet = self.encode_silent_frame()?;
+            self.write_silent_packet(&last_packet)?;
+        }
+
+        if pause_frames > warmup {
+            // Bulk synthesis: reuse the last warm-up packet for the remaining
+            // frames (identical bytes, identical granule progression), keeping
+            // the EndPage flush cadence but issuing ONE writer flush after the
+            // bulk write instead of one per flush boundary.
+            self.bulk_silent_run(pause_frames - warmup, &last_packet)?;
+        } else {
+            self.writer.inner_mut().flush().map_err(Error::Io)?;
         }
 
         tracing::debug!(
@@ -291,6 +316,59 @@ impl<W: Write> OggOpusEncoder<W> {
             "encoder resumed; silence frames written"
         );
 
+        Ok(())
+    }
+
+    /// Encode one genuine silent frame and return its packet bytes.
+    ///
+    /// The encoder's internal state stays valid across the call (no
+    /// `reset_state()` — see TIMELINE-DRIFT #2), so subsequent real audio
+    /// encodes normally after the pause.
+    fn encode_silent_frame(&mut self) -> Result<Vec<u8>> {
+        let silent = vec![0.0f32; FRAME_SAMPLES];
+        let n = self.encoder.encode_float(&silent, &mut self.scratch)?;
+        Ok(self.scratch[..n].to_vec())
+    }
+
+    /// Advance the granule one silent frame and write `packet`, closing the
+    /// page and flushing the writer at every [`PAGE_FLUSH_GRANULE`] boundary,
+    /// exactly as [`Self::encode_frame`] does for a real frame.
+    fn write_silent_packet(&mut self, packet: &[u8]) -> Result<()> {
+        self.granule += GRANULE_PER_FRAME;
+        let periodic_flush = self.granule % PAGE_FLUSH_GRANULE == 0;
+        let end_info = if periodic_flush {
+            PacketWriteEndInfo::EndPage
+        } else {
+            PacketWriteEndInfo::NormalPacket
+        };
+        self.writer
+            .write_packet(packet.to_vec(), self.serial, end_info, self.granule)
+            .map_err(Error::Io)?;
+        if periodic_flush {
+            self.writer.inner_mut().flush().map_err(Error::Io)?;
+        }
+        Ok(())
+    }
+
+    /// Write `count` copies of `packet`, advancing the granule one
+    /// [`GRANULE_PER_FRAME`] step each and closing the page at every
+    /// [`PAGE_FLUSH_GRANULE`] boundary (the same EndPage cadence as
+    /// [`Self::encode_frame`]), then flushing the writer ONCE after the bulk
+    /// write — no per-boundary flush syscall during a long pause.
+    fn bulk_silent_run(&mut self, count: u64, packet: &[u8]) -> Result<()> {
+        for _ in 0..count {
+            self.granule += GRANULE_PER_FRAME;
+            let periodic_flush = self.granule % PAGE_FLUSH_GRANULE == 0;
+            let end_info = if periodic_flush {
+                PacketWriteEndInfo::EndPage
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            self.writer
+                .write_packet(packet.to_vec(), self.serial, end_info, self.granule)
+                .map_err(Error::Io)?;
+        }
+        self.writer.inner_mut().flush().map_err(Error::Io)?;
         Ok(())
     }
 
@@ -459,5 +537,102 @@ mod tests {
             pos += 27 + seg_count + body;
         }
         assert!(saw_eos, "no EOS page after finalise");
+    }
+
+    /// A long-pause resume must stay cheap: synthesising 885,000 frames (5 h of
+    /// pause silence) through the real `finish_resume` path into a
+    /// `BufWriter<tempfile>` (the production shape) must not stall. Before the
+    /// warm-up + packet-reuse fix this took ~81 s in release and starved the
+    /// drain loop. `#[ignore]`d: the slow case, run explicitly
+    /// (`cargo test -p persistence long_pause_resume_cost -- --ignored`).
+    #[test]
+    #[ignore = "slow: 885k-frame pause synthesis (release-timing bound)"]
+    fn long_pause_resume_cost() {
+        let start = std::time::Instant::now();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = std::fs::File::create(dir.path().join("audio.opus")).expect("create file");
+        let writer = std::io::BufWriter::new(file);
+
+        let mut enc = OggOpusEncoder::new(writer).expect("encoder");
+        // 1 s of real audio first, so the pause synthesises over a live stream.
+        let samples: Vec<f32> = (0..SAMPLE_RATE as usize)
+            .map(|i| (i as f32 * 0.02).sin() * 0.5)
+            .collect();
+        enc.push_samples(&samples).expect("push");
+        enc.pause().expect("pause");
+        // 885,000 frames = 5 h of pause silence.
+        enc.resume_with_pause_frames(885_000).expect("resume");
+        enc.push_samples(&samples).expect("post-pause push");
+        enc.finalise().expect("finalise");
+
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "885,000-frame pause synthesis took {elapsed:?}; expected < 5 s"
+        );
+    }
+
+    /// A multi-thousand-frame pause resume: finalise, decode, and assert the
+    /// exact sample count (pause-including), that the paused span decodes to
+    /// near-silence, and that audio pushed after the resume survives.
+    #[test]
+    fn long_pause_resume_keeps_length_silence_and_following_audio() {
+        const PAUSE_FRAMES: u64 = 4_000; // 4,000 × 320 = 1,280,000 samples = 80 s
+        let pause_samples = PAUSE_FRAMES as usize * FRAME_SAMPLES;
+        let pre = vec![0.5f32; FRAME_SAMPLES * 2]; // 2 frames = 640 samples
+                                                   // Longer than the 1280-sample pre-skip trim, which shifts decoded
+                                                   // positions earlier than input positions.
+        let post = vec![0.5f32; FRAME_SAMPLES * 50];
+
+        let mut buf = Vec::<u8>::new();
+        let mut enc = OggOpusEncoder::new(&mut buf).expect("encoder");
+        enc.push_samples(&pre).expect("pre-pause");
+        enc.pause().expect("pause");
+        enc.resume_with_pause_frames(PAUSE_FRAMES)
+            .expect("resume with injected pause frames");
+        enc.push_samples(&post).expect("post-pause");
+        enc.finalise().expect("finalise");
+
+        let decoded = crate::reader::decode_opus_ogg_for_test(&buf)
+            .expect("decode")
+            .pcm;
+
+        // Exact sample count. Every encoded frame contributes exactly one
+        // 320-sample decode (the reused silence packet is a valid single-frame
+        // packet), `finalise` appends exactly one zero-padded frame, and the
+        // decoder trims the 1280-sample (80 ms @48 kHz) pre-skip declared in
+        // OpusHead. No frame may be dropped or duplicated.
+        const PRE_SKIP_16K: usize = 1280; // 3840 @48 kHz / 3
+        let frames = 2 + PAUSE_FRAMES as usize + 50 + 1; // pre + pause + post + final pad
+        let expected = frames * FRAME_SAMPLES - PRE_SKIP_16K;
+        assert_eq!(
+            decoded.len(),
+            expected,
+            "decoded {} samples, expected exactly {}",
+            decoded.len(),
+            expected
+        );
+
+        // The paused span must decode to near-silence. Sample its centre half,
+        // away from the speech/silence boundaries where codec ringing is largest.
+        let sil_start = pre.len() + pause_samples / 4;
+        let sil_end = pre.len() + (pause_samples * 3) / 4;
+        let max_abs = decoded[sil_start..sil_end]
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            max_abs < 0.02,
+            "paused span must decode to ~silence; peak amplitude {max_abs}"
+        );
+
+        // Audio after the resume must survive: the tail of the decoded buffer
+        // (inside the post-resume push region) is clearly non-silent.
+        let tail_peak = decoded[decoded.len() - post.len() / 2..]
+            .iter()
+            .fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            tail_peak > 0.1,
+            "post-resume audio must be preserved; tail peak was {tail_peak}"
+        );
     }
 }

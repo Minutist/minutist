@@ -4897,6 +4897,7 @@ dependencies = [
  "hex",
  "ipc-bridge",
  "iroh",
+ "libloading 0.7.4",
  "mcp-server",
  "minutist-common",
  "model-registry",

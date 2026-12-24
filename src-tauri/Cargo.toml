@@ -65,7 +65,9 @@ election = { path = "../crates/election", optional = true }
 # connected feature surface — the free build omits it.
 account-directory = { path = "../crates/account-directory", optional = true }
 settings = { path = "../crates/settings" }
-tauri = { workspace = true, features = ["tray-icon"] }
+# Declared here, not inherited: the Tauri CLI only sees `tray-icon` (and bundles
+# the appindicator library into the AppImage) on a direct declaration.
+tauri = { version = "~2.12.7", features = ["tray-icon"] }
 tauri-plugin-dialog = { workspace = true }
 tauri-plugin-fs = { workspace = true }
 tauri-plugin-opener = { workspace = true }
@@ -103,6 +105,11 @@ async-trait = { workspace = true, optional = true }
 # `links` metadata (DEP_TRANSCRIBE_RUNTIME_DIR) and stages it beside the executable.
 [target.'cfg(unix)'.dependencies]
 transcribe-cpp-sys = { version = "=0.6.0", default-features = false, features = ["shared"] }
+
+# Probes for the appindicator library before building the tray; same major
+# version as libappindicator-sys uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.7"
 
 [dev-dependencies]
 # Unit tests for the connected account module (credential 0600 round-trip).

@@ -56,6 +56,8 @@
 //!   declarative `app.trayIcon` in `tauri.conf.json` — that produces a second,
 //!   handler-less duplicate icon — so the tray is owned entirely by
 //!   `build_tray`. Closing the window hides it rather than exiting the app.
+//!   On Linux, when no appindicator library can be loaded, no tray is built:
+//!   closing the window exits and `start_hidden` is ignored.
 //! - **Chat/MCP tool wiring**: `app-main` builds the chat `ToolRegistry`
 //!   once and constructs `IpcState` with it, a lazily-initialised held-model
 //!   cell (`Arc<OnceCell<Arc<LlamaSummariser>>>`, loaded on first chat or
@@ -787,6 +789,7 @@ mod tests {
 /// lifetime and the writer flushes on exit.
 fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
     let builder = ipc_bridge::bindings_builder();
+    let has_tray = tray_available();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
@@ -1532,8 +1535,9 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
                 });
             }
 
-            // Build the tray icon.
-            build_tray(app)?;
+            if has_tray {
+                build_tray(app)?;
+            }
 
             // Stamp the build into the title bar so a user (or a bug report) can
             // identify exactly which build is running. The git SHA is embedded by
@@ -1553,7 +1557,8 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
             // false`) to avoid a white flash: the OS would otherwise paint an
             // empty frame before the webview renders. Reveal it a short moment
             // after setup — by then the webview has loaded and painted the app —
-            // unless the user prefers to start in the tray (`start_hidden`). The
+            // unless the user prefers to start in the tray (`start_hidden`) and
+            // there is a tray to restore it from. The
             // delay is a self-contained heuristic (no frontend round-trip) and
             // can never leave the window permanently hidden.
             let start_hidden = {
@@ -1561,7 +1566,7 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
                 state.settings.current().start_hidden
             };
 
-            if !start_hidden {
+            if !start_hidden || !has_tray {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -1575,7 +1580,11 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
             tracing::info!(target: "app-main", "setup complete");
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(move |window, event| {
+            // Without a tray the close goes through, so the app exits.
+            if !has_tray {
+                return;
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 // Hide rather than close so the user can restore via the tray.
                 let _ = window.hide();
@@ -1849,6 +1858,37 @@ const TRAY_ICON_RGBA: [u8; 32 * 32 * 4] = {
 
 fn tray_icon() -> tauri::image::Image<'static> {
     tauri::image::Image::new(&TRAY_ICON_RGBA, 32, 32)
+}
+
+/// Whether a tray icon can be created.
+///
+/// On Linux `libappindicator-sys` panics (it does not return an error) when
+/// neither appindicator library loads, so probe the same names it tries first.
+#[cfg(target_os = "linux")]
+fn tray_available() -> bool {
+    let available = [
+        "libayatana-appindicator3.so.1",
+        "libappindicator3.so.1",
+        "libayatana-appindicator3.so",
+        "libappindicator3.so",
+    ]
+    .iter()
+    // SAFETY: these are the libraries the tray backend itself loads; their
+    // initialisers have no preconditions.
+    .any(|name| unsafe { libloading::Library::new(name) }.is_ok());
+    if !available {
+        tracing::warn!(
+            target: "app-main",
+            "no appindicator library found; running without a tray icon, \
+             closing the window will exit"
+        );
+    }
+    available
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tray_available() -> bool {
+    true
 }
 
 /// Construct the SINGLE tray icon and attach menu event + icon-click handlers.

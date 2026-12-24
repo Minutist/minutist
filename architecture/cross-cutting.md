@@ -870,13 +870,23 @@ indicator. Producers + determinism:
   model…"** for the `LlamaContext` build (cold-GPU shader compile) before the
   first prefill tick; (3) determinate **"Reading the meeting…"** `Prefill { done,
   total }` as the transcript+notes prompt decodes chunk by chunk; (4) determinate
-  **"Writing the summary…"** `Generate { done, max }` per token. The callback is
-  throttled to ~5 Hz but always emits on a phase change and at completion. (The
+  **"Writing the summary…"** `Generate { done, max, text }` per token. The
+  progress callback is throttled to ~5 Hz but always emits on a phase change and
+  at completion. (The
   `common::Summariser::summarise` signature is
   `fn summarise(&self, transcript: &[Segment], notes: &[NoteBlock],
   attachments_markdown: &str, system_prompt: &str) -> AppResult<String>`. The
   *progress* method stays concrete on `LlamaSummariser`, which `ipc-bridge` holds.)
-  Cleared by `SummaryReady`.
+  Cleared by `SummaryReady` or `SummaryUnavailable`.
+  **Live summary text.** `text` (the summary so far, never including a
+  `<think>` block) is streamed as `AppEvent::SummaryToken { meeting_id, token }`
+  chunks, batched by `ipc-bridge` to at most one per 100 ms (the first and last
+  go out at once). Only the pass that produces the persisted summary streams.
+  The webview appends chunks to a per-meeting buffer and renders it in place of
+  the summary, showing a spinner and the phase label until the first chunk. The
+  buffer is a lossy preview: `SummaryReady` replaces it with the persisted
+  `summary.md`, and `SummaryUnavailable` discards it. `run_held_summarise` emits
+  `SummaryUnavailable` on every error, whichever caller drove it.
 - **`Rediarize` (indeterminate)** — the sherpa diarization `compute` is one opaque
   FFI call with no progress callback, so `fraction = None`. Cleared by
   `DiarizationComplete`.
@@ -933,16 +943,17 @@ own lifecycle event pair, distinct from the single-slot operation-progress bus
   (`summary` store `autoPending`) and shows a progress state for the whole queued
   → summarising window. While a reprocess op is in flight the pane names that
   phase ("Finishing the transcript, then summarising…"); once the `summarise` op
-  streams, the determinate `OperationIndicator` takes over (read from the
-  operation-progress store, keyed on `meeting_id` + `op == Summarise`, so the bar
-  shows even though the pane never dispatched the summarise).
+  streams, the pane shows its phase label until the first `SummaryToken` (read
+  from the operation-progress store, keyed on `meeting_id` + `op == Summarise`,
+  so it shows even though the pane never dispatched the summarise).
 - The terminal is **`SummaryReady`** (a summary was written — reveals it) OR
-  **`AppEvent::SummaryUnavailable { meeting_id }`**, emitted by the Summarise pass
-  when it is deferred (a new recording claimed the model) or fails. Without the
-  latter a deferred/failed auto-summary would leave the pane spinning forever;
-  it clears `autoPending` so the pane falls back to the manual Summarise action.
-  `SummaryUnavailable` also clears the per-row operation-progress indicator (a
-  failed `run_held_summarise` may leave a stale `summarise` op).
+  **`AppEvent::SummaryUnavailable { meeting_id }`**, emitted when the Summarise
+  pass is deferred (a new recording claimed the model) or when
+  `run_held_summarise` fails. Without the latter a deferred/failed auto-summary
+  would leave the pane spinning forever; it clears `autoPending` so the pane
+  falls back to the manual Summarise action. `SummaryUnavailable` also clears the
+  per-row operation-progress indicator (a failed `run_held_summarise` may leave
+  a stale `summarise` op).
 
 ## Agent chat loop
 

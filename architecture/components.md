@@ -291,7 +291,8 @@ chunked prefill
 (`plan_prefill`, mandatory per `n_batch`), notes-weaving into a single
 chronological timeline when notes are anchored to the recording clock,
 the attachments-feed prompt section (leading, non-time-woven,
-byte-identical when empty), `translate_segment` and
+byte-identical when empty), `summarise_with_progress` (prefill and per-token
+progress carrying the summary text so far), `translate_segment` and
 `generate_attachment_awareness` as concrete auxiliary generation
 surfaces, the `model()` accessor lent to `chat-agent`, the lazily-built
 vision `MtmdContext` for document OCR, and the optional `external-ollama`
@@ -1101,7 +1102,8 @@ returns to verbatim.
   handling: both operate on any `openMeetingId`.
 - **`SummaryView.tsx`.** Renders `summary.md` (`markdown-it`, `html: false`)
   as a paper sheet, with a Summarise action and editable/persistable raw
-  markdown. Offered only for a finished opened meeting.
+  markdown. While a summary is being generated it renders the streamed text
+  instead. Offered only for a finished opened meeting.
 - **`ChatView.tsx`.** A workspace column, gated on a concrete
   `activeMeetingId` and hidden on the meeting-list surface — chat is
   meeting-scoped. Renders bubbles (assistant markdown), a tool-activity row,
@@ -1163,6 +1165,10 @@ event for a backgrounded meeting/session never clobbers the open one.
   session id, an event for a brand-new session can arrive with no id yet to
   check against; such events buffer in `pendingEvents` and replay once
   `send` adopts the id, clearing on every session switch.
+- **Summary streaming.** `summary_token` chunks append to a per-meeting buffer
+  in the `summary` store; `summary_ready` replaces it with the persisted
+  `summary.md` and `summary_unavailable` discards it (see `cross-cutting.md`
+  "Operation progress").
 - **`active-transcript.ts`** is a derived selector, not a store (above).
 
 ### `ui/src/ipc/` — IPC seams

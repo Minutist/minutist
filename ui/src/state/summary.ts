@@ -9,9 +9,12 @@
  *
  * The flow:
  *   - `summarise(id)` calls `summarise_meeting`, entering the in-progress state.
+ *   - `AppEvent::SummaryToken { meeting_id, token }` chunks append to that
+ *     meeting's `streaming` buffer, a live preview of the summary being written.
  *   - The backend emits `AppEvent::SummaryReady { meeting_id }` when `summary.md`
- *     is written; `handleEvent` re-reads it via `get_summary` and leaves the
- *     in-progress state.
+ *     is written; `handleEvent` re-reads it via `get_summary`, replaces the
+ *     buffer with it and leaves the in-progress state.
+ *   - `AppEvent::SummaryUnavailable` (failed or deferred) discards the buffer.
  *   - `read(id)` loads the persisted summary (on open / mount).
  *   - `save(id, markdown)` persists an edited summary (`save_summary`).
  */
@@ -42,6 +45,12 @@ export type SummaryStore = {
    * one currently open. This is transient UI state, never a source of truth.
    */
   autoPending: Record<MeetingId, boolean>;
+  /**
+   * Summary text streamed so far by an in-flight run, keyed by meeting id so it
+   * only ever renders on its own meeting. A lossy preview: `summary.md` is
+   * authoritative and replaces it.
+   */
+  streaming: Record<MeetingId, string>;
   /** The meeting whose summary is currently loaded, or `null`. */
   meetingId: MeetingId | null;
   /** Last error surfaced by a summary IPC call. */
@@ -77,13 +86,13 @@ export type SummaryStore = {
   handleEvent: (event: AppEvent) => void;
 };
 
-/** Drop a meeting's entry from the auto-pending map (immutably, no-op if absent). */
-function withoutPending(
-  pending: Record<MeetingId, boolean>,
+/** Drop a meeting's entry from a per-meeting map (immutably, no-op if absent). */
+function without<T>(
+  map: Record<MeetingId, T>,
   meetingId: MeetingId,
-): Record<MeetingId, boolean> {
-  if (!(meetingId in pending)) return pending;
-  const next = { ...pending };
+): Record<MeetingId, T> {
+  if (!(meetingId in map)) return map;
+  const next = { ...map };
   delete next[meetingId];
   return next;
 }
@@ -92,6 +101,7 @@ export const useSummaryStore = create<SummaryStore>((set, get) => ({
   summaryMarkdown: null,
   summarising: false,
   autoPending: {},
+  streaming: {},
   meetingId: null,
   lastError: null,
   editing: false,
@@ -109,13 +119,22 @@ export const useSummaryStore = create<SummaryStore>((set, get) => ({
   },
 
   summarise: async (meetingId) => {
-    set({ summarising: true, meetingId, lastError: null });
+    set((s) => ({
+      summarising: true,
+      meetingId,
+      lastError: null,
+      streaming: without(s.streaming, meetingId),
+    }));
     try {
       await summariseMeeting(meetingId);
     } catch (err) {
-      // Dispatch failed — leave the in-progress state and surface the error.
+      // The run failed — leave the in-progress state and surface the error.
       // (On success, `summary_ready` clears `summarising` after the re-read.)
-      set({ summarising: false, lastError: errorMessage(err) });
+      set((s) => ({
+        summarising: false,
+        lastError: errorMessage(err),
+        streaming: without(s.streaming, meetingId),
+      }));
     }
   },
 
@@ -167,35 +186,60 @@ export const useSummaryStore = create<SummaryStore>((set, get) => ({
         set((s) => ({ autoPending: { ...s.autoPending, [meetingId]: true } }));
         return;
       }
+      case "summary_token": {
+        const { meeting_id: meetingId, token } = event;
+        set((s) => ({
+          streaming: {
+            ...s.streaming,
+            [meetingId]: (s.streaming[meetingId] ?? "") + token,
+          },
+        }));
+        return;
+      }
       case "summary_unavailable": {
-        // The auto-summary was deferred (a new recording started) or failed:
-        // clear the busy marker so the pane falls back to the manual action.
-        // Per-meeting + ungated on the loaded meeting (a backgrounded one must
-        // clear even when another is open).
-        set((s) => ({ autoPending: withoutPending(s.autoPending, event.meeting_id) }));
+        // The run failed, or an auto-summary was deferred (a new recording
+        // started): drop the busy marker and the streamed text so the pane falls
+        // back to the persisted summary and the manual action. Per-meeting +
+        // ungated on the loaded meeting (a backgrounded one must clear even when
+        // another is open).
+        set((s) => ({
+          autoPending: without(s.autoPending, event.meeting_id),
+          streaming: without(s.streaming, event.meeting_id),
+        }));
         return;
       }
       case "summary_ready": {
         // A summary was written. Clear the busy marker for THIS meeting first,
         // regardless of which meeting is open, so a backgrounded auto-summary
         // never leaves a stale spinner on its pane.
-        set((s) => ({ autoPending: withoutPending(s.autoPending, event.meeting_id) }));
+        const meetingId = event.meeting_id;
+        set((s) => ({ autoPending: without(s.autoPending, meetingId) }));
         // Re-read `summary.md` into the view only when the event is for the
         // loaded meeting (or none is loaded yet), so an unrelated meeting's
         // summary does not clobber the view, and leave the in-progress state.
         const current = get().meetingId;
-        if (current !== null && current !== event.meeting_id) return;
-        set({ meetingId: event.meeting_id });
+        if (current !== null && current !== meetingId) {
+          set((s) => ({ streaming: without(s.streaming, meetingId) }));
+          return;
+        }
+        set({ meetingId });
         void (async () => {
           try {
-            const markdown = await getSummary(event.meeting_id);
-            set({
+            const markdown = await getSummary(meetingId);
+            // One update, so the streamed text hands over to the persisted
+            // summary without the previous one showing in between.
+            set((s) => ({
               summaryMarkdown: markdown,
               summarising: false,
               lastError: null,
-            });
+              streaming: without(s.streaming, meetingId),
+            }));
           } catch (err) {
-            set({ summarising: false, lastError: errorMessage(err) });
+            set((s) => ({
+              summarising: false,
+              lastError: errorMessage(err),
+              streaming: without(s.streaming, meetingId),
+            }));
           }
         })();
         return;

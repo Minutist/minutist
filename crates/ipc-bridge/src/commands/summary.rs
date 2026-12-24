@@ -41,9 +41,11 @@ pub async fn summarise_meeting(meeting_id: MeetingId, state: State<'_, IpcState>
     Ok(())
 }
 
-/// Resolve the held summariser, summarise a meeting (streaming determinate
-/// `OperationProgress`), refresh the meeting-list index excerpt, and emit
-/// `AppEvent::SummaryReady`.
+/// Resolve the held summariser, summarise a meeting (streaming
+/// `OperationProgress` and batched `SummaryToken`s), refresh the meeting-list
+/// index excerpt, and emit `AppEvent::SummaryReady`. A failed run emits
+/// `AppEvent::SummaryUnavailable` instead, so every caller ends the webview's
+/// busy and streamed state the same way.
 ///
 /// Extracted from the `summarise_meeting` command (#68) so it can be invoked
 /// from the post-stop background chain ([`run_post_stop_passes`]) as well as from
@@ -60,6 +62,15 @@ pub async fn summarise_meeting(meeting_id: MeetingId, state: State<'_, IpcState>
 /// Returns the summary markdown on success. The heavy `summarise` runs on
 /// `spawn_blocking`, per the threading-model rule.
 pub async fn run_held_summarise(handles: &ChatHandles, meeting_id: MeetingId) -> AppResult<String> {
+    let result = summarise_held(handles, meeting_id).await;
+    if result.is_err() {
+        emit_summary_unavailable(&handles.event_tx, meeting_id);
+    }
+    result
+}
+
+/// The body of [`run_held_summarise`], up to and including `SummaryReady`.
+async fn summarise_held(handles: &ChatHandles, meeting_id: MeetingId) -> AppResult<String> {
     let current = handles.settings.current();
     let event_tx = &handles.event_tx;
 
@@ -257,9 +268,9 @@ fn meeting_list_entry_for_meta_with_summary(
 ///
 /// Mirrors [`summarise_meeting_inner`] (read transcript + notes → summarise →
 /// write `summary.md`) but drives the concrete [`LlamaSummariser`]'s
-/// `summarise_with_progress` so the generation loop reports `(tokens_generated,
-/// max_tokens)`; the callback emits a throttled (~5 Hz) determinate
-/// `AppEvent::OperationProgress`. Synchronous — the caller drives it on
+/// `summarise_with_progress`, emitting a throttled (~5 Hz) determinate
+/// `AppEvent::OperationProgress` and the summary text as batched
+/// `AppEvent::SummaryToken`s. Synchronous — the caller drives it on
 /// `spawn_blocking`. (`summarise_meeting_inner` keeps the trait-based
 /// `&dyn Summariser` seam for the stub unit tests, which assert the read/write
 /// wiring without progress.)
@@ -289,18 +300,20 @@ fn summarise_meeting_with_progress(
     // the prefill phase starts reporting.
     emit_summarise_op(event_tx, meeting_id, None, "Preparing the model…");
 
-    // Throttle the callback to ~5 Hz so a fast GPU run does not flood the
-    // broadcast bus (the meter already runs at ~30 Hz on the same channel), but
-    // ALWAYS emit on a phase change (prefill→generate) and on completion so the
-    // label flips promptly and the bar reaches 100%.
+    // Throttle the progress callback to ~5 Hz so a fast GPU run does not flood
+    // the broadcast bus (the meter already runs at ~30 Hz on the same channel),
+    // but ALWAYS emit on a phase change (prefill→generate) and on completion so
+    // the label flips promptly and the bar reaches 100%.
     let mut last_emit = std::time::Instant::now();
     let mut last_phase: u8 = 0;
+    let mut tokens = SummaryTokenBatcher::new(meeting_id);
     let summary_md = summariser.summarise_with_progress(
         &transcript,
         &notes,
         attachments_markdown,
         system_prompt,
         |progress| {
+            let now = std::time::Instant::now();
             let (phase, fraction, label): (u8, f32, &str) = match progress {
                 SummariseProgress::Prefill { done, total } => (
                     1,
@@ -311,17 +324,21 @@ fn summarise_meeting_with_progress(
                     },
                     "Reading the meeting…",
                 ),
-                SummariseProgress::Generate { done, max } => (
-                    2,
-                    if max == 0 {
-                        1.0
-                    } else {
-                        done as f32 / max as f32
-                    },
-                    "Writing the summary…",
-                ),
+                SummariseProgress::Generate { done, max, text } => {
+                    if let Some(event) = tokens.push(text, now, done >= max) {
+                        let _ = event_tx.send(event);
+                    }
+                    (
+                        2,
+                        if max == 0 {
+                            1.0
+                        } else {
+                            done as f32 / max as f32
+                        },
+                        "Writing the summary…",
+                    )
+                }
             };
-            let now = std::time::Instant::now();
             let phase_changed = phase != last_phase;
             let complete = fraction >= 1.0;
             if phase_changed
@@ -358,6 +375,53 @@ fn emit_summarise_op(
         fraction: fraction.map(|f| f.clamp(0.0, 1.0)),
         label: label.to_string(),
     });
+}
+
+/// Minimum gap between two `SummaryToken` events of one run.
+const SUMMARY_TOKEN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Coalesces the summary written so far into `AppEvent::SummaryToken` chunks, so
+/// a fast decode does not put one event per model token on the bus.
+pub(crate) struct SummaryTokenBatcher {
+    meeting_id: MeetingId,
+    /// Bytes of the summary already carried by earlier chunks.
+    sent: usize,
+    last_emit: Option<std::time::Instant>,
+}
+
+impl SummaryTokenBatcher {
+    pub(crate) fn new(meeting_id: MeetingId) -> Self {
+        Self {
+            meeting_id,
+            sent: 0,
+            last_emit: None,
+        }
+    }
+
+    /// The event to send for `text` (the whole summary so far, growing between
+    /// calls), if one is due: the first text goes out at once, later text once
+    /// per [`SUMMARY_TOKEN_INTERVAL`], and `complete` sends the remainder.
+    pub(crate) fn push(
+        &mut self,
+        text: &str,
+        now: std::time::Instant,
+        complete: bool,
+    ) -> Option<AppEvent> {
+        let due = complete
+            || self
+                .last_emit
+                .is_none_or(|at| now.duration_since(at) >= SUMMARY_TOKEN_INTERVAL);
+        if !due || text.len() <= self.sent {
+            return None;
+        }
+        let token = text[self.sent..].to_string();
+        self.sent = text.len();
+        self.last_emit = Some(now);
+        Some(AppEvent::SummaryToken {
+            meeting_id: self.meeting_id,
+            token,
+        })
+    }
 }
 
 /// Read a meeting's persisted summary markdown, or `None` when none exists.
@@ -713,10 +777,11 @@ pub(crate) fn emit_summary_queued(event_tx: &broadcast::Sender<AppEvent>, meetin
     let _ = event_tx.send(AppEvent::SummaryQueued { meeting_id });
 }
 
-/// Emit `AppEvent::SummaryUnavailable { meeting_id }` — a post-stop auto-summary
-/// was deferred (a new recording started) or failed, so no `summary.md` was
-/// written. The webview clears the busy state and offers the manual `Summarise`
-/// action. A send with no live subscribers is not an error.
+/// Emit `AppEvent::SummaryUnavailable { meeting_id }` — a summarise run failed,
+/// or a post-stop auto-summary was deferred (a new recording started), so no new
+/// `summary.md` was written. The webview clears the busy state and any streamed
+/// text, and offers the manual `Summarise` action. A send with no live
+/// subscribers is not an error.
 pub(crate) fn emit_summary_unavailable(
     event_tx: &broadcast::Sender<AppEvent>,
     meeting_id: MeetingId,

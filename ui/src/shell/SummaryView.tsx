@@ -17,7 +17,6 @@ import { useSummaryStore } from "../state/summary";
 import { useModelsStore } from "../state/models";
 import { useRecordingStore } from "../state/recording";
 import { useOperationProgressStore } from "../state/operation-progress";
-import { OperationIndicator } from "./OperationIndicator";
 import { ExportButton } from "./ExportButton";
 import {
   SUMMARY_PRESETS,
@@ -63,9 +62,8 @@ export function SummaryView({ meetingId }: SummaryViewProps) {
   // dispatched it: the post-stop auto-summarise chain runs in the background and
   // streams `OperationProgress { op: "summarise" }`. Read the operation-progress
   // store (Batch A), keyed on the open meeting_id + op == "summarise", so opening
-  // the pane mid-flight shows the determinate bar even when the local
-  // `summarising` flag is false. (When the pane DID dispatch the summarise, the
-  // same events drive the same bar.)
+  // the pane mid-flight shows the current phase even when the local
+  // `summarising` flag is false.
   const operation = useOperationProgressStore((s) => s.operations[meetingId]);
   const summariseInFlight = operation?.op === "summarise";
   // During the queued window a post-stop auto-summary may still be finishing the
@@ -133,9 +131,13 @@ export function SummaryView({ meetingId }: SummaryViewProps) {
     void read(meetingId);
   }, [meetingId, read]);
 
+  // The summary text of an in-flight run for THIS meeting, shown in place of the
+  // persisted summary until `summary_ready` (or `summary_unavailable`) drops it.
+  const streamed = useSummaryStore((s) => s.streaming[meetingId]);
+  const shownMarkdown = streamed ?? summaryMarkdown;
   const renderedHtml = useMemo(
-    () => (summaryMarkdown ? renderSummaryMarkdown(summaryMarkdown) : ""),
-    [summaryMarkdown],
+    () => (shownMarkdown ? renderSummaryMarkdown(shownMarkdown) : ""),
+    [shownMarkdown],
   );
 
   function beginEdit() {
@@ -280,44 +282,26 @@ export function SummaryView({ meetingId }: SummaryViewProps) {
       )}
 
       {/*
-        #68 — determinate summarise progress bar. Rendered whenever a summarise is
-        in flight for THIS meeting (op == "summarise" in the operation-progress
-        store), which covers BOTH a pane-dispatched summarise and the post-stop
-        auto-summarise running in the background when the pane is opened. Reuses
-        the shared OperationIndicator (the same per-row indicator the meeting list
-        uses).
+        Spinner + phase line for the stretch before any summary text exists: the
+        model DOWNLOAD (byte %, from the models store), the post-stop
+        auto-summary's QUEUED window (including while it is still finishing the
+        transcript), and the summarise op's load / prepare / prefill phases (its
+        label). The streamed text replaces it once generation starts.
       */}
-      {summariseInFlight && !editing && (
-        <div className="summary-view__progress">
-          <OperationIndicator meetingId={meetingId} />
-        </div>
-      )}
-
-      {/*
-        #69 — textual status line. Once a summarise OPERATION is in flight
-        (`summariseInFlight`), the determinate OperationIndicator above is the
-        authoritative phase display ("Loading the summarisation model…",
-        "Reading the meeting…", "Writing the summary…"), so this line is
-        suppressed to avoid showing two competing messages. It covers the phases
-        the indicator does not: the model DOWNLOAD (byte %, from the models
-        store, not the operation bus), the brief gap after a dispatch before the
-        first progress event, and the post-stop auto-summary's QUEUED window —
-        including while it is still finishing the transcript (`reprocessInFlight`)
-        before the summary itself begins.
-      */}
-      {!editing &&
-        (downloadingModel || ((summarising || autoPending) && !summariseInFlight)) && (
-          <p className="summary-view__status" role="status">
-            <span className="summary-view__spinner" aria-hidden="true" />
-            {downloadingModel
-              ? `Downloading the summarisation model (one-time, ~5 GB)${
-                  downloadPct !== null ? ` — ${downloadPct}%` : "…"
-                }`
-              : reprocessInFlight
-                ? "Finishing the transcript, then summarising automatically…"
+      {!editing && busy && streamed === undefined && (
+        <p className="summary-view__status" role="status">
+          <span className="summary-view__spinner" aria-hidden="true" />
+          {downloadingModel
+            ? `Downloading the summarisation model (one-time, ~5 GB)${
+                downloadPct !== null ? ` — ${downloadPct}%` : "…"
+              }`
+            : reprocessInFlight
+              ? "Finishing the transcript, then summarising automatically…"
+              : summariseInFlight
+                ? operation.label
                 : "Generating summary from the transcript and your notes…"}
-          </p>
-        )}
+        </p>
+      )}
 
       {editing ? (
         <textarea
@@ -327,9 +311,10 @@ export function SummaryView({ meetingId }: SummaryViewProps) {
           onChange={(e) => setDraft(e.target.value)}
           autoFocus
         />
-      ) : hasSummary ? (
+      ) : streamed !== undefined || hasSummary ? (
         <article
           className="summary-view__sheet"
+          aria-busy={streamed !== undefined}
           // markdown-it output with `html: false`; user/model markdown only.
           dangerouslySetInnerHTML={{ __html: renderedHtml }}
         />

@@ -133,7 +133,11 @@ fn main() {
             penalty_present: 0.0,
             seed: 1234,
         },
-        "mirostat" => Sampling::MirostatV2 { tau: 5.0, eta: 0.1, seed: 1234 },
+        "mirostat" => Sampling::MirostatV2 {
+            tau: 5.0,
+            eta: 0.1,
+            seed: 1234,
+        },
         other => panic!("unknown sampling {other}"),
     };
     let config = SummariserConfig {
@@ -148,7 +152,11 @@ fn main() {
     };
     eprintln!(
         "STAT model={} n_ctx={} max_tokens={} threads={} prefill={:?} sampling={:?}",
-        args[1], config.n_ctx, config.max_tokens, config.threads, config.assistant_prefill,
+        args[1],
+        config.n_ctx,
+        config.max_tokens,
+        config.threads,
+        config.assistant_prefill,
         config.sampling
     );
 
@@ -166,7 +174,7 @@ fn main() {
         system_prompt.push_str(&std::fs::read_to_string(path).unwrap());
     }
     let out = s
-        .summarise_with_progress(&segments, &[], "", &system_prompt, &mut |p| match p {
+        .summarise_with_progress(&segments, &[], "", &system_prompt, |p| match p {
             SummariseProgress::Prefill { done, total } => {
                 prompt_tokens = total;
                 if done == total {
@@ -181,7 +189,7 @@ fn main() {
             // rather than its own index, so count callbacks instead of trusting
             // `done` — otherwise a model that stops early is indistinguishable
             // from one that ran to the cap.
-            SummariseProgress::Generate { done, max } => {
+            SummariseProgress::Generate { done, max, .. } => {
                 generated += 1;
                 hit_cap = done == max && generated >= max;
                 if generated % 200 == 0 {

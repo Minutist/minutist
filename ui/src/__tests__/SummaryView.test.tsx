@@ -52,6 +52,7 @@ function resetStore() {
       summaryMarkdown: null,
       summarising: false,
       autoPending: {},
+      streaming: {},
       meetingId: null,
       lastError: null,
       editing: false,
@@ -274,11 +275,11 @@ describe("SummaryView (FR-30)", () => {
   // -------------------------------------------------------------------------
   // #68(b) — when the pane opens while a summarise is in flight for the open
   // meeting (op == "summarise" in the operation-progress store, e.g. the
-  // post-stop auto-summarise), the determinate OperationIndicator bar shows even
-  // though THIS pane did not dispatch the summarise (store `summarising` false).
+  // post-stop auto-summarise), it shows that phase even though THIS pane did not
+  // dispatch the summarise (store `summarising` false).
   // -------------------------------------------------------------------------
 
-  it("shows the determinate summarise progress bar when a summarise is in flight on open", async () => {
+  it("shows the summarise phase when a summarise is in flight on open", async () => {
     vi.mocked(getSummary).mockResolvedValue(null);
     act(() => {
       // The pane did NOT dispatch a summarise (the auto-summarise chain did);
@@ -287,7 +288,11 @@ describe("SummaryView (FR-30)", () => {
       useSummaryStore.setState({ summarising: false, meetingId: null });
       useOperationProgressStore.setState({
         operations: {
-          [MEETING]: { op: "summarise", fraction: 0.42, label: "Summarising…" },
+          [MEETING]: {
+            op: "summarise",
+            fraction: 0.42,
+            label: "Reading the meeting…",
+          },
         },
       });
     });
@@ -295,23 +300,14 @@ describe("SummaryView (FR-30)", () => {
     render(<SummaryView meetingId={MEETING} />);
     await waitFor(() => expect(getSummary).toHaveBeenCalledWith(MEETING));
 
-    // The determinate bar (from the shared OperationIndicator) is shown at 42%.
-    const bar = screen.getByRole("progressbar");
-    expect(bar).toHaveAttribute("aria-valuenow", "42");
+    expect(screen.getByRole("status")).toHaveTextContent("Reading the meeting…");
     // And the manual Summarise button is disabled + labelled "Summarising…" while
     // the background auto-summarise is in flight (W1 — no double-summarise).
     const summariseBtn = screen.getByRole("button", { name: /Summarising…/ });
     expect(summariseBtn).toBeDisabled();
   });
 
-  it("does not show the summarise progress bar when no summarise op is in flight", async () => {
-    vi.mocked(getSummary).mockResolvedValue(null);
-    render(<SummaryView meetingId={MEETING} />);
-    await waitFor(() => expect(getSummary).toHaveBeenCalledWith(MEETING));
-    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
-  });
-
-  it("does not show the bar for a summarise op belonging to a different meeting", async () => {
+  it("does not show a summarise phase belonging to a different meeting", async () => {
     vi.mocked(getSummary).mockResolvedValue(null);
     act(() => {
       useOperationProgressStore.setState({
@@ -319,14 +315,39 @@ describe("SummaryView (FR-30)", () => {
           "other-meeting": {
             op: "summarise",
             fraction: 0.5,
-            label: "Summarising…",
+            label: "Reading the meeting…",
           },
         },
       });
     });
     render(<SummaryView meetingId={MEETING} />);
     await waitFor(() => expect(getSummary).toHaveBeenCalledWith(MEETING));
-    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("renders streamed text live, then the persisted summary on summary_ready", async () => {
+    vi.mocked(getSummary).mockResolvedValue("Old summary.");
+    render(<SummaryView meetingId={MEETING} />);
+    await screen.findByText("Old summary.");
+
+    const { handleEvent } = useSummaryStore.getState();
+    act(() => {
+      handleEvent({ kind: "summary_token", meeting_id: MEETING, token: "Draft " });
+      handleEvent({ kind: "summary_token", meeting_id: MEETING, token: "text." });
+      handleEvent({
+        kind: "summary_token",
+        meeting_id: "other-meeting",
+        token: "Unrelated.",
+      });
+    });
+    expect(screen.getByText("Draft text.")).toBeInTheDocument();
+    expect(screen.queryByText("Old summary.")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Unrelated/)).not.toBeInTheDocument();
+
+    vi.mocked(getSummary).mockResolvedValue("Final summary.");
+    act(() => handleEvent({ kind: "summary_ready", meeting_id: MEETING }));
+    await screen.findByText("Final summary.");
+    expect(screen.queryByText("Draft text.")).not.toBeInTheDocument();
   });
 
   // -------------------------------------------------------------------------

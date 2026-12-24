@@ -1,7 +1,6 @@
 //! Recording lifecycle commands: start / pause / resume / stop, prewarm, and current-state read.
 use super::*;
 
-
 /// Create a "New meeting" prep draft: a real, durable meeting folder
 /// (`metadata.json` + `notes.ydoc`) with no audio yet, so a title, notes, and
 /// attachments can be added before recording ever starts.
@@ -14,11 +13,13 @@ use super::*;
 pub async fn create_meeting(state: State<'_, IpcState>) -> AppResult<MeetingId> {
     let meetings_dir = state.meetings_dir.clone();
     let meeting_id = MeetingId::new();
-    tokio::task::spawn_blocking(move || persistence::writer::create_draft(&meetings_dir, meeting_id))
-        .await
-        .map_err(|e| AppError::Internal {
-            context: format!("create_meeting join failed: {e}"),
-        })??;
+    tokio::task::spawn_blocking(move || {
+        persistence::writer::create_draft(&meetings_dir, meeting_id)
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        context: format!("create_meeting join failed: {e}"),
+    })??;
 
     // Index it now (best-effort) so it appears in `list_meetings` in this
     // session, mirroring `stop_recording`'s stop-time upsert — an absent row
@@ -276,9 +277,8 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
         // busy state for the whole queued → (reprocess) → summarising window
         // instead of the manual "Summarise" button (which invites a redundant,
         // racing second run). The terminal `SummaryReady` (success) or
-        // `SummaryUnavailable` (deferred/failed, emitted in the Summarise arm
-        // below) clears it; without the latter a deferred/failed auto-summary
-        // would leave the pane spinning forever.
+        // `SummaryUnavailable` (deferred/failed) clears it; without the latter a
+        // deferred/failed auto-summary would leave the pane spinning forever.
         if passes.contains(&PostStopPass::Summarise) {
             emit_summary_queued(&handles.event_tx, meeting_id);
         }
@@ -335,19 +335,7 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
                                         .into(),
                                 })
                             } else {
-                                match run_held_summarise(&handles, meeting_id).await {
-                                    Ok(_) => Ok(()),
-                                    Err(e) => {
-                                        // Best-effort: a failed auto-summary wrote
-                                        // no `summary.md`. Clear the queued busy
-                                        // state (run_held_summarise emits no
-                                        // terminal on the error path) so the pane
-                                        // falls back to the manual action instead
-                                        // of spinning forever.
-                                        emit_summary_unavailable(&handles.event_tx, meeting_id);
-                                        Err(AppError::from(e))
-                                    }
-                                }
+                                run_held_summarise(&handles, meeting_id).await.map(|_| ())
                             }
                         }
                     }
@@ -418,7 +406,11 @@ pub(crate) fn post_stop_passes(
 /// Settings toggle + UI is the productisation follow-up; the env knob is the v1
 /// mechanism.)
 fn should_delegate_processing() -> bool {
-    is_delegate_value(std::env::var("MINUTIST_DELEGATE_PROCESSING").ok().as_deref())
+    is_delegate_value(
+        std::env::var("MINUTIST_DELEGATE_PROCESSING")
+            .ok()
+            .as_deref(),
+    )
 }
 
 /// Pure truthiness for the delegate knob — separated from the env read so the
@@ -485,7 +477,10 @@ pub(crate) async fn run_post_stop_passes<F, Fut>(
 /// Blocking `std::fs` read of `transcript.json` (via
 /// `persistence::reader::read_transcript`); an absent/empty transcript yields
 /// `excerpt: None`. Extracted so it can be unit-tested without a Tauri runtime.
-pub(crate) fn meeting_list_entry_for_meta(meetings_dir: &Path, meta: &MeetingMeta) -> MeetingListEntry {
+pub(crate) fn meeting_list_entry_for_meta(
+    meetings_dir: &Path,
+    meta: &MeetingMeta,
+) -> MeetingListEntry {
     let meeting_dir = meetings_dir.join(meta.uuid.0.to_string());
     let excerpt = persistence::read_transcript(&meeting_dir)
         .ok()
@@ -510,4 +505,3 @@ pub(crate) fn meeting_list_entry_for_meta(meetings_dir: &Path, meta: &MeetingMet
 pub async fn get_recording_state(state: State<'_, IpcState>) -> AppResult<RecordingState> {
     Ok(state.orchestrator.state().await)
 }
-

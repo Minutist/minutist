@@ -751,6 +751,46 @@ async fn summary_queued_and_unavailable_carry_the_meeting_id() {
     }
 }
 
+/// Summary chunks are batched (far fewer than the pieces pushed), arrive in
+/// order, and concatenate to the whole generated summary.
+#[test]
+fn summary_token_batches_concatenate_to_the_output() {
+    let meeting_id = MeetingId::new();
+    let pieces = [
+        "## ",
+        "Summary",
+        "\n\n",
+        "- café",
+        " décidé",
+        "\n- ship",
+        " it",
+    ];
+    let mut batcher = SummaryTokenBatcher::new(meeting_id);
+    let start = std::time::Instant::now();
+    let mut text = String::new();
+    let mut chunks = Vec::new();
+
+    // One piece every 40 ms against a 100 ms batching interval.
+    for (i, piece) in pieces.iter().enumerate() {
+        text.push_str(piece);
+        let now = start + std::time::Duration::from_millis(40 * i as u64);
+        match batcher.push(&text, now, i + 1 == pieces.len()) {
+            Some(AppEvent::SummaryToken {
+                meeting_id: got,
+                token,
+            }) => {
+                assert_eq!(got, meeting_id);
+                chunks.push(token);
+            }
+            Some(other) => panic!("expected SummaryToken, got {other:?}"),
+            None => {}
+        }
+    }
+
+    assert_eq!(chunks, ["## ", "Summary\n\n- café", " décidé\n- ship it"]);
+    assert_eq!(chunks.concat(), text);
+}
+
 /// Notes-free meeting: the inner path passes an empty notes markdown rather
 /// than erroring (FR-30 — a meeting with no notes still summarises).
 #[test]

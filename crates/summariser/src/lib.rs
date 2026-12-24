@@ -84,8 +84,9 @@
 //! `# Notes` block, spending no extra context tokens over the pre-weaving
 //! format. [`summarise_with_progress`](LlamaSummariser::summarise_with_progress)
 //! reports two-phase progress (`Prefill { done, total }` per prompt chunk,
-//! then `Generate { done, max }` per token) so a caller-side progress bar
-//! does not sit pinned at 0% through the prefill stretch.
+//! then `Generate { done, max, text }` per token) so a caller-side progress
+//! indicator does not sit at 0% through the prefill stretch and the caller can
+//! show the summary as it is written.
 //!
 //! # Attachments feed
 //!
@@ -176,22 +177,27 @@ mod ollama;
 #[cfg(feature = "external-ollama")]
 pub use ollama::OllamaSummariser;
 
-/// A phase + position of an in-progress summarise, for a two-phase determinate
-/// bar (#69).
+/// A phase + position of an in-progress summarise (#69).
 ///
 /// A long summarise spends its first stretch decoding the prompt — transcript +
 /// notes — into the KV cache (`Prefill`), then writes the summary token by
 /// token (`Generate`). Prefill produces NO output and, for a long meeting, runs
-/// for many seconds: reporting only generation (the prior behaviour) left the
-/// bar pinned at 0% for that whole stretch. The caller maps each phase onto its
-/// own labelled, determinate `OperationProgress` so the bar reflects both.
+/// for many seconds: reporting only generation would leave a progress indicator
+/// pinned at 0% for that whole stretch. The caller maps each phase onto its own
+/// labelled `OperationProgress`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SummariseProgress {
+pub enum SummariseProgress<'a> {
     /// Decoding the prompt into the KV cache. `done`/`total` are prompt-token
     /// counts; `done` reaches `total` as the final chunk is decoded.
     Prefill { done: usize, total: usize },
-    /// Generating the summary. `done`/`max` are output-token counts.
-    Generate { done: usize, max: usize },
+    /// Generating the summary. `done`/`max` are output-token counts. `text` is
+    /// the whole summary written so far: it only ever grows between ticks and
+    /// never includes a leading `<think>` block.
+    Generate {
+        done: usize,
+        max: usize,
+        text: &'a str,
+    },
 }
 
 /// Runtime knobs for the summariser. Defaults follow the cross-cutting
@@ -370,11 +376,21 @@ fn get_or_init_backend() -> Result<&'static LlamaBackend, Error> {
 /// when the `gpu_acceleration` setting is on, or `0` to force CPU even in a GPU
 /// build (see `architecture/cross-cutting.md` — "GPU portability").
 pub const fn gpu_layers() -> u32 {
-    #[cfg(any(feature = "vulkan", feature = "metal", feature = "cuda", feature = "rocm"))]
+    #[cfg(any(
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm"
+    ))]
     {
         u32::MAX
     }
-    #[cfg(not(any(feature = "vulkan", feature = "metal", feature = "cuda", feature = "rocm")))]
+    #[cfg(not(any(
+        feature = "vulkan",
+        feature = "metal",
+        feature = "cuda",
+        feature = "rocm"
+    )))]
     {
         0
     }
@@ -478,10 +494,10 @@ impl LlamaSummariser {
     ///
     /// The callback is invoked with [`SummariseProgress`]: `Prefill` ticks as
     /// the prompt is decoded chunk by chunk, then `Generate` ticks after each
-    /// generated token. `ipc-bridge` maps each phase onto a labelled
-    /// `AppEvent::OperationProgress` (a determinate bar per phase). It is
-    /// throttled by the caller, not here — the callback is cheap (an
-    /// `Instant` check + maybe a broadcast send). Kept a concrete method (not on
+    /// generated token, carrying the summary text so far. `ipc-bridge` maps the
+    /// phases onto `AppEvent::OperationProgress` and the text onto batched
+    /// `AppEvent::SummaryToken`s. Throttling and batching are the caller's job,
+    /// so the per-token callback must be cheap. Kept a concrete method (not on
     /// the `common` `Summariser` trait) so the trait stays minimal for its other
     /// impls; `ipc-bridge` holds the concrete `Arc<LlamaSummariser>`.
     pub fn summarise_with_progress(
@@ -490,7 +506,7 @@ impl LlamaSummariser {
         notes: &[NoteBlock],
         attachments_markdown: &str,
         system_prompt: &str,
-        mut on_progress: impl FnMut(SummariseProgress),
+        mut on_progress: impl FnMut(SummariseProgress<'_>),
     ) -> AppResult<String> {
         let prompt = self.build_prompt(transcript, notes, attachments_markdown, system_prompt)?;
         let raw = self.generate_with_progress(&prompt, &mut on_progress)?;
@@ -514,11 +530,7 @@ impl LlamaSummariser {
     /// the method is concrete on a type that always holds a local `LlamaModel`,
     /// so there is no remote-backend path and no remote-backend guard.
     /// `ipc-bridge` holds the concrete `Arc<LlamaSummariser>`.
-    pub fn translate_segment(
-        &self,
-        text: &str,
-        target_language: &str,
-    ) -> AppResult<String> {
+    pub fn translate_segment(&self, text: &str, target_language: &str) -> AppResult<String> {
         let instruction = format!(
             "Translate the following text into {target_language}. \
              Output only the translation, with no preamble, explanation, or commentary.\n\n\
@@ -708,9 +720,11 @@ impl LlamaSummariser {
     /// `AppError::ModelLoad` if the vision projector was never built;
     /// `AppError::Inference` on any decode/tokenise/eval failure.
     pub fn image_to_markdown(&self, png: &[u8]) -> AppResult<String> {
-        let vision = self.vision.get().ok_or_else(|| Error::Inference(
-            "image_to_markdown called before ensure_vision built the projector".to_string(),
-        ))?;
+        let vision = self.vision.get().ok_or_else(|| {
+            Error::Inference(
+                "image_to_markdown called before ensure_vision built the projector".to_string(),
+            )
+        })?;
         // Serialise OCR on the shared mtmd context (see the `vision` field doc).
         let mtmd_ctx = vision
             .lock()
@@ -729,7 +743,8 @@ impl LlamaSummariser {
 /// validated `doc-vlm-spike` (`GEMMA_INSTRUCTION`). The media marker is appended
 /// AFTER this text (Gemma's marker-last placement); `MtmdContext::tokenize`
 /// splits the prompt on the marker and inserts the encoded page image there.
-const GEMMA_OCR_INSTRUCTION: &str = "Convert this document page to clean, well-structured markdown. \
+const GEMMA_OCR_INSTRUCTION: &str =
+    "Convert this document page to clean, well-structured markdown. \
      Preserve headings, lists, and tables. For tables use GitHub \
      pipe-table syntax. Output only the markdown content, no preamble.";
 
@@ -752,11 +767,7 @@ impl LlamaSummariser {
     /// text+image is tokenised into mtmd chunks, prefilled via `eval_chunks`,
     /// then greedily decoded with an EOG stop and incremental UTF-8
     /// detokenisation.
-    fn run_image_to_markdown(
-        &self,
-        mtmd_ctx: &MtmdContext,
-        png: &[u8],
-    ) -> Result<String, Error> {
+    fn run_image_to_markdown(&self, mtmd_ctx: &MtmdContext, png: &[u8]) -> Result<String, Error> {
         let backend = get_or_init_backend()?;
 
         // Decode the page image (stb_image inside mtmd). Image analogue of the
@@ -810,7 +821,7 @@ impl LlamaSummariser {
             n_past,
             self.config.max_tokens,
             &self.config.sampling,
-            |_done| {},
+            |_done, _text| {},
         )?;
 
         Ok(strip_code_fence(&strip_think_block(&markdown)))
@@ -964,7 +975,7 @@ impl LlamaSummariser {
     fn generate_with_progress(
         &self,
         prompt: &str,
-        on_progress: &mut dyn FnMut(SummariseProgress),
+        on_progress: &mut dyn FnMut(SummariseProgress<'_>),
     ) -> Result<String, Error> {
         generate_with_config(&self.model, &self.config, prompt, on_progress)
     }
@@ -985,13 +996,12 @@ fn generate_with_config(
     model: &LlamaModel,
     config: &SummariserConfig,
     prompt: &str,
-    on_progress: &mut dyn FnMut(SummariseProgress),
+    on_progress: &mut dyn FnMut(SummariseProgress<'_>),
 ) -> Result<String, Error> {
     let backend = get_or_init_backend()?;
 
-    let n_ctx = NonZeroU32::new(config.n_ctx).ok_or_else(|| {
-        Error::ContextOverflow("n_ctx must be non-zero".to_string())
-    })?;
+    let n_ctx = NonZeroU32::new(config.n_ctx)
+        .ok_or_else(|| Error::ContextOverflow("n_ctx must be non-zero".to_string()))?;
 
     // The K/V cache type is left at llama.cpp's `f16` default. Quantising it
     // buys context headroom but costs summary quality; if it is ever traded
@@ -1063,7 +1073,13 @@ fn generate_with_config(
         n_past,
         max_tokens,
         &config.sampling,
-        |done| on_progress(SummariseProgress::Generate { done, max: max_tokens }),
+        |done, raw| {
+            on_progress(SummariseProgress::Generate {
+                done,
+                max: max_tokens,
+                text: visible_reply(raw),
+            })
+        },
     )?;
 
     Ok(text)
@@ -1077,7 +1093,8 @@ fn generate_with_config(
 /// reused (cleared each iteration) rather than reallocated per token.
 /// `on_token` is called after each generated token with the running count —
 /// `max_tokens` itself on the EOG token, so a caller reporting progress can
-/// jump straight to 100 % rather than getting stuck one token short.
+/// jump straight to 100 % rather than getting stuck one token short — and the
+/// text decoded so far.
 ///
 /// Shared by [`generate_with_config`] (text-prompt prefill) and
 /// [`LlamaSummariser::run_image_to_markdown`] (mtmd image prefill): the two
@@ -1090,7 +1107,7 @@ fn greedy_decode(
     mut n_past: i32,
     max_tokens: usize,
     sampling: &Sampling,
-    mut on_token: impl FnMut(usize),
+    mut on_token: impl FnMut(usize, &str),
 ) -> Result<String, Error> {
     let mut sampler = sampling.chain();
     let mut decoder = UTF_8.new_decoder();
@@ -1101,7 +1118,7 @@ fn greedy_decode(
         sampler.accept(token);
 
         if model.is_eog_token(token) {
-            on_token(max_tokens);
+            on_token(max_tokens, &text);
             break;
         }
 
@@ -1109,7 +1126,7 @@ fn greedy_decode(
             .token_to_piece(token, &mut decoder, true, None)
             .map_err(|e| Error::Inference(format!("token_to_piece: {e}")))?;
         text.push_str(&piece);
-        on_token(i + 1);
+        on_token(i + 1, &text);
 
         batch.clear();
         batch
@@ -1150,10 +1167,8 @@ fn model_turn_prompt(model: &LlamaModel, content: &str) -> String {
 /// to exactly one token. Falls back to Gemma 2/3 strings if neither pair
 /// maps to single tokens.
 fn detect_model_turn_markers(model: &LlamaModel) -> (&'static str, &'static str) {
-    let candidates: &[(&str, &str)] = &[
-        ("<|turn>", "<turn|>"),
-        ("<start_of_turn>", "<end_of_turn>"),
-    ];
+    let candidates: &[(&str, &str)] =
+        &[("<|turn>", "<turn|>"), ("<start_of_turn>", "<end_of_turn>")];
     for &(open, close) in candidates {
         let open_toks = model.str_to_token(open, AddBos::Never).unwrap_or_default();
         let close_toks = model.str_to_token(close, AddBos::Never).unwrap_or_default();
@@ -1223,8 +1238,7 @@ pub fn render_user_content(
             out.push('\n');
         }
 
-        let unanchored: Vec<&NoteBlock> =
-            notes.iter().filter(|n| n.at_ms.is_none()).collect();
+        let unanchored: Vec<&NoteBlock> = notes.iter().filter(|n| n.at_ms.is_none()).collect();
         if !unanchored.is_empty() {
             out.push_str("\n# Notes (no timestamp)\n\n");
             for note in unanchored {
@@ -1290,6 +1304,21 @@ fn strip_think_block(s: &str) -> String {
         }
     } else {
         s.trim().to_string()
+    }
+}
+
+/// The part of partial model output `raw` that belongs to the reply: a leading
+/// `<think>` block is withheld, so this is empty while the output is still
+/// inside one, or could still be opening one. On a growing `raw` the result only
+/// grows, and ends equal to [`strip_think_block`] (trailing whitespace aside).
+fn visible_reply(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    match trimmed.strip_prefix("<think>") {
+        Some(rest) => rest
+            .split_once("</think>")
+            .map_or("", |(_, reply)| reply.trim_start()),
+        None if "<think>".starts_with(trimmed) => "",
+        None => trimmed,
     }
 }
 
@@ -1521,14 +1550,23 @@ mod tests {
     fn generation_budget_rejects_prompt_that_starves_generation() {
         let n_ctx = 1_000;
         let prompt_tokens = 950;
-        assert!(prompt_tokens < n_ctx as usize, "precondition: the prompt itself fits");
+        assert!(
+            prompt_tokens < n_ctx as usize,
+            "precondition: the prompt itself fits"
+        );
 
         let err = fit_generation_budget(prompt_tokens, 100, n_ctx)
             .expect_err("prompt that starves generation must be rejected");
         match err {
             Error::ContextOverflow(msg) => {
-                assert!(msg.contains("950"), "error must report the prompt size: {msg}");
-                assert!(msg.contains("1000"), "error must report the context window: {msg}");
+                assert!(
+                    msg.contains("950"),
+                    "error must report the prompt size: {msg}"
+                );
+                assert!(
+                    msg.contains("1000"),
+                    "error must report the context window: {msg}"
+                );
             }
             other => panic!("expected ContextOverflow, got {other:?}"),
         }
@@ -1578,9 +1616,23 @@ mod tests {
     /// offloads all layers (`u32::MAX` → `i32::MAX` inside `with_n_gpu_layers`).
     #[test]
     fn gpu_layers_matches_compiled_backend() {
-        #[cfg(any(feature = "vulkan", feature = "metal", feature = "cuda", feature = "rocm"))]
-        assert_eq!(gpu_layers(), u32::MAX, "a GPU feature must offload all layers");
-        #[cfg(not(any(feature = "vulkan", feature = "metal", feature = "cuda", feature = "rocm")))]
+        #[cfg(any(
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm"
+        ))]
+        assert_eq!(
+            gpu_layers(),
+            u32::MAX,
+            "a GPU feature must offload all layers"
+        );
+        #[cfg(not(any(
+            feature = "vulkan",
+            feature = "metal",
+            feature = "cuda",
+            feature = "rocm"
+        )))]
         assert_eq!(gpu_layers(), 0, "the default build must stay CPU-only");
     }
 
@@ -1651,7 +1703,10 @@ mod tests {
         assert!(body.contains("# Notes"));
         assert!(body.contains("- action item one"));
         // No anchored note → the plain transcript carries NO per-line timestamp.
-        assert!(!body.contains("[0:00]"), "unanchored path must not timestamp lines");
+        assert!(
+            !body.contains("[0:00]"),
+            "unanchored path must not timestamp lines"
+        );
     }
 
     #[test]
@@ -1659,7 +1714,10 @@ mod tests {
         let transcript = vec![seg("just one line", None)];
         let body = render_user_content(&transcript, &[], "");
         assert!(body.contains("just one line"));
-        assert!(!body.contains(": just one line"), "no speaker prefix expected");
+        assert!(
+            !body.contains(": just one line"),
+            "no speaker prefix expected"
+        );
         assert!(body.contains("(no notes taken)"));
     }
 
@@ -1674,7 +1732,10 @@ mod tests {
         let notes = vec![note(Some(60_000), "follow up on budget")];
         let body = render_user_content(&transcript, &notes, "");
 
-        assert!(body.contains("woven in"), "weaving heading expected: {body}");
+        assert!(
+            body.contains("woven in"),
+            "weaving heading expected: {body}"
+        );
         let note_pos = body.find("NOTE — follow up on budget").expect("note line");
         let open_pos = body.find("Alice: opening remarks").expect("open line");
         let late_pos = body.find("Bob: later point").expect("late line");
@@ -1693,7 +1754,10 @@ mod tests {
         let body = render_user_content(&transcript, &notes, "");
         let seg_pos = body.find("Cara: said this").expect("seg");
         let note_pos = body.find("NOTE — wrote this").expect("note");
-        assert!(seg_pos < note_pos, "transcript ranks before a note at the same ms");
+        assert!(
+            seg_pos < note_pos,
+            "transcript ranks before a note at the same ms"
+        );
     }
 
     #[test]
@@ -1705,7 +1769,9 @@ mod tests {
         ];
         let body = render_user_content(&transcript, &notes, "");
         let woven = body.find("anchored thought").expect("anchored");
-        let trailing_header = body.find("# Notes (no timestamp)").expect("trailing header");
+        let trailing_header = body
+            .find("# Notes (no timestamp)")
+            .expect("trailing header");
         let trailing = body.find("pre-meeting agenda").expect("unanchored");
         assert!(woven < trailing_header && trailing_header < trailing);
     }
@@ -1741,9 +1807,14 @@ mod tests {
         let header = body
             .find("# Reference material (attachments)")
             .expect("leading attachments header");
-        let attachment = body.find("## Attachment: agenda.txt").expect("attachment header");
+        let attachment = body
+            .find("## Attachment: agenda.txt")
+            .expect("attachment header");
         let transcript_pos = body.find("# Transcript").expect("transcript header");
-        assert!(header < attachment, "reference-material header leads the section");
+        assert!(
+            header < attachment,
+            "reference-material header leads the section"
+        );
         assert!(
             attachment < transcript_pos,
             "attachments render BEFORE the transcript (leading, not woven)"
@@ -1799,6 +1870,26 @@ mod tests {
         assert_eq!(strip_think_block(raw), "");
     }
 
+    #[test]
+    fn visible_reply_grows_to_the_stripped_output() {
+        for raw in [
+            "<think>reasoning here</think>\n\n# Summary\n\n- café",
+            "# Summary\n\n- point",
+            "<b>bold</b> start",
+        ] {
+            let mut shown = "";
+            for (end, ch) in raw.char_indices() {
+                let next = visible_reply(&raw[..end + ch.len_utf8()]);
+                assert!(
+                    next.starts_with(shown),
+                    "{next:?} does not extend {shown:?}"
+                );
+                shown = next;
+            }
+            assert_eq!(shown, strip_think_block(raw));
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Error mapping — template missing is a hard InvalidInput, never a panic
     // -----------------------------------------------------------------------
@@ -1852,10 +1943,8 @@ mod tests {
         // The fallback must be the Gemma 2/3 pair so tests without a GGUF do not panic.
         // Validate the fallback path directly (detect_model_turn_markers is called
         // with a real LlamaModel only in gated tests).
-        let candidates: &[(&str, &str)] = &[
-            ("<|turn>", "<turn|>"),
-            ("<start_of_turn>", "<end_of_turn>"),
-        ];
+        let candidates: &[(&str, &str)] =
+            &[("<|turn>", "<turn|>"), ("<start_of_turn>", "<end_of_turn>")];
         // The second candidate is the expected fallback.
         let fallback = candidates[1];
         assert_eq!(fallback.0, "<start_of_turn>");

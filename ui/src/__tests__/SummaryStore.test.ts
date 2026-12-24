@@ -30,6 +30,7 @@ function resetStore() {
     summaryMarkdown: null,
     summarising: false,
     autoPending: {},
+    streaming: {},
     meetingId: null,
     lastError: null,
   });
@@ -123,6 +124,49 @@ describe("useSummaryStore", () => {
     await useSummaryStore.getState().save(MEETING, "edited summary");
     expect(saveSummary).toHaveBeenCalledWith(MEETING, "edited summary");
     expect(useSummaryStore.getState().summaryMarkdown).toBe("edited summary");
+  });
+
+  it("summary_token appends to the meeting's streaming buffer", () => {
+    const { handleEvent } = useSummaryStore.getState();
+    handleEvent({ kind: "summary_token", meeting_id: MEETING, token: "## Sum" });
+    handleEvent({ kind: "summary_token", meeting_id: MEETING, token: "mary" });
+    handleEvent({ kind: "summary_token", meeting_id: "other-meeting", token: "no" });
+
+    expect(useSummaryStore.getState().streaming[MEETING]).toBe("## Summary");
+    expect(useSummaryStore.getState().streaming["other-meeting"]).toBe("no");
+  });
+
+  it("summary_ready replaces the streamed buffer with the persisted summary", async () => {
+    vi.mocked(getSummary).mockResolvedValueOnce("persisted");
+    useSummaryStore.setState({
+      summarising: true,
+      meetingId: MEETING,
+      streaming: { [MEETING]: "partial" },
+    });
+
+    useSummaryStore
+      .getState()
+      .handleEvent({ kind: "summary_ready", meeting_id: MEETING });
+
+    await vi.waitFor(() => {
+      expect(useSummaryStore.getState().summaryMarkdown).toBe("persisted");
+      expect(useSummaryStore.getState().streaming[MEETING]).toBeUndefined();
+    });
+  });
+
+  it("summary_unavailable discards the streamed buffer", () => {
+    useSummaryStore.setState({
+      summaryMarkdown: "previous",
+      meetingId: MEETING,
+      streaming: { [MEETING]: "partial" },
+    });
+
+    useSummaryStore
+      .getState()
+      .handleEvent({ kind: "summary_unavailable", meeting_id: MEETING });
+
+    expect(useSummaryStore.getState().streaming[MEETING]).toBeUndefined();
+    expect(useSummaryStore.getState().summaryMarkdown).toBe("previous");
   });
 
   it("save rolls back the optimistic edit and sets lastError when save_summary rejects", async () => {

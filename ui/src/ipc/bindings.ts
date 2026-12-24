@@ -1235,6 +1235,14 @@ export type AppEvent =
  */
 { kind: "diarization_complete"; meeting_id: MeetingId; speaker_count: number } | 
 /**
+ * The next chunk of the summary being generated for this meeting, in order.
+ * The producer batches model tokens into chunks. Lossy (broadcast bus): the
+ * webview shows the accumulated text only until `SummaryReady`, when the
+ * persisted `summary.md` replaces it, or `SummaryUnavailable`, which
+ * discards it.
+ */
+{ kind: "summary_token"; meeting_id: MeetingId; token: string } | 
+/**
  * Summary generation finished; `summary.md` now exists for this meeting.
  */
 { kind: "summary_ready"; meeting_id: MeetingId } | 
@@ -1249,10 +1257,11 @@ export type AppEvent =
  */
 { kind: "summary_queued"; meeting_id: MeetingId } | 
 /**
- * A post-stop automatic summary will NOT produce a summary: it was deferred
- * (a new recording started and claimed the model) or it failed. The webview
- * clears the queued/busy state and falls back to the manual `Summarise`
- * action. Distinct from `SummaryReady`, which means `summary.md` now exists.
+ * A summarise run will NOT produce a summary: it failed (user-triggered or
+ * automatic), or a post-stop auto-summary was deferred (a new recording
+ * started and claimed the model). The webview clears the queued/busy state
+ * and any streamed text, and falls back to the manual `Summarise` action.
+ * Distinct from `SummaryReady`, which means `summary.md` now exists.
  */
 { kind: "summary_unavailable"; meeting_id: MeetingId } | 
 /**

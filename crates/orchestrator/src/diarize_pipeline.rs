@@ -534,11 +534,34 @@ fn foreign_word_spans(segments: &[Segment], label: &str) -> Vec<(u64, u64)> {
     out
 }
 
-/// True when `w` lies within [`HANDOVER_GUARD_MS`] of `other`.
-fn within_guard(w: &TimedWord, other: (u64, u64)) -> bool {
-    let (o_start, o_end) = other;
-    w.start_ms < o_end.saturating_add(HANDOVER_GUARD_MS)
-        && o_start < w.end_ms.saturating_add(HANDOVER_GUARD_MS)
+/// Index over foreign spans answering "does a word lie within
+/// [`HANDOVER_GUARD_MS`] of any of them?" in O(log N).
+struct GuardIndex {
+    /// `(start_ms, max end_ms over this and every earlier-starting span)`,
+    /// sorted by start. The running max keeps a long span visible past
+    /// later-starting spans that end sooner.
+    spans: Vec<(u64, u64)>,
+}
+
+impl GuardIndex {
+    fn new(mut spans: Vec<(u64, u64)>) -> Self {
+        spans.sort_unstable();
+        let mut max_end = 0;
+        for (_, end) in &mut spans {
+            max_end = max_end.max(*end);
+            *end = max_end;
+        }
+        Self { spans }
+    }
+
+    /// True when `w` lies within [`HANDOVER_GUARD_MS`] of some span. Words may
+    /// be queried in any order.
+    fn rejects(&self, w: &TimedWord) -> bool {
+        let reach = w.end_ms.saturating_add(HANDOVER_GUARD_MS);
+        let n = self.spans.partition_point(|&(start, _)| start < reach);
+        n.checked_sub(1)
+            .is_some_and(|i| w.start_ms < self.spans[i].1.saturating_add(HANDOVER_GUARD_MS))
+    }
 }
 
 /// Select the audio eligible to build `label`'s voiceprint: the word-level
@@ -564,12 +587,12 @@ pub(crate) fn voiceprint_word_clips(segments: &[Segment], label: &str) -> Vec<Ti
     if words.is_empty() {
         return Vec::new();
     }
-    let foreign = foreign_word_spans(segments, label);
+    let foreign = GuardIndex::new(foreign_word_spans(segments, label));
 
     let mut clips: Vec<TimedWord> = Vec::new();
     let mut current: Vec<TimedWord> = Vec::new();
     for w in &words {
-        let rejected = foreign.iter().any(|&other| within_guard(w, other));
+        let rejected = foreign.rejects(w);
         let gap = current
             .last()
             .is_some_and(|last| w.start_ms.saturating_sub(last.end_ms) > MAX_CLIP_GAP_MS);

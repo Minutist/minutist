@@ -1985,4 +1985,32 @@ mod voiceprint_selection {
         ];
         assert!(voiceprint_word_clips(&segments, "A").is_empty());
     }
+
+    /// A long foreign span keeps guarding words after a later-starting short
+    /// foreign span has already ended.
+    #[test]
+    fn long_foreign_span_outlasts_later_short_ones() {
+        let segments = vec![
+            seg(2000, 10_000, "B", Vec::new()),
+            seg(3000, 3100, "C", Vec::new()),
+            seg(4000, 4100, "C", Vec::new()),
+            seg(
+                5000,
+                6200,
+                "A",
+                vec![word(5000, 5600, "a"), word(5700, 6200, "b")],
+            ),
+            seg(
+                12_000,
+                13_200,
+                "A",
+                vec![word(12_000, 12_600, "c"), word(12_700, 13_200, "d")],
+            ),
+        ];
+
+        assert_eq!(
+            spans(&voiceprint_word_clips(&segments, "A")),
+            vec![(12_000, 13_200)],
+        );
+    }
 }

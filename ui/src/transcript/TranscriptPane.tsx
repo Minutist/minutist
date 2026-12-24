@@ -101,11 +101,11 @@ function ReprocessProgress({
     : null;
   const label = op?.label ?? "Starting…";
 
-  const elapsedMs = startedMs !== null ? Math.max(0, nowMs - startedMs) : 0;
+  const elapsedMs = startedMs !== null ? Math.max(0, nowMs - startedMs) : null;
   // A rough ETA from the determinate fraction; suppressed below 3 % so the first
   // ticks don't show a wildly swinging estimate.
   const etaMs =
-    determinate && (fraction as number) > 0.03
+    elapsedMs !== null && determinate && (fraction as number) > 0.03
       ? (elapsedMs * (1 - (fraction as number))) / (fraction as number)
       : null;
 
@@ -135,7 +135,7 @@ function ReprocessProgress({
       <span className="transcript-pane__progress-text tnum">
         {label}
         {pct !== null ? ` · ${pct}%` : ""}
-        {` · ${formatClock(elapsedMs)} elapsed`}
+        {elapsedMs !== null ? ` · ${formatClock(elapsedMs)} elapsed` : ""}
         {etaMs !== null ? ` · ~${formatClock(etaMs)} left` : ""}
       </span>
     </div>

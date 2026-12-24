@@ -18,6 +18,7 @@ import { useModelsStore } from "../state/models";
 import { useRecordingStore } from "../state/recording";
 import { useOperationProgressStore } from "../state/operation-progress";
 import { OperationIndicator } from "./OperationIndicator";
+import { ExportButton } from "./ExportButton";
 import {
   SUMMARY_PRESETS,
   SUMMARY_PRESET_LABELS,
@@ -201,6 +202,14 @@ export function SummaryView({ meetingId }: SummaryViewProps) {
                 >
                   Edit
                 </button>
+              )}
+              {hasSummary && (
+                <ExportButton
+                  key={meetingId}
+                  meetingId={meetingId}
+                  kind="summary"
+                  className="summary-view__action"
+                />
               )}
             </>
           )}

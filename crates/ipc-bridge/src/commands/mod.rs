@@ -31,7 +31,7 @@
 //!
 //! Commands are grouped by domain into submodules (`device`, `recording`,
 //! `models`, `settings_commands`, `notes`, `attachments_commands`,
-//! `meetings`, `collections_commands`, `summary`, `chat_commands`, `translation`,
+//! `meetings`, `export`, `collections_commands`, `summary`, `chat_commands`, `translation`,
 //! `voiceprints`). Every item any submodule exposes is re-exported here at
 //! the flat `commands::name` path, so callers (including
 //! `tauri::generate_handler!` in `lib.rs`) are unaffected by this internal
@@ -70,6 +70,7 @@ mod attachments_commands;
 mod chat_commands;
 mod collections_commands;
 mod device;
+mod export;
 mod meetings;
 mod models;
 mod notes;
@@ -95,6 +96,7 @@ pub use attachments_commands::*;
 pub use chat_commands::*;
 pub use collections_commands::*;
 pub use device::*;
+pub use export::*;
 pub use meetings::*;
 pub use models::*;
 pub use notes::*;

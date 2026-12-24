@@ -35,6 +35,11 @@ vi.mock("../ipc/meetings", () => ({
   setSpeakerName: vi.fn().mockResolvedValue({}),
 }));
 
+vi.mock("../ipc/export", () => ({
+  exportMeeting: vi.fn().mockResolvedValue(undefined),
+}));
+
+import { exportMeeting } from "../ipc/export";
 import { TranscriptPane, formatTimestamp } from "../transcript/TranscriptPane";
 import { useRecordingStore } from "../state/recording";
 import { useCrossRefStore } from "../state/cross-ref";
@@ -874,5 +879,59 @@ describe("TranscriptPane recognition provenance", () => {
     expect(within(row).getByText("Requested language")).toBeInTheDocument();
     expect(within(row).getByText("Engine-reported language")).toBeInTheDocument();
     expect(within(row).queryByText("Routing estimate")).not.toBeInTheDocument();
+  });
+});
+
+describe("TranscriptPane export", () => {
+  afterEach(() => {
+    cleanup();
+    act(() => {
+      useRecordingStore.setState({ state: { kind: "idle" }, transcript: [] });
+      useMeetingsStore.setState({ openMeetingId: null, openMeetingState: null });
+    });
+  });
+
+  function openSaved(transcript: Segment[]) {
+    act(() => {
+      useRecordingStore.setState({ state: { kind: "idle" }, transcript: [] });
+      useMeetingsStore.setState({
+        openMeetingId: "meeting-0001",
+        openMeetingState: {
+          meta: { uuid: "meeting-0001", speaker_names: {} },
+          transcript,
+        } as unknown as MeetingState,
+      });
+    });
+  }
+
+  it("exports a saved transcript", async () => {
+    openSaved([makeSegment(0, "hello")]);
+    render(<TranscriptPane />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Export…" }));
+    });
+    expect(exportMeeting).toHaveBeenCalledWith("meeting-0001", "transcript");
+  });
+
+  it("offers no export without segments", () => {
+    openSaved([]);
+    render(<TranscriptPane />);
+    expect(
+      screen.queryByRole("button", { name: "Export…" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers no export for a live transcript", () => {
+    openSaved([makeSegment(0, "hello")]);
+    act(() => {
+      useRecordingStore.setState({
+        state: { kind: "recording", meeting_id: "meeting-0001" },
+        transcript: [makeSegment(0, "live")],
+      } as unknown as Parameters<typeof useRecordingStore.setState>[0]);
+    });
+    render(<TranscriptPane />);
+    expect(
+      screen.queryByRole("button", { name: "Export…" }),
+    ).not.toBeInTheDocument();
   });
 });

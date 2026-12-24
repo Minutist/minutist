@@ -1939,3 +1939,85 @@ fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) {
     }
     std::fs::copy(src, dst).unwrap_or_else(|e| panic!("link/copy {src:?} -> {dst:?}: {e}"));
 }
+
+// -----------------------------------------------------------------------
+// Export: default file name and content selection.
+// -----------------------------------------------------------------------
+
+#[test]
+fn export_file_name_strips_characters_no_filesystem_accepts() {
+    let name = export_file_name(
+        " ../Q3: plan/review? <draft>|\"v2\"\n. ",
+        "2026-06-02T23:30:00Z",
+        &chrono::Utc,
+        "md",
+    );
+    assert_eq!(name, "-Q3- plan-review- -draft---v2---2026-06-02.md");
+}
+
+#[test]
+fn export_file_name_bounds_length_and_survives_empty_input() {
+    let long = export_file_name(
+        &"é".repeat(400),
+        "2026-06-02T00:00:00Z",
+        &chrono::Utc,
+        "json",
+    );
+    assert!(long.len() <= 255, "{} bytes", long.len());
+    assert!(long.ends_with("-2026-06-02.json"));
+
+    assert_eq!(
+        export_file_name(" .. ", "not a timestamp", &chrono::Utc, "md"),
+        "meeting-undated.md"
+    );
+}
+
+#[test]
+fn export_file_name_dates_the_meeting_in_the_given_timezone() {
+    let east = chrono::FixedOffset::east_opt(10 * 3600).expect("offset");
+    assert_eq!(
+        export_file_name("Sync", "2026-06-02T23:30:00Z", &east, "md"),
+        "Sync-2026-06-03.md"
+    );
+}
+
+#[test]
+fn export_document_selects_summary_or_transcript() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path();
+    let meeting_id = write_synthetic_meeting(
+        root,
+        "Planning",
+        "2026-06-02T15:00:00Z",
+        Some("first agenda item"),
+    );
+    save_summary_inner(root, meeting_id, "## Summary\n").expect("write summary");
+
+    let summary = export_document(root, meeting_id, ExportKind::Summary, &chrono::Utc)
+        .expect("summary export");
+    assert_eq!(summary.file_name, "Planning-2026-06-02.md");
+    assert_eq!(summary.bytes, b"## Summary\n");
+
+    let transcript = export_document(root, meeting_id, ExportKind::Transcript, &chrono::Utc)
+        .expect("transcript export");
+    assert_eq!(transcript.file_name, "Planning-2026-06-02.json");
+    let segments: Vec<Segment> =
+        serde_json::from_slice(&transcript.bytes).expect("exported JSON parses");
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].text, "first agenda item");
+}
+
+#[test]
+fn export_document_without_content_is_an_error() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path();
+    let meeting_id = write_synthetic_meeting(root, "Empty", "2026-06-02T15:00:00Z", None);
+
+    for kind in [ExportKind::Summary, ExportKind::Transcript] {
+        let result = export_document(root, meeting_id, kind, &chrono::Utc);
+        assert!(
+            matches!(result, Err(AppError::InvalidInput { .. })),
+            "{kind:?}: {result:?}"
+        );
+    }
+}

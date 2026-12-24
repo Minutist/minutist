@@ -821,7 +821,7 @@ See `crates/embedder/src/lib.rs` for implementation detail.
 
 ### `ipc-bridge`
 **Crate:** `crates/ipc-bridge`
-**Owns:** the Tauri command + event surface (61 commands) and three custom
+**Owns:** the Tauri command + event surface (62 commands) and three custom
 URI-scheme resolvers (`meetingasset:`, `attachment:`, `meetingrecording:`).
 tauri-specta generates the TypeScript bindings the webview consumes.
 
@@ -832,7 +832,7 @@ without a running Tauri app.
 list/ensure; notes (JSON + CRDT/Yjs binding) and note images; attachments
 (add/list/open/remove + conversion); meeting list/open/rename/
 delete(soft)/restore/purge/collections; reprocess (re-transcribe +
-re-diarize); summarise; chat
+re-diarize); summarise; summary / transcript export; chat
 (send/cancel/session CRUD) and the live in-meeting co-pilot; translation;
 voiceprint/identity management; diagnostics; and the connected-tier tunnel
 pairing, account erasure, and sync commands. `stop_recording` also upserts
@@ -852,6 +852,13 @@ edge (both are reached only through `Orchestrator`), and **no**
 through `AccountControl` / `SyncControl` trait seams (`DisabledAccount` /
 `DisabledSync` in the free build), with `app-main` injecting the concrete
 implementation.
+
+**Export (`tauri-plugin-dialog` edge):** `export_meeting(meeting_id, kind)`
+reads `summary.md` or the transcript segments, opens the native Save-As dialog
+from Rust with a `{title}-{YYYY-MM-DD}` default name, and writes the chosen
+file itself. No path crosses IPC, so the webview has no dialog or fs capability
+for it; `app-main` only registers the plugin. This is the one write outside the
+app's data directories, and only to the destination the user picks.
 
 **Event bus:** `IpcState::event_tx` is one `broadcast::Sender<AppEvent>`
 cloned from `app-main`'s single instance and shared with `Orchestrator` and

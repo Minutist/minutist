@@ -21,6 +21,11 @@ vi.mock("../ipc/summary", () => ({
   saveSummary: vi.fn().mockResolvedValue(undefined),
 }));
 
+vi.mock("../ipc/export", () => ({
+  exportMeeting: vi.fn().mockResolvedValue(undefined),
+}));
+
+import { exportMeeting } from "../ipc/export";
 import { SummaryView, renderSummaryMarkdown } from "../shell/SummaryView";
 import { useSummaryStore } from "../state/summary";
 import { useModelsStore } from "../state/models";
@@ -113,6 +118,23 @@ describe("SummaryView (FR-30)", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/Generating summary/i);
 
     act(() => resolveCall());
+  });
+
+  it("offers Export only when a summary exists and exports it", async () => {
+    vi.mocked(getSummary).mockResolvedValue(null);
+    render(<SummaryView meetingId={MEETING} />);
+    await waitFor(() => expect(getSummary).toHaveBeenCalled());
+    expect(
+      screen.queryByRole("button", { name: "Export…" }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      useSummaryStore.setState({ summaryMarkdown: "## Done" });
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Export…" }));
+    });
+    expect(exportMeeting).toHaveBeenCalledWith(MEETING, "summary");
   });
 
   it("renders the summary markdown on the reading sheet", async () => {

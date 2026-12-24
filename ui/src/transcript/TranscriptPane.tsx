@@ -23,6 +23,7 @@ import type { AsrProvenance, MeetingId, Segment } from "../ipc/bindings";
 import "./TranscriptPane.css";
 import { AudioMeter } from "../shell/AudioMeter";
 import { ContextMenu } from "../shell/ContextMenu";
+import { ExportButton } from "../shell/ExportButton";
 import { buildTranscriptMenuEntries } from "./transcript-context-menu";
 
 /**
@@ -240,6 +241,14 @@ function TranscriptToolbar() {
                 : "Translate"}
             </button>
           </>
+        )}
+        {transcript.length > 0 && (
+          <ExportButton
+            key={openMeetingId}
+            meetingId={openMeetingId}
+            kind="transcript"
+            className="transcript-pane__action"
+          />
         )}
       </div>
       {reprocessInFlight && (

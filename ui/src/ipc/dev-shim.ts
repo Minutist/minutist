@@ -20,6 +20,7 @@ import type {
   AppEvent,
   AttachmentEntry,
   AttachmentId,
+  ExportKind,
   AudioDevice,
   ChatSession,
   ChatSessionId,
@@ -488,6 +489,13 @@ export const devCommands = {
   // open in the shim; it just no-ops successfully.
   async openMeetingFolder(
     _meetingId: MeetingId,
+  ): Promise<Result<null, AppError>> {
+    return ok(null);
+  },
+  // No backend, so there is no dialog or file in the shim.
+  async exportMeeting(
+    _meetingId: MeetingId,
+    _kind: ExportKind,
   ): Promise<Result<null, AppError>> {
     return ok(null);
   },

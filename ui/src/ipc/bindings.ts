@@ -531,6 +531,21 @@ async openMeetingFolder(meetingId: MeetingId) : Promise<Result<null, AppError>> 
 }
 },
 /**
+ * Export a meeting's summary or transcript through a native Save-As dialog.
+ * 
+ * The default file name is `{title}-{YYYY-MM-DD}.{md|json}`. Cancelling the
+ * dialog is not an error. A meeting without the requested content is
+ * `AppError::InvalidInput` and no dialog is shown.
+ */
+async exportMeeting(meetingId: MeetingId, kind: ExportKind) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_meeting", { meetingId, kind }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * List all collections (folders), ordered by position. Reads the authoritative
  * `collections.json` (blocking file I/O on `spawn_blocking`).
  */
@@ -1817,6 +1832,18 @@ backtrace?: string | null }
  * list is ever a decision this device must make.
  */
 export type EnrolmentSnapshot = { self_enrolled: boolean; pending: PendingEnrolment[] }
+/**
+ * Which of a meeting's artefacts to export.
+ */
+export type ExportKind = 
+/**
+ * `summary.md`, written as Markdown.
+ */
+"summary" | 
+/**
+ * The transcript segments, written as JSON.
+ */
+"transcript"
 /**
  * GPU-acceleration mode (replaces the old `gpu_acceleration: bool`).
  * 

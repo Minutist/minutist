@@ -78,6 +78,8 @@ symphonia = { version = "0.6", default-features = false, features = ["aac", "iso
 # Tauri 2.x — stay on the 2.12 line supported by the pinned Rust toolchain.
 tauri = { version = "~2.12.7", features = [] }
 tauri-build = "2.4"
+# Native Save-As dialog, driven from Rust only (no JS plugin, no capability).
+tauri-plugin-dialog = "2.4"
 tauri-plugin-fs = "2.4"
 # Open the user's default browser at the pre-filled GitHub issue URL for the
 # "Report a problem" flow (issue #0014). No silent network — it hands the URL

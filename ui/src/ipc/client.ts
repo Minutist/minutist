@@ -109,6 +109,10 @@ export const commands: Commands = {
   // file explorer via `tauri-plugin-opener`; the DEV shim no-ops it.
   openMeetingFolder: (meetingId) =>
     callCommand("openMeetingFolder", [meetingId]),
+  // Save-As export of a meeting's summary or transcript; the dialog and the
+  // write are server-side. The DEV shim no-ops it.
+  exportMeeting: (meetingId, kind) =>
+    callCommand("exportMeeting", [meetingId, kind]),
   // #0015 — the offline reprocess (re-transcribe + re-diarize under one claim)
   // merges the former `reTranscribe` + `rediarizeMeeting` commands into one.
   reprocess: (meetingId) => callCommand("reprocess", [meetingId]),

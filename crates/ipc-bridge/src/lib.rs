@@ -61,6 +61,7 @@
 //! | `restore_meeting` | `()` | trash |
 //! | `purge_meeting` | `()` | trash |
 //! | `open_meeting_folder` | `()` | themed context menus (#0034) |
+//! | `export_meeting` | `()` | Save-As export of summary / transcript (#0037) |
 //! | `list_collections` | `Vec<Collection>` | meeting folders |
 //! | `create_collection` | `Collection` | meeting folders |
 //! | `rename_collection` | `()` | meeting folders |
@@ -860,6 +861,7 @@ pub fn bindings_builder() -> Builder<tauri::Wry> {
             commands::restore_meeting,
             commands::purge_meeting,
             commands::open_meeting_folder,
+            commands::export_meeting,
             commands::list_collections,
             commands::create_collection,
             commands::rename_collection,

@@ -791,6 +791,8 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
     tauri::Builder::default()
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_fs::init())
+        // Save-As dialog for summary / transcript export, opened from Rust.
+        .plugin(tauri_plugin_dialog::init())
         // Opens the user's default browser: at the pre-filled GitHub issue URL
         // for the "Report a problem" flow (#0014), and at the rauthy device-code
         // verification URL for account sign-in (WS4-A S5b). Not an app network

@@ -379,7 +379,7 @@ pub(super) fn run_drain_loop(
                     // Wait for the ASR worker to process any remaining flushes.
                     wait_for_asr_worker_drain(&flush_queue, &mut writer_cmd_rx, &mut writer);
                     // Drain any remaining transcript write commands.
-                    drain_writer_commands(&mut writer_cmd_rx, &mut writer);
+                    drain_writer_commands(&mut writer_cmd_rx, &mut writer, &flush_queue.incomplete);
                     let unboxed = *meta;
                     let result = writer.finalise(unboxed.clone()).map(|_| unboxed);
                     let _ = reply.send(result);
@@ -393,7 +393,7 @@ pub(super) fn run_drain_loop(
         drain_meter_nonblocking(&mut streams.meter, &event_tx);
 
         // --- 5. Drain any transcript write commands from the ASR worker ---
-        drain_writer_commands(&mut writer_cmd_rx, &mut writer);
+        drain_writer_commands(&mut writer_cmd_rx, &mut writer, &flush_queue.incomplete);
     }
 }
 

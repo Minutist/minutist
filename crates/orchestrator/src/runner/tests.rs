@@ -1367,3 +1367,62 @@ fn accumulator_size_flush_unchanged_for_ordinary_segments() {
     acc.append(2_000, 4_000, &short, None, false);
     assert!(acc.should_size_flush(), "4 s is over FLUSH_MIN_SECS");
 }
+
+// -----------------------------------------------------------------------
+// B3c: a failed live transcript write must flag `incomplete`
+// -----------------------------------------------------------------------
+
+/// The late-writer failure shape: the ASR worker sends a segment back to the
+/// runner, but the runner's `MeetingWriter` refuses the write because its
+/// `transcript.json` has become unwritable. The segment was already broadcast
+/// to the live transcript, so without the flag it would vanish from
+/// `transcript.json` forever. `drain_writer_commands` must set the shared
+/// `incomplete` flag so `stop()` → `take_transcript_incomplete()` triggers the
+/// post-stop re-transcribe that restores the missing text from `audio.opus`.
+///
+/// The failure is injected by deleting the meeting folder's parent after the
+/// writer opened: the transcript's atomic rewrite then fails at its temp-write
+/// step. The same injection works on every platform.
+#[test]
+fn writer_append_failure_flags_incomplete() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let meeting_id = MeetingId::new();
+    let mut writer = persistence::MeetingWriter::open(
+        dir.path(),
+        meeting_id,
+        minutist_common::AudioFormat {
+            codec: "opus".to_string(),
+            sample_rate: 16_000,
+            channels: 1,
+            bitrate_kbps: Some(32),
+        },
+    )
+    .expect("open writer");
+
+    let (writer_cmd_tx, mut writer_cmd_rx) = mpsc::channel::<WriterCommand>(4);
+    writer_cmd_tx
+        .try_send(WriterCommand::WriteSegment(Segment {
+            start_ms: 0,
+            end_ms: 1_000,
+            text: "late segment".to_string(),
+            speaker_id: None,
+            confidence: None,
+            words: Vec::new(),
+            shared_speakers: Vec::new(),
+            asr: None,
+        }))
+        .expect("queue the write");
+    drop(writer_cmd_tx);
+
+    // Break the transcript's parent directory so the atomic rewrite fails.
+    let meeting_dir = dir.path().join(meeting_id.0.to_string());
+    std::fs::remove_dir_all(&meeting_dir).expect("remove meeting folder");
+
+    let incomplete = AtomicBool::new(false);
+    drain_writer_commands(&mut writer_cmd_rx, &mut writer, &incomplete);
+
+    assert!(
+        incomplete.load(Ordering::Acquire),
+        "a failed live transcript write must flag the transcript incomplete"
+    );
+}

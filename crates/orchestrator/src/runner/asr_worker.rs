@@ -633,7 +633,7 @@ pub(super) fn wait_for_asr_worker_drain(
     writer: &mut MeetingWriter,
 ) {
     wait_for_claims(flush_queue, Duration::from_secs(30));
-    drain_writer_commands(writer_cmd_rx, writer);
+    drain_writer_commands(writer_cmd_rx, writer, &flush_queue.incomplete);
 }
 
 pub(super) fn wait_for_claims(flush_queue: &FlushQueue, timeout: Duration) {
@@ -653,17 +653,26 @@ pub(super) fn wait_for_claims(flush_queue: &FlushQueue, timeout: Duration) {
 }
 
 /// Drain any pending `WriterCommand`s from the ASR worker and apply them.
+///
+/// A failed live transcript write is a LOST segment: `transcript.json` will
+/// not carry it after stop, so the shared `incomplete` flag is set (the same
+/// repair the drop-oldest and stop-drain-timeout paths drive) and the
+/// post-stop re-transcribe of the complete `audio.opus` restores the missing
+/// text.
 pub(super) fn drain_writer_commands(
     rx: &mut mpsc::Receiver<WriterCommand>,
     writer: &mut MeetingWriter,
+    incomplete: &AtomicBool,
 ) {
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
             WriterCommand::WriteSegment(seg) => {
                 if let Err(e) = writer.write_transcript_segment(seg) {
+                    incomplete.store(true, Ordering::Release);
                     tracing::warn!(
                         target: "orchestrator",
-                        "write_transcript_segment failed: {e}"
+                        "write_transcript_segment failed: {e}; transcript marked incomplete for \
+                         the post-stop re-transcribe"
                     );
                 }
             }
@@ -746,7 +755,7 @@ pub(super) fn finalise_on_stop(
     wait_for_asr_worker_drain(flush_queue, writer_cmd_rx, &mut writer);
 
     // Drain any remaining transcript write commands.
-    drain_writer_commands(writer_cmd_rx, &mut writer);
+    drain_writer_commands(writer_cmd_rx, &mut writer, &flush_queue.incomplete);
 
     let mut unboxed = *meta;
     unboxed.asr_model = crate::transcript_asr_model(writer.transcript_segments());

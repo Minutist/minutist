@@ -161,7 +161,15 @@ async fn killed_recording_is_recovered_by_orphan_reconcile() {
         end_ms: total_ms,
         cluster: 1,
     }];
-    orch.reprocess_with_inputs(&index, meeting_id, stub, turns, None, label_only_config())
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        stub,
+        turns,
+        None,
+        label_only_config(),
+        orchestrator::ReprocessMode::Explicit,
+    )
         .await
         .expect("reprocess over the recovered meeting");
 

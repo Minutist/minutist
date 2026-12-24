@@ -126,9 +126,16 @@ pub async fn set_meeting_collection(
 #[tauri::command]
 #[specta::specta]
 pub async fn reprocess(meeting_id: MeetingId, state: State<'_, IpcState>) -> AppResult<()> {
+    // User-triggered reprocess: `ReprocessMode::Explicit` — the #0075
+    // live-text loss guard never applies; the user asked for a redo and
+    // accepts whatever the re-transcribe produces.
     state
         .orchestrator
-        .reprocess(&state.index, meeting_id)
+        .reprocess(
+            &state.index,
+            meeting_id,
+            orchestrator::ReprocessMode::Explicit,
+        )
         .await?;
 
     // After a completed reprocess the diariser has re-lettered speakers, so

@@ -64,7 +64,12 @@ impl RecordingControl for OrchestratorRecordingControl {
         index: &MeetingIndex,
         meeting_id: minutist_common::MeetingId,
     ) -> AppResult<()> {
-        self.0.reprocess(index, meeting_id).await
+        // The agent-tool path is user-triggered: `ReprocessMode::Explicit`
+        // (the #0075 live-text loss guard never applies).
+        self.0
+            .reprocess(index, meeting_id, orchestrator::ReprocessMode::Explicit)
+            .await
+            .map(|_| ())
     }
     async fn transcribe_pcm_window(
         &self,

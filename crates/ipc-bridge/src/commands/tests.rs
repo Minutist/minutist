@@ -2015,7 +2015,7 @@ async fn reprocess_then_held_summary_stamps_both_model_ids() {
 
     // --- sequence: reprocess then held summary ------------------------------
     orchestrator
-        .reprocess(&index, meeting_id)
+        .reprocess(&index, meeting_id, orchestrator::ReprocessMode::Explicit)
         .await
         .expect("reprocess");
     // Bound CPU generation while exercising the already-loaded chat model path.

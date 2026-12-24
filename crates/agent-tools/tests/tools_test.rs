@@ -48,7 +48,10 @@ impl RecordingControl for TestRecordingControl {
         self.0.resume().await
     }
     async fn reprocess(&self, index: &MeetingIndex, meeting_id: MeetingId) -> AppResult<()> {
-        self.0.reprocess(index, meeting_id).await
+        self.0
+            .reprocess(index, meeting_id, orchestrator::ReprocessMode::Explicit)
+            .await
+            .map(|_| ())
     }
     async fn transcribe_pcm_window(
         &self,

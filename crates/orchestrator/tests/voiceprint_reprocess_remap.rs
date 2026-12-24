@@ -34,6 +34,7 @@ use std::sync::Arc;
 use diarizer::{DiarizerConfig, SpeakerTurn};
 use minutist_common::{AppResult, AsrBackend, AudioChunk, Segment};
 use orchestrator::test_support::{build_meeting, load_fixture_wav, test_orchestrator};
+use orchestrator::ReprocessMode;
 
 // ---------------------------------------------------------------------------
 // Stub backends
@@ -146,7 +147,7 @@ async fn reprocess_clears_speaker_names_when_enrolment_disabled() {
     let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await
         .expect("reprocess");
 
@@ -214,7 +215,7 @@ async fn reprocess_remap_preserves_matched_names_from_ephemeral() {
     let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await
         .expect("reprocess");
 
@@ -279,7 +280,7 @@ async fn reprocess_remap_rejects_mismatched_fresh_clusters() {
     let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await
         .expect("reprocess");
 
@@ -336,7 +337,7 @@ async fn reprocess_remap_handles_label_remapping() {
     let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await
         .expect("reprocess");
 
@@ -390,7 +391,7 @@ async fn reprocess_remap_handles_empty_old_speaker_names() {
     let config = label_only_config();
 
     // Should not panic even with empty old speaker_names.
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await
         .expect("reprocess");
 
@@ -452,7 +453,7 @@ async fn reprocess_remap_path_is_active_when_enrolment_enabled() {
 
     // The reprocess should complete successfully with the ephemeral re-map path active.
     let result = orch
-        .reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+        .reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await;
 
     assert!(result.is_ok(), "reprocess should succeed; got {:?}", result);
@@ -527,7 +528,7 @@ async fn reprocess_remap_split_old_label_partially_restores() {
     let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await
         .expect("reprocess");
 
@@ -591,7 +592,7 @@ async fn reprocess_clears_speaker_names_unconditionally_when_enrolment_disabled(
     let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await
         .expect("reprocess");
 
@@ -651,7 +652,7 @@ async fn reprocess_remap_degrades_gracefully_if_stale_transcript_unreadable() {
     // The exact behaviour (clear or skip names) is implementation-dependent, but
     // the key is that it does NOT crash.
     let result = orch
-        .reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config)
+        .reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
         .await;
 
     // We expect the reprocess to succeed (not panic) but may have degraded

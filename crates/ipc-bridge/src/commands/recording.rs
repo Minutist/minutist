@@ -291,9 +291,22 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
                 async move {
                     match pass {
                         PostStopPass::Reprocess => {
-                            orchestrator.reprocess(&index, meeting_id).await?;
-                            // After a successful reprocess, apply voiceprint matches
-                            // (best-effort — errors are logged, not propagated).
+                            // #0075: the AUTOMATIC post-stop pass — the
+                            // orchestrator's live-text loss guard applies. When
+                            // the fresh re-transcribed text collapses far below
+                            // the live transcript, the live text is preserved
+                            // (and diarized) instead of being replaced.
+                            orchestrator
+                                .reprocess(
+                                    &index,
+                                    meeting_id,
+                                    orchestrator::ReprocessMode::Automatic,
+                                )
+                                .await?;
+                            // After a successful reprocess (fresh OR
+                            // preserved-live-text — both diarize), apply
+                            // voiceprint matches (best-effort — errors are
+                            // logged, not propagated).
                             if vp_enrolment_enabled {
                                 if let Some(store) = voiceprints.as_ref().as_ref() {
                                     if let Err(e) = orchestrator

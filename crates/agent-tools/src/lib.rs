@@ -86,11 +86,13 @@ pub trait RecordingControl: Send + Sync {
     /// Resume a paused recording. Backs the `resume_recording` tool.
     async fn resume(&self) -> AppResult<()>;
     /// Re-transcribe then re-diarize `meeting_id` under one offline claim,
-    /// refreshing `index`'s row. Backs `reprocess_meeting`.
+    /// refreshing `index`'s row. Backs `reprocess_meeting`. Implementations
+    /// route to `Orchestrator::reprocess` with `ReprocessMode::Explicit` —
+    /// the tool path is user-triggered, so the #0075 live-text loss guard
+    /// never applies here (the user asked for a redo).
     async fn reprocess(&self, index: &MeetingIndex, meeting_id: MeetingId) -> AppResult<()>;
     /// Re-run ASR over `[start_ms, end_ms)` of `meeting_id`'s decoded audio,
     /// optionally overriding the transcription language. Backs
-    /// `relisten_section`.
     async fn transcribe_pcm_window(
         &self,
         meeting_id: MeetingId,

@@ -768,10 +768,25 @@ impl ElectionDriver for DesktopElectionDriver {
         // `audio.opus`, rewriting `transcript.json`. `reprocess` takes one
         // offline claim for the whole pass; it does NOT summarise (parity with
         // the standalone offline ops — see `orchestrator::reprocess`'s doc).
-        self.chat_handles
+        // This is an AUTOMATIC delegated processing pass, so the #0075
+        // live-text loss guard applies (the outcome only affects logging —
+        // both outcomes leave an authoritative diarized transcript).
+        let outcome = self
+            .chat_handles
             .orchestrator
-            .reprocess(&self.chat_handles.index, meeting_id)
+            .reprocess(
+                &self.chat_handles.index,
+                meeting_id,
+                orchestrator::ReprocessMode::Automatic,
+            )
             .await?;
+        if outcome == orchestrator::ReprocessOutcome::PreservedLiveText {
+            tracing::warn!(
+                target: "app-main",
+                meeting_id = %meeting_id.0,
+                "election: delegated reprocess preserved the live transcript (#0075 loss guard)"
+            );
+        }
 
         // F4-summary: run the held-summariser pass AFTER reprocess, matching the
         // non-delegated default (`settings.auto_summarise_on_stop`) so a

@@ -237,6 +237,43 @@ const CAPTURE_SAMPLE_CHANNEL_DEPTH: usize = 512;
 /// meter updates are advisory and only the newest value matters.
 const CAPTURE_METER_CHANNEL_DEPTH: usize = 64;
 
+/// The automatic post-stop reprocess loss-guard threshold (#0075): when the
+/// AUTOMATIC reprocess produces less than `1 / AUTO_REPROCESS_MIN_TEXT_RATIO`
+/// of the live transcript's text (Unicode scalar count), the fresh transcript
+/// is treated as degraded — the live text is preserved and re-diarized
+/// instead of being replaced. Applies ONLY to [`ReprocessMode::Automatic`];
+/// explicit reprocesses never consult it.
+const AUTO_REPROCESS_MIN_TEXT_RATIO: usize = 4;
+
+/// Which kind of reprocess is running — whether the #0075 live-text loss guard
+/// applies. `Automatic` is the post-stop background pass `stop_recording`
+/// fires (guarded: never replaces a substantive live transcript with far less
+/// text); `Explicit` is the user-triggered reprocess (unguarded — the user
+/// asked for a redo and accepts whatever the re-transcribe produces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReprocessMode {
+    /// The automatic post-stop background pass (loss-guarded).
+    #[default]
+    Automatic,
+    /// A user-triggered reprocess (unguarded — always replaces).
+    Explicit,
+}
+
+/// What a reprocess did — `Fresh` when the fresh re-transcribed transcript
+/// replaced the old one, `PreservedLiveText` when the #0075 guard tripped and
+/// the live text was kept (and diarized) in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReprocessOutcome {
+    /// The fresh transcript replaced the old one and was diarized.
+    Fresh,
+    /// The guard tripped: the fresh text collapsed far below the live
+    /// transcript. The live text was preserved and diarized; the fresh
+    /// segments were discarded (logged), and metadata is not stamped from
+    /// them.
+    PreservedLiveText,
+}
+
+
 /// The recording orchestrator. `Send + Sync`; intended to live in `Arc<Orchestrator>`.
 pub struct Orchestrator {
     settings: SettingsHandle,
@@ -1245,6 +1282,10 @@ impl Orchestrator {
     /// Does NOT summarise (parity with today; `Summarise` stays a separate
     /// post-stop pass, gated by `recorder_is_live`).
     ///
+    /// `mode` selects the #0075 loss guard ([`ReprocessMode::Automatic`] is
+    /// guarded; [`ReprocessMode::Explicit`] is not) and returns
+    /// [`ReprocessOutcome`] telling the caller which text won.
+    ///
     /// # Errors
     ///
     /// - `AppError::InvalidInput` if a recording is in progress / another offline
@@ -1253,13 +1294,18 @@ impl Orchestrator {
     ///   is unavailable or fails (the re-transcribe model is required, as in
     ///   [`Self::re_transcribe`]; the re-ASR split backend degrades to keep-whole
     ///   when absent, as in [`Self::rediarize`]).
-    pub async fn reprocess(&self, index: &MeetingIndex, meeting_id: MeetingId) -> AppResult<()> {
+    pub async fn reprocess(
+        &self,
+        index: &MeetingIndex,
+        meeting_id: MeetingId,
+        mode: ReprocessMode,
+    ) -> AppResult<ReprocessOutcome> {
         // ONE claim for the whole serial pass (re-transcribe → diarize). Both
         // sub-steps share it: the standalone commands each take their own claim,
         // but `reprocess` claims once and drives their CLAIMED bodies so no `Idle`
         // window opens mid-pass (TIMELINE-DRIFT #5). Released on every exit.
         self.claim_offline(meeting_id).await?;
-        let result = self.reprocess_claimed(index, meeting_id).await;
+        let result = self.reprocess_claimed(index, meeting_id, mode).await;
         self.release_offline().await;
         result
     }
@@ -1545,19 +1591,21 @@ impl Orchestrator {
     /// Composes the re-transcribe + diarize CLAIMED bodies WITHOUT re-claiming:
     /// 1. [`Self::re_transcribe_segments`] — decode + VAD + ASR → the FRESH
     ///    transcript (no finalise here).
-    /// 2. Persist the fresh transcript so the diarize funnel reads it from disk;
-    ///    `run_diarization_blocking` re-reads `transcript.json`, so the fresh text
-    ///    must land on disk before the diarize step (NOT the stale one).
-    /// 3. The re-diarize path ([`Self::rediarize_inner`] over a
-    ///    `DiarizationJob::Production`) diarizes/splits/merges over THAT fresh
-    ///    transcript and finalises ONCE via [`Self::finalise_diarization`] (write
-    ///    transcript + `speaker_count` + diarizer descriptor + `speaker_names`
-    ///    clear), then refreshes the index row.
+    /// 2. The #0075 loss guard (`ReprocessMode::Automatic` only): when the
+    ///    fresh text is less than `1/`[`AUTO_REPROCESS_MIN_TEXT_RATIO`] of the
+    ///    live transcript's text size, the live text is preserved for
+    ///    diarization instead of being replaced
+    ///    ([`ReprocessOutcome::PreservedLiveText`]; the fresh ASR provenance
+    ///    is NOT stamped). Explicit mode always uses the fresh text.
+    /// 3. The chosen text is persisted so the diarize funnel — which re-reads
+    ///    `transcript.json` — diarizes it, then finalises ONCE via
+    ///    [`Self::finalise_diarization`] and refreshes the index row.
     async fn reprocess_claimed(
         &self,
         index: &MeetingIndex,
         meeting_id: MeetingId,
-    ) -> AppResult<()> {
+        mode: ReprocessMode,
+    ) -> AppResult<ReprocessOutcome> {
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
 
         // §2.6 snapshot: capture old speaker_names + transcript BEFORE the
@@ -1587,22 +1635,53 @@ impl Orchestrator {
         // the whole reprocess succeeds (see `stamp_asr_model`).
         let asr_model = transcript_asr_model(&segments);
 
-        // (b) Persist the fresh transcript so the diarize funnel — which re-reads
-        // `transcript.json` from disk in `run_diarization_blocking` — diarizes the
-        // re-transcribed text, not the stale one. This intermediate write is the
-        // ONLY transcript write before the diarize finalise; the diarize step
-        // rewrites it once more with the speaker labels (so the re-transcribe is
-        // not separately finalised — that would clobber the split).
+        // (b) #0075 loss guard — AUTOMATIC mode only: compare the fresh text
+        // against the current (live) transcript BEFORE the intermediate write.
+        // On that path a failed live-text read errors rather than being
+        // swallowed — without it there is nothing to compare, so the pass must
+        // not silently overwrite. Explicit reprocesses skip the guard. The
+        // chosen text is written to `transcript.json` before diarization so
+        // `run_diarization_blocking` (which re-reads the file) diarizes
+        // exactly that text; this is the ONLY transcript write before the
+        // diarize finalise.
+
+        let (segments_to_write, outcome) = match mode {
+            ReprocessMode::Automatic => {
+                let dir = meeting_dir.clone();
+                let live = tokio::task::spawn_blocking(move || persistence::read_transcript(&dir))
+                    .await
+                    .map_err(|e| AppError::Internal {
+                        context: format!("reprocess current-transcript read join failed: {e}"),
+                    })??;
+                if auto_reprocess_is_degraded(&live, &segments) {
+                    tracing::warn!(
+                        target: "orchestrator",
+                        meeting_id = %meeting_id.0,
+                        live_chars = transcript_text_len(&live),
+                        fresh_chars = transcript_text_len(&segments),
+                        "auto post-stop reprocess produced drastically less text than the \
+                         live transcript (#0075); keeping the live transcript and \
+                         re-diarizing it instead of replacing it"
+                    );
+                    (live, ReprocessOutcome::PreservedLiveText)
+                } else {
+                    (segments, ReprocessOutcome::Fresh)
+                }
+            }
+            ReprocessMode::Explicit => (segments, ReprocessOutcome::Fresh),
+        };
+
+        // (b2) Persist the chosen transcript so the diarize funnel diarizes it.
         let meeting_dir_for_write = meeting_dir.clone();
         tokio::task::spawn_blocking(move || -> AppResult<()> {
-            persistence::write_transcript(&meeting_dir_for_write, &segments)
+            persistence::write_transcript(&meeting_dir_for_write, &segments_to_write)
         })
         .await
         .map_err(|e| AppError::Internal {
             context: format!("reprocess transcript write join failed: {e}"),
         })??;
 
-        // (c) Diarize/split/merge over the fresh transcript, then finalise ONCE
+        // (c) Diarize/split/merge over the chosen transcript, then finalise ONCE
         // (write transcript + speaker_count + diarizer + speaker_names.clear()).
         // Build the production diarizer + best-effort re-ASR split backend off the
         // async worker threads, exactly as `rediarize_claimed` does.
@@ -1635,7 +1714,15 @@ impl Orchestrator {
             Vec::new(),
         )
         .await?;
-        self.stamp_asr_model(meeting_id, asr_model).await
+
+        // (d) Stamp the ASR provenance ONLY when the fresh transcript actually
+        // won (#0075): a preserved-live-text pass must not leave metadata
+        // implying a fresh transcription (let alone diarization of the fresh
+        // text) occurred. The preserved live text keeps its existing provenance.
+        if outcome == ReprocessOutcome::Fresh {
+            self.stamp_asr_model(meeting_id, asr_model).await?;
+        }
+        Ok(outcome)
     }
 
     /// Capture an optional pre-reprocess snapshot of `(old_speaker_names, old_segments)`.
@@ -3581,6 +3668,139 @@ fn relisten_timeout(window_ms: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// The #0075 loss-guard predicate for the AUTOMATIC post-stop reprocess.
+///
+/// `true` when `fresh` carries less than `1 / AUTO_REPROCESS_MIN_TEXT_RATIO`
+/// of `live`'s text size (Unicode scalar count — CJK-safe, unlike word
+/// counts). An empty/whitespace-only live transcript never trips the guard
+/// (nothing substantive to preserve); an empty fresh transcript against a
+/// substantive live transcript always trips it.
+///
+/// Pure + total: no I/O, no claim, no model.
+fn auto_reprocess_is_degraded(live: &[Segment], fresh: &[Segment]) -> bool {
+    let live_len = transcript_text_len(live);
+    if live_len == 0 {
+        return false;
+    }
+    // Multiplication form: exact for every live_len (a division form loses
+    // precision for small transcripts — e.g. live_len 3 would make ANY fresh
+    // text pass), and saturating so no overflow is possible.
+    transcript_text_len(fresh).saturating_mul(AUTO_REPROCESS_MIN_TEXT_RATIO) < live_len
+}
+
+/// Total visible text size of a transcript: the count of non-whitespace
+/// Unicode scalars across all segment texts. Unicode-aware, so CJK text
+/// (no spaces between words) compares meaningfully.
+fn transcript_text_len(segments: &[Segment]) -> usize {
+    segments
+        .iter()
+        .map(|s| s.text.chars().filter(|c| !c.is_whitespace()).count())
+        .sum()
+}
+
+#[cfg(test)]
+mod reprocess_loss_guard_tests {
+    //! Pure unit tests for the #0075 loss-guard predicate: empty fresh, much
+    //! shorter fresh, normal output, CJK text, and the empty-live edge cases.
+
+    use minutist_common::Segment;
+
+    fn segs(texts: &[&str]) -> Vec<Segment> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Segment {
+                start_ms: (i as u64) * 1000,
+                end_ms: (i as u64) * 1000 + 900,
+                text: text.to_string(),
+                speaker_id: None,
+                confidence: None,
+                words: Vec::new(),
+                shared_speakers: Vec::new(),
+                asr: None,
+            })
+            .collect()
+    }
+
+    /// An EMPTY (or whitespace-only) fresh transcript against a substantive
+    /// live transcript is always degraded (#0075's empty-segment case).
+    #[test]
+    fn empty_fresh_against_substantive_live_is_degraded() {
+        let live = segs(&["one two three four five six seven eight"]);
+        assert!(super::auto_reprocess_is_degraded(&live, &[]));
+        let wordless = segs(&["", "   ", "\t\n"]);
+        assert!(super::auto_reprocess_is_degraded(&live, &wordless));
+        // A tiny (1–3 scalar) live transcript is still protected: empty fresh
+        // (0 * 4 = 0 < live_len) trips the guard.
+        for tiny in [segs(&["a"]), segs(&["ab"]), segs(&["abc"])] {
+            assert!(super::auto_reprocess_is_degraded(&tiny, &[]));
+        }
+    }
+
+    /// A MUCH SHORTER fresh transcript trips the guard: `fresh_len * 4 <
+    /// live_len` (the guard's saturating-multiply form).
+    #[test]
+    fn much_shorter_fresh_is_degraded() {
+        // 4 × 10-char segments = exactly 40 visible scalars in live.
+        let live = segs(&["abcdefghij", "klmnopqrst", "uvwxyzabcd", "efghijklmn"]);
+        assert_eq!(super::transcript_text_len(&live), 40);
+        // 7 < 40/4 → degraded (7 * 4 = 28 < 40).
+        let fresh = segs(&["stop.um"]);
+        assert_eq!(super::transcript_text_len(&fresh), 7);
+        assert!(super::auto_reprocess_is_degraded(&live, &fresh));
+        // Exactly at the boundary (10 * 4 == 40) is NOT degraded.
+        let at_boundary = segs(&["abcdefghij"]);
+        assert!(!super::auto_reprocess_is_degraded(&live, &at_boundary));
+    }
+
+    /// NORMAL output never trips the guard: fresh text comparable to (or
+    /// greater than — a genuine repair of dropped live text) the live text.
+    #[test]
+    fn normal_or_greater_fresh_is_not_degraded() {
+        let live = segs(&["the quick brown fox jumps over the lazy dog"]);
+        let same = segs(&["the quick brown fox leaps over the lazy dog"]);
+        assert!(!super::auto_reprocess_is_degraded(&live, &same));
+        // ~2x shorter → not degraded (well above 1/4).
+        let half = segs(&["the quick brown fox"]);
+        assert!(!super::auto_reprocess_is_degraded(&live, &half));
+        // MORE text — the live pass fell behind and the reprocess repaired it.
+        let more = segs(&["the quick brown fox jumps over the lazy dog and then sleeps"]);
+        assert!(!super::auto_reprocess_is_degraded(&live, &more));
+    }
+
+    /// CJK text (no spaces between words) is measured by Unicode scalars, so
+    /// a collapsed CJK re-transcription trips the guard just like an English
+    /// one (a word-count guard would see one "word" and miss it).
+    #[test]
+    fn cjk_text_is_measured() {
+        // 今天の会議について多くの議題を議論しました。参加者も多かった。 = 31 scalars.
+        let live = segs(&["今天の会議について多くの議題を議論しました。参加者も多かった。"]);
+        assert_eq!(super::transcript_text_len(&live), 31);
+        // 会議終了 = 4 scalars; 4 * 4 = 16 < 31 → degraded.
+        let fresh_tiny = segs(&["会議終了"]);
+        assert!(super::auto_reprocess_is_degraded(&live, &fresh_tiny));
+        // Comparable CJK output (22 scalars; 22 * 4 = 88 >= 31) → not degraded.
+        let fresh_ok = segs(&["本日、会議について多くの議題を議論しました。"]);
+        assert!(!super::auto_reprocess_is_degraded(&live, &fresh_ok));
+    }
+
+    /// An EMPTY live transcript never trips the guard: there is no substantive
+    /// live text to preserve, so the fresh transcript always wins.
+    #[test]
+    fn empty_live_never_trips_the_guard() {
+        let fresh = segs(&["recovered text after the live pass produced nothing"]);
+        assert!(!super::auto_reprocess_is_degraded(&[], &fresh));
+        assert!(!super::auto_reprocess_is_degraded(&[], &[]));
+    }
+
+    /// Whitespace-only live text counts as no substantive text.
+    #[test]
+    fn whitespace_only_live_never_trips_the_guard() {
+        let live = segs(&["   ", "\t"]);
+        assert!(!super::auto_reprocess_is_degraded(&live, &[]));
+    }
+}
+
 /// The `ModelDescriptor` recorded in `metadata.json` after a diarization pass.
 ///
 /// Identifies the bundled segmentation model (the diarizer is a two-model
@@ -3968,10 +4188,16 @@ impl Orchestrator {
     ///   ([`Self::finalise_diarization`] — transcript + `speaker_count` + diarizer
     ///   + `speaker_names` clear) and refreshing the index row.
     ///
+    /// `mode` selects the #0075 loss guard exactly as production
+    /// ([`ReprocessMode::Automatic`] preserves the live transcript when the
+    /// fresh text collapses far below it; [`ReprocessMode::Explicit`] never
+    /// consults the ratio), and the returned [`ReprocessOutcome`] tells the
+    /// caller which text won.
+    ///
     /// No `Idle` window opens between the two sub-steps (a concurrent op is
     /// rejected until the single release), exactly as production. This is the seam
-    /// the order + one-claim + names-cleared tests use — no real ASR model, no
-    /// sherpa model, no Qwen GGUF.
+    /// the order + one-claim + names-cleared + loss-guard tests use — no real ASR
+    /// model, no sherpa model, no Qwen GGUF.
     ///
     /// Available only under the `test-source` feature.
     pub async fn reprocess_with_inputs(
@@ -3982,7 +4208,8 @@ impl Orchestrator {
         turns: Vec<SpeakerTurn>,
         split_backend: Option<Box<dyn minutist_common::AsrBackend + Send>>,
         config: diarizer::DiarizerConfig,
-    ) -> AppResult<()> {
+        mode: ReprocessMode,
+    ) -> AppResult<ReprocessOutcome> {
         // ONE claim for the whole serial pass, exactly as production `reprocess`.
         self.claim_offline(meeting_id).await?;
         let result = self
@@ -3993,6 +4220,7 @@ impl Orchestrator {
                 turns,
                 split_backend,
                 config,
+                mode,
             )
             .await;
         self.release_offline().await;
@@ -4000,7 +4228,8 @@ impl Orchestrator {
     }
 
     /// The `reprocess_with_inputs` body, run while the SINGLE offline claim is
-    /// held — the model-free mirror of [`Self::reprocess_claimed`].
+    /// held — the model-free mirror of [`Self::reprocess_claimed`], including
+    /// the #0075 loss guard.
     async fn reprocess_with_inputs_claimed(
         &self,
         index: &MeetingIndex,
@@ -4009,7 +4238,8 @@ impl Orchestrator {
         turns: Vec<SpeakerTurn>,
         split_backend: Option<Box<dyn minutist_common::AsrBackend + Send>>,
         config: diarizer::DiarizerConfig,
-    ) -> AppResult<()> {
+        mode: ReprocessMode,
+    ) -> AppResult<ReprocessOutcome> {
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
 
         // §2.6 snapshot: capture old speaker_names + transcript BEFORE the
@@ -4027,17 +4257,51 @@ impl Orchestrator {
         // the whole reprocess succeeds (see `stamp_asr_model`).
         let asr_model = transcript_asr_model(&segments);
 
-        // (b) Persist the fresh transcript so the diarize funnel reads it.
+        // (b) #0075 loss guard — AUTOMATIC mode only, mirroring
+        // `reprocess_claimed`: read the current (live) transcript (a failed
+        // read errors, never swallowed, on this path); when the fresh text
+        // collapsed far below it, keep the live text for diarization instead
+        // of replacing it. Explicit mode skips the guard.
+        let (segments_to_write, outcome) = match mode {
+            ReprocessMode::Automatic => {
+                let dir = meeting_dir.clone();
+                let live =
+                    tokio::task::spawn_blocking(move || persistence::read_transcript(&dir))
+                        .await
+                        .map_err(|e| AppError::Internal {
+                            context: format!(
+                                "reprocess_with_inputs current-transcript read join failed: {e}"
+                            ),
+                        })??;
+                if auto_reprocess_is_degraded(&live, &segments) {
+                    tracing::warn!(
+                        target: "orchestrator",
+                        meeting_id = %meeting_id.0,
+                        live_chars = transcript_text_len(&live),
+                        fresh_chars = transcript_text_len(&segments),
+                        "auto post-stop reprocess produced drastically less text than the \
+                         live transcript (#0075); keeping the live transcript and \
+                         re-diarizing it instead of replacing it"
+                    );
+                    (live, ReprocessOutcome::PreservedLiveText)
+                } else {
+                    (segments, ReprocessOutcome::Fresh)
+                }
+            }
+            ReprocessMode::Explicit => (segments, ReprocessOutcome::Fresh),
+        };
+
+        // (b2) Persist the chosen transcript so the diarize funnel reads it.
         let meeting_dir_for_write = meeting_dir.clone();
         tokio::task::spawn_blocking(move || -> AppResult<()> {
-            persistence::write_transcript(&meeting_dir_for_write, &segments)
+            persistence::write_transcript(&meeting_dir_for_write, &segments_to_write)
         })
         .await
         .map_err(|e| AppError::Internal {
             context: format!("reprocess_with_inputs transcript write join failed: {e}"),
         })??;
 
-        // (c) Diarize/split/merge over the fresh transcript, finalise ONCE.
+        // (c) Diarize/split/merge over the chosen transcript, finalise ONCE.
         // Stub path (test-only): no gallery for the veto pass.
         self.rediarize_inner_with_snapshot_and_gallery(
             index,
@@ -4051,7 +4315,14 @@ impl Orchestrator {
             Vec::new(),
         )
         .await?;
-        self.stamp_asr_model(meeting_id, asr_model).await
+
+        // (d) Stamp the ASR provenance ONLY when the fresh transcript won
+        // (#0075) — a preserved-live-text pass keeps the live text's existing
+        // provenance.
+        if outcome == ReprocessOutcome::Fresh {
+            self.stamp_asr_model(meeting_id, asr_model).await?;
+        }
+        Ok(outcome)
     }
 
     /// Borrow the orchestrator's `SettingsHandle` so a test can flip a setting

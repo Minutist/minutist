@@ -228,7 +228,15 @@ async fn enrol_voiceprint_skips_when_reprocess_claim_held() {
     let i1 = Arc::clone(&index);
     // Launch the claim-holder in the background.
     let reprocess_handle = tokio::spawn(async move {
-        o1.reprocess_with_inputs(&i1, meeting_id, Box::new(SlowStub), turns, None, config)
+        o1.reprocess_with_inputs(
+            &i1,
+            meeting_id,
+            Box::new(SlowStub),
+            turns,
+            None,
+            config,
+            orchestrator::ReprocessMode::Explicit,
+        )
             .await
     });
 

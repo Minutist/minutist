@@ -50,6 +50,7 @@ import { ParagraphAnchor } from "./paragraph-anchor";
 import type { AnchorClockSource } from "./paragraph-anchor";
 import { AnchorMarginalia } from "./anchor-marginalia";
 import { TranscriptChip } from "./transcript-chip";
+import { FindHighlight } from "./find-highlight";
 import { NotesHoverBridge } from "./hover-bridge";
 import type { HoverAnchorReporter } from "./hover-bridge";
 import { NoteImage } from "./note-image";
@@ -162,5 +163,7 @@ export function buildEditorExtensions(
     NotesHoverBridge.configure({
       onHoverAnchor: options.onHoverAnchor ?? (() => {}),
     }),
+    // Find-bar highlighting: decoration-only, idle unless a pattern is set.
+    FindHighlight,
   ];
 }

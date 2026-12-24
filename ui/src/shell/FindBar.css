@@ -1,0 +1,100 @@
+/*
+ * In-app find: the floating bar and the match highlights both surfaces use.
+ * All colour / radius / shadow / type values come from `styles/theme.css`.
+ */
+
+/* Zero-height row above the panes, so the bar floats over their top edge
+   without shifting the layout. */
+.find-bar__anchor {
+  position: relative;
+  height: 0;
+  z-index: 20;
+}
+
+.find-bar {
+  position: absolute;
+  top: 0.5rem;
+  right: 1.25rem;
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.35rem 0.45rem;
+  background: var(--sheet);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sheet);
+}
+
+.find-bar__input {
+  width: 14rem;
+  padding: 0.2rem 0.45rem;
+  font-family: var(--font-text);
+  font-size: 0.85rem;
+  color: var(--ink);
+  background: var(--sheet-quiet);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+
+.find-bar__input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.find-bar__count {
+  min-width: 5.5rem;
+  text-align: center;
+  font-size: 0.76rem;
+  color: var(--stone);
+}
+
+.find-bar__btn {
+  min-width: 1.6rem;
+  height: 1.6rem;
+  padding: 0 0.3rem;
+  font-family: var(--font-text);
+  font-size: 0.8rem;
+  color: var(--ink-soft);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.find-bar__btn:hover:not(:disabled) {
+  border-color: var(--rule-strong);
+  color: var(--ink);
+}
+
+.find-bar__btn[aria-pressed="true"] {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.find-bar__btn:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.find-match {
+  background: var(--accent-tint);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.find-match--current {
+  background: var(--accent);
+  color: var(--sheet);
+}
+
+/* A transcript chip matches as a whole card, so it keeps its own text colours
+   and takes an outline instead of a solid fill. */
+.transcript-chip.find-match {
+  background: var(--accent-tint);
+  outline: 1px solid var(--accent-soft);
+}
+
+.transcript-chip.find-match--current {
+  outline: 3px solid var(--accent);
+}

@@ -1062,6 +1062,15 @@ returns to verbatim.
 
 ### `ui/src/shell/` — window chrome and top-level views
 
+- **In-app find (`FindBar.tsx` + `state/find.ts`).** One Ctrl/Cmd+F bar
+  searching the notes editor and the transcript, replacing the webview's native
+  find bar (the bar cancels Ctrl/Cmd+F, F3 and Ctrl/Cmd+G everywhere; it opens
+  only with a meeting on screen, and opening it shows both searchable panes).
+  Each surface matches its own content with the shared `lib/find.ts` pattern
+  and reports a count; the store orders them as notes then transcript. Notes
+  highlight through a decoration-only plugin (`editor/find-highlight.ts`). The
+  transcript matches the segment array, not the DOM, because its rows are
+  virtualised. Neither surface searches while the bar is closed.
 - **Meeting list (`MeetingList.tsx`) + folder sidebar
   (`CollectionsSidebar.tsx`).** The entry surface before a meeting is open:
   ruled-paper rows with per-row open/rename/delete/re-transcribe/

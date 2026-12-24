@@ -381,4 +381,22 @@ describe("MainWindow workspace columns", () => {
     expect(screen.getByTestId("transcript")).toBeInTheDocument();
     expect(segment("Transcript")).toHaveAttribute("aria-pressed", "true");
   });
+
+  it("opening find brings the hidden transcript into view", async () => {
+    act(() => {
+      useMeetingsStore.setState({ openMeetingId: null, openMeetingState: null });
+      useRecordingStore.setState({
+        state: { kind: "recording", meeting_id: "rec-1", started_at_ms: 0 },
+      });
+    });
+    render(<MainWindow />);
+    await waitFor(() => expect(screen.getByTestId("notes")).toBeInTheDocument());
+    expect(screen.queryByTestId("transcript")).not.toBeInTheDocument();
+
+    act(() => {
+      fireEvent.keyDown(document.body, { key: "f", ctrlKey: true });
+    });
+    expect(screen.getByTestId("transcript")).toBeInTheDocument();
+    expect(screen.getByRole("search")).toBeInTheDocument();
+  });
 });

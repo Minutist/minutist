@@ -20,6 +20,9 @@ import { About } from "./About";
 import { UpdateBanner } from "./UpdateBanner";
 import { Editor } from "../editor/Editor";
 import { TranscriptPane } from "../transcript/TranscriptPane";
+import { FindBar } from "./FindBar";
+import { useFindStore } from "../state/find";
+import { activeTranscript } from "../state/active-transcript";
 import "./MainWindow.css";
 
 /**
@@ -214,6 +217,17 @@ export function MainWindow() {
     setChatShown(false); // chat is one click away on the toggle
     setAttachmentsShown(false); // attachments are one click away on the toggle
   }, [inWorkspace]);
+
+  // Find searches what is on screen, so opening it brings both searchable panes
+  // into view. They stay up after it closes, keeping the current match visible.
+  const findRequest = useFindStore((s) => s.openNonce);
+  useEffect(() => {
+    if (!inWorkspace || !useFindStore.getState().open) return;
+    setNotesShown(true);
+    if (isLiveRecording || activeTranscript().length > 0) {
+      setTranscriptShown(true);
+    }
+  }, [findRequest]);
 
   // How many panes are currently visible — used to forbid hiding the last one.
   const visibleCount =
@@ -447,6 +461,8 @@ export function MainWindow() {
           </div>
         ))}
       </div>
+
+      <FindBar enabled={inWorkspace} />
 
       {inWorkspace ? (
         <Group

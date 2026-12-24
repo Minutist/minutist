@@ -38,6 +38,8 @@ import { openAttachmentById } from "../ipc/attachments";
 import { readNotesPaperRules } from "../state/notes-paper-settings";
 import { ContextMenu } from "../shell/ContextMenu";
 import { buildEditorMenuEntries } from "./editor-context-menu";
+import { currentIndexIn, useFindPattern, useFindStore } from "../state/find";
+import { findMatchCount, setFindHighlight } from "./find-highlight";
 import "./Editor.css";
 
 /**
@@ -300,6 +302,32 @@ export function Editor() {
       /* malformed stored notes — leave the editor empty */
     }
   }, [editor, openMeetingState, collabDoc]);
+
+  // Find bar: highlight the matches in the notes and report how many there are,
+  // following edits for as long as a pattern is set.
+  const findPattern = useFindPattern();
+  const findActive = useFindStore((s) => currentIndexIn(s, "notes"));
+  const findReveal = useFindStore((s) => s.revealNonce);
+  const setFindCount = useFindStore((s) => s.setCount);
+  useEffect(() => {
+    if (!editor) return;
+    setFindHighlight(editor, findPattern, findPattern ? findActive : -1);
+    const report = () => setFindCount("notes", findMatchCount(editor.state));
+    report();
+    if (findPattern === null) return;
+    editor.on("transaction", report);
+    return () => {
+      editor.off("transaction", report);
+    };
+  }, [editor, findPattern, findActive, setFindCount]);
+  // A hidden notes pane has nothing to count.
+  useEffect(() => () => setFindCount("notes", 0), [setFindCount]);
+  useEffect(() => {
+    if (!editor || findActive < 0) return;
+    editor.view.dom
+      .querySelector(".find-match--current")
+      ?.scrollIntoView?.({ block: "center", inline: "nearest" });
+  }, [editor, findReveal, findActive]);
 
   // DEV-only: in a plain `vite dev` browser (no Tauri backend, no open meeting)
   // seed the editor with sample notes so the themed sheet renders populated for

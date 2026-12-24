@@ -7,7 +7,7 @@ import {
   memo,
   forwardRef,
 } from "react";
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useCrossRefStore } from "../state/cross-ref";
 import { useActiveTranscript } from "../state/active-transcript";
@@ -25,6 +25,9 @@ import { AudioMeter } from "../shell/AudioMeter";
 import { ContextMenu } from "../shell/ContextMenu";
 import { ExportButton } from "../shell/ExportButton";
 import { buildTranscriptMenuEntries } from "./transcript-context-menu";
+import { currentIndexIn, useFindPattern, useFindStore } from "../state/find";
+import { findRanges as findTextRanges } from "../lib/find";
+import type { TextRange } from "../lib/find";
 
 /**
  * Custom URI scheme for serving a transcript window's audio to the webview.
@@ -527,6 +530,51 @@ function RecognitionDetails({ asr }: { asr: AsrProvenance }) {
   );
 }
 
+/** The text a row displays, and therefore the text find searches. */
+function shownText(
+  seg: Segment,
+  selectedLanguage: string | null,
+  translatedText: string | undefined,
+): string {
+  return selectedLanguage !== null ? (translatedText ?? seg.text) : seg.text;
+}
+
+/** Wrap each find range in a `<mark>`, emphasising the one at `current`. */
+function markMatches(
+  text: string,
+  ranges: TextRange[],
+  current: number,
+): ReactNode[] {
+  const parts: ReactNode[] = [];
+  let done = 0;
+  ranges.forEach(([start, end], i) => {
+    parts.push(
+      text.slice(done, start),
+      <mark
+        key={start}
+        className={
+          i === current ? "find-match find-match--current" : "find-match"
+        }
+      >
+        {text.slice(start, end)}
+      </mark>,
+    );
+    done = end;
+  });
+  parts.push(text.slice(done));
+  return parts;
+}
+
+/** The find matches across the whole transcript, including unmounted rows. */
+type TranscriptMatches = {
+  /** Row index of each match, in order. */
+  rowOf: number[];
+  /** Per matching row: its first match's ordinal and its ranges. */
+  byRow: Map<number, { first: number; ranges: TextRange[] }>;
+};
+
+const NO_MATCHES: TranscriptMatches = { rowOf: [], byRow: new Map() };
+
 /** Props for one virtualised transcript row (see {@link TranscriptRow}). */
 type TranscriptRowProps = {
   seg: Segment;
@@ -558,6 +606,10 @@ type TranscriptRowProps = {
   menuPos: { x: number; y: number; selectedText: string | null } | null;
   onOpenMenu: (idx: number, x: number, y: number, selectedText: string | null) => void;
   onCloseMenu: () => void;
+  /** Find-bar matches within the shown text, or `undefined` for none. */
+  findRanges: TextRange[] | undefined;
+  /** Index into `findRanges` of the current match, or `-1`. */
+  findCurrent: number;
 };
 
 /**
@@ -604,6 +656,8 @@ const TranscriptRow = memo(
       menuPos,
       onOpenMenu,
       onCloseMenu,
+      findRanges,
+      findCurrent,
     },
     ref,
   ) {
@@ -718,20 +772,20 @@ const TranscriptRow = memo(
             A quiet label identifies translated rows to make the substitution
             explicit.
           */}
-          {selectedLanguage !== null ? (
-            <>
-              {translatedText ?? seg.text}
-              {translatedText !== undefined && (
-                <span
-                  className="transcript-pane__translated-label"
-                  aria-label={`Translated to ${selectedLanguage}`}
-                >
-                  {selectedLanguage}
-                </span>
+          {findRanges === undefined
+            ? shownText(seg, selectedLanguage, translatedText)
+            : markMatches(
+                shownText(seg, selectedLanguage, translatedText),
+                findRanges,
+                findCurrent,
               )}
-            </>
-          ) : (
-            seg.text
+          {selectedLanguage !== null && translatedText !== undefined && (
+            <span
+              className="transcript-pane__translated-label"
+              aria-label={`Translated to ${selectedLanguage}`}
+            >
+              {selectedLanguage}
+            </span>
           )}
         </span>
         {seg.asr && <RecognitionDetails asr={seg.asr} />}
@@ -985,6 +1039,40 @@ export function TranscriptPane() {
     }
   }, [transcript, rowVirtualizer]);
 
+  // Find bar: match the whole segment array (rows are virtualised, so the DOM
+  // holds only some of them), and only while a pattern is set.
+  const findPattern = useFindPattern();
+  const findMatches = useMemo(() => {
+    if (findPattern === null) return NO_MATCHES;
+    const found: TranscriptMatches = { rowOf: [], byRow: new Map() };
+    transcript.forEach((seg, row) => {
+      const ranges = findTextRanges(
+        shownText(seg, selectedLanguage, translations.get(seg.start_ms)),
+        findPattern,
+      );
+      if (ranges.length === 0) return;
+      found.byRow.set(row, { first: found.rowOf.length, ranges });
+      for (let i = 0; i < ranges.length; i += 1) found.rowOf.push(row);
+    });
+    return found;
+  }, [findPattern, transcript, selectedLanguage, translations]);
+  const findActive = useFindStore((s) => currentIndexIn(s, "transcript"));
+  const findReveal = useFindStore((s) => s.revealNonce);
+  const setFindCount = useFindStore((s) => s.setCount);
+  useEffect(() => {
+    setFindCount("transcript", findMatches.rowOf.length);
+  }, [findMatches, setFindCount]);
+  // A hidden transcript pane has nothing to count.
+  useEffect(() => () => setFindCount("transcript", 0), [setFindCount]);
+  // Deliberately not keyed on `findMatches`: a live append must not pull the
+  // view back to the current match.
+  useEffect(() => {
+    const row = findMatches.rowOf[findActive];
+    if (row !== undefined) {
+      rowVirtualizer.scrollToIndex(row, { align: "center" });
+    }
+  }, [findActive, findReveal, rowVirtualizer]);
+
   function handleScroll() {
     const el = scrollRef.current;
     if (!el) return;
@@ -1073,6 +1161,8 @@ export function TranscriptPane() {
                 seg.speaker_id != null
                   ? `var(--speaker-${speakerColorIndex(seg.speaker_id)})`
                   : undefined;
+              const rowMatches = findMatches.byRow.get(idx);
+              const activeInRow = rowMatches ? findActive - rowMatches.first : -1;
               return (
                 <TranscriptRow
                   key={virtualRow.key}
@@ -1088,6 +1178,14 @@ export function TranscriptPane() {
                   onRename={handleRename}
                   selectedLanguage={selectedLanguage}
                   translatedText={translations.get(seg.start_ms)}
+                  findRanges={rowMatches?.ranges}
+                  findCurrent={
+                    rowMatches &&
+                    activeInRow >= 0 &&
+                    activeInRow < rowMatches.ranges.length
+                      ? activeInRow
+                      : -1
+                  }
                   isPlaying={playingIdx === idx}
                   onPlay={handlePlay}
                   onRowClick={handleRowClick}

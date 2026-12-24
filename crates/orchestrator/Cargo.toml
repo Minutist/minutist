@@ -112,3 +112,7 @@ required-features = ["test-source"]
 [[test]]
 name = "voiceprint_matching_stubs"
 required-features = ["test-source"]
+
+[[test]]
+name = "interrupted_capture"
+required-features = ["test-source"]

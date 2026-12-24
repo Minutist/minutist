@@ -47,15 +47,16 @@
 //! the commands' own engine-free design (see `sync::enrolment`'s module doc).
 
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, RelayUrl};
 use minutist_common::{HostRef, MeetingId, ProcessingLifecycle};
 use notes_crdt::NotesStore;
 use sha2::Digest;
+use sync::blobs::NoPurge;
 use sync::{ContentKey, DeviceIdentity, SyncConfig, SyncEngine};
 use uuid::Uuid;
-
 
 /// Project a meeting's authoritative `notes.ydoc` to ProseMirror JSON via public
 /// `persistence` APIs, so the two devices' converged state compares independent of
@@ -255,20 +256,40 @@ async fn notes_converge_through_a_running_hub() {
     // `start_insecure` trusts the local relay's self-signed certificate instead
     // of verifying it; the live path verifies normally via `start`.
     let (engine_a, engine_b) = if insecure {
-        let a = SyncEngine::start_insecure(cfg(dir_a.path()), id_a, Some(ContentKey::for_tests()))
-            .await
-            .expect("engine A binds");
-        let b = SyncEngine::start_insecure(cfg(dir_b.path()), id_b, Some(ContentKey::for_tests()))
-            .await
-            .expect("engine B binds");
+        let a = SyncEngine::start_insecure(
+            cfg(dir_a.path()),
+            id_a,
+            Some(ContentKey::for_tests()),
+            Arc::new(NoPurge),
+        )
+        .await
+        .expect("engine A binds");
+        let b = SyncEngine::start_insecure(
+            cfg(dir_b.path()),
+            id_b,
+            Some(ContentKey::for_tests()),
+            Arc::new(NoPurge),
+        )
+        .await
+        .expect("engine B binds");
         (a, b)
     } else {
-        let a = SyncEngine::start(cfg(dir_a.path()), id_a, Some(ContentKey::for_tests()))
-            .await
-            .expect("engine A binds");
-        let b = SyncEngine::start(cfg(dir_b.path()), id_b, Some(ContentKey::for_tests()))
-            .await
-            .expect("engine B binds");
+        let a = SyncEngine::start(
+            cfg(dir_a.path()),
+            id_a,
+            Some(ContentKey::for_tests()),
+            Arc::new(NoPurge),
+        )
+        .await
+        .expect("engine A binds");
+        let b = SyncEngine::start(
+            cfg(dir_b.path()),
+            id_b,
+            Some(ContentKey::for_tests()),
+            Arc::new(NoPurge),
+        )
+        .await
+        .expect("engine B binds");
         (a, b)
     };
 
@@ -405,6 +426,7 @@ async fn hub_pushes_a_meeting_to_an_arriving_peer() {
         cfg(dir_a.path()),
         DeviceIdentity::load_or_generate(dir_a.path()).expect("id a"),
         Some(ContentKey::for_tests()),
+        Arc::new(NoPurge),
     )
     .await
     .expect("engine A");
@@ -412,13 +434,21 @@ async fn hub_pushes_a_meeting_to_an_arriving_peer() {
         cfg(dir_b.path()),
         DeviceIdentity::load_or_generate(dir_b.path()).expect("id b"),
         Some(ContentKey::for_tests()),
+        Arc::new(NoPurge),
     )
     .await
     .expect("engine B");
 
     let test_peers = [engine_a.my_ticket(), engine_b.my_ticket()];
 
-    let (mut hub, ready) = spawn_hub(hub_dir.path(), &relay_url, Some(&token), false, &test_peers, None);
+    let (mut hub, ready) = spawn_hub(
+        hub_dir.path(),
+        &relay_url,
+        Some(&token),
+        false,
+        &test_peers,
+        None,
+    );
     tokio::time::timeout(Duration::from_secs(20), ready)
         .await
         .expect("hub did not become ready within 20s")
@@ -518,13 +548,21 @@ async fn hub_records_a_peers_processing_lifecycle_via_discovery() {
         cfg(dir_a.path()),
         DeviceIdentity::load_or_generate(dir_a.path()).expect("id a"),
         Some(ContentKey::for_tests()),
+        Arc::new(NoPurge),
     )
     .await
     .expect("engine A");
 
     let test_peers = [engine_a.my_ticket()];
 
-    let (mut hub, ready) = spawn_hub(hub_dir.path(), &relay_url, Some(&token), false, &test_peers, None);
+    let (mut hub, ready) = spawn_hub(
+        hub_dir.path(),
+        &relay_url,
+        Some(&token),
+        false,
+        &test_peers,
+        None,
+    );
     tokio::time::timeout(Duration::from_secs(20), ready)
         .await
         .expect("hub did not become ready within 20s")
@@ -631,11 +669,11 @@ async fn hub_discovers_and_syncs_an_account_listed_peer() {
     };
     let id_a = DeviceIdentity::load_or_generate(dir_a.path()).expect("identity a");
     let engine_a = if insecure {
-        SyncEngine::start_insecure(cfg, id_a, Some(ContentKey::for_tests()))
+        SyncEngine::start_insecure(cfg, id_a, Some(ContentKey::for_tests()), Arc::new(NoPurge))
             .await
             .expect("engine A binds")
     } else {
-        SyncEngine::start(cfg, id_a, Some(ContentKey::for_tests()))
+        SyncEngine::start(cfg, id_a, Some(ContentKey::for_tests()), Arc::new(NoPurge))
             .await
             .expect("engine A binds")
     };
@@ -655,7 +693,9 @@ async fn hub_discovers_and_syncs_an_account_listed_peer() {
         .mount(&mock)
         .await;
     wiremock::Mock::given(wiremock::matchers::method("PUT"))
-        .and(wiremock::matchers::path("/v1/account/devices/self/endpoint"))
+        .and(wiremock::matchers::path(
+            "/v1/account/devices/self/endpoint",
+        ))
         .respond_with(wiremock::ResponseTemplate::new(204))
         .mount(&mock)
         .await;
@@ -692,12 +732,23 @@ async fn hub_discovers_and_syncs_an_account_listed_peer() {
     let json = serde_json::json!({"type":"doc","content":[{"type":"paragraph",
         "content":[{"type":"text","text":"discovered via the account service"}]}]});
     notes_crdt::MeetingFolder::ensure(dir_a.path(), meeting).expect("ensure A meeting folder");
-    NotesStore::save(dir_a.path(), meeting, &json, "discovered via the account service")
-        .expect("seed A");
+    NotesStore::save(
+        dir_a.path(),
+        meeting,
+        &json,
+        "discovered via the account service",
+    )
+    .expect("seed A");
 
     // Succeeds only if the hub's PeerDirectory already authorises A inbound —
     // which the account-refresh loop's first (immediate) tick must have done.
-    sync_with_retry(&engine_a, &hub_addr, meeting, "A->hub via account discovery").await;
+    sync_with_retry(
+        &engine_a,
+        &hub_addr,
+        meeting,
+        "A->hub via account discovery",
+    )
+    .await;
 
     assert!(
         status_digest(hub_dir.path(), &relay_url, meeting).is_some(),
@@ -716,9 +767,7 @@ async fn hub_discovers_and_syncs_an_account_listed_peer() {
 /// pointed at it. Shared by the `confirm`/`refuse` CLI tests below, none of
 /// which bind a `SyncEngine` — they only need the account-directory HTTP
 /// call `account_peer_ids` makes.
-async fn mock_account_with_one_peer(
-    data_dir: &std::path::Path,
-) -> (wiremock::MockServer, String) {
+async fn mock_account_with_one_peer(data_dir: &std::path::Path) -> (wiremock::MockServer, String) {
     let peer_dir = tempfile::TempDir::new().expect("peer tempdir");
     let peer_id = DeviceIdentity::load_or_generate(peer_dir.path())
         .expect("peer identity")
@@ -790,10 +839,7 @@ fn run_hub_cli(
 fn recorded_verdict(data_dir: &std::path::Path, peer: &str) -> Option<String> {
     let raw = std::fs::read_to_string(data_dir.join("enrolled_peers.json")).ok()?;
     let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    json.get(peer)?
-        .get("verdict")?
-        .as_str()
-        .map(str::to_owned)
+    json.get(peer)?.get("verdict")?.as_str().map(str::to_owned)
 }
 
 /// `confirm` with no peer lists every undecided device with its safety code,
@@ -823,8 +869,12 @@ async fn confirm_with_peer_and_yes_records_confirmed() {
     let data_dir = tempfile::TempDir::new().expect("tempdir");
     let (mock, peer_id) = mock_account_with_one_peer(data_dir.path()).await;
 
-    let (ok, stdout, stderr) =
-        run_hub_cli(data_dir.path(), &mock.uri(), &["confirm", &peer_id], Some("y"));
+    let (ok, stdout, stderr) = run_hub_cli(
+        data_dir.path(),
+        &mock.uri(),
+        &["confirm", &peer_id],
+        Some("y"),
+    );
     assert!(ok, "confirm <peer> must exit cleanly; stderr: {stderr}");
     assert!(
         stdout.contains("Confirmed"),
@@ -843,8 +893,12 @@ async fn confirm_with_peer_and_no_records_nothing() {
     let data_dir = tempfile::TempDir::new().expect("tempdir");
     let (mock, peer_id) = mock_account_with_one_peer(data_dir.path()).await;
 
-    let (ok, stdout, stderr) =
-        run_hub_cli(data_dir.path(), &mock.uri(), &["confirm", &peer_id], Some("n"));
+    let (ok, stdout, stderr) = run_hub_cli(
+        data_dir.path(),
+        &mock.uri(),
+        &["confirm", &peer_id],
+        Some("n"),
+    );
     assert!(ok, "declining must still exit cleanly; stderr: {stderr}");
     assert!(stdout.contains("Not confirmed"), "stdout: {stdout}");
     assert_eq!(
@@ -860,8 +914,12 @@ async fn refuse_with_yes_records_refused() {
     let data_dir = tempfile::TempDir::new().expect("tempdir");
     let (mock, peer_id) = mock_account_with_one_peer(data_dir.path()).await;
 
-    let (ok, stdout, stderr) =
-        run_hub_cli(data_dir.path(), &mock.uri(), &["refuse", &peer_id], Some("y"));
+    let (ok, stdout, stderr) = run_hub_cli(
+        data_dir.path(),
+        &mock.uri(),
+        &["refuse", &peer_id],
+        Some("y"),
+    );
     assert!(ok, "refuse must exit cleanly; stderr: {stderr}");
     assert!(stdout.contains("Refused"), "stdout: {stdout}");
     assert_eq!(
@@ -877,15 +935,18 @@ async fn refuse_with_yes_records_refused() {
 async fn confirm_rejects_a_peer_not_on_the_account() {
     let data_dir = tempfile::TempDir::new().expect("tempdir");
     let (mock, _peer_id) = mock_account_with_one_peer(data_dir.path()).await;
-    let bogus = DeviceIdentity::load_or_generate(
-        tempfile::TempDir::new().expect("bogus tempdir").path(),
-    )
-    .expect("bogus identity")
-    .endpoint_id()
-    .to_string();
+    let bogus =
+        DeviceIdentity::load_or_generate(tempfile::TempDir::new().expect("bogus tempdir").path())
+            .expect("bogus identity")
+            .endpoint_id()
+            .to_string();
 
-    let (ok, _stdout, stderr) =
-        run_hub_cli(data_dir.path(), &mock.uri(), &["confirm", &bogus], Some("y"));
+    let (ok, _stdout, stderr) = run_hub_cli(
+        data_dir.path(),
+        &mock.uri(),
+        &["confirm", &bogus],
+        Some("y"),
+    );
     assert!(!ok, "confirming an unlisted peer must fail");
     assert!(
         stderr.contains("not a device on this account"),
@@ -940,9 +1001,8 @@ fn create_meeting_seeds_a_meeting_folder_with_notes() {
         .expect("parse stdout as utf8")
         .trim()
         .to_string();
-    let meeting_id = MeetingId(
-        uuid::Uuid::parse_str(&uuid_str).expect("parse UUID from create-meeting output"),
-    );
+    let meeting_id =
+        MeetingId(uuid::Uuid::parse_str(&uuid_str).expect("parse UUID from create-meeting output"));
 
     // Verify the meeting folder exists.
     let meetings_root = dir.join("meetings");
@@ -981,13 +1041,10 @@ fn create_meeting_seeds_a_meeting_folder_with_notes() {
         .output()
         .expect("run status");
 
-    assert!(
-        status_output.status.success(),
-        "status must exit cleanly"
-    );
+    assert!(status_output.status.success(), "status must exit cleanly");
 
-    let status_json: serde_json::Value = serde_json::from_slice(&status_output.stdout)
-        .expect("parse status json");
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_output.stdout).expect("parse status json");
     let meetings_arr = status_json["meetings"]
         .as_array()
         .expect("status must have meetings array");
@@ -1001,7 +1058,9 @@ fn create_meeting_seeds_a_meeting_folder_with_notes() {
         "status must report ydoc_present=true"
     );
     assert_eq!(
-        created_meeting["digest"].as_str().expect("digest must be string"),
+        created_meeting["digest"]
+            .as_str()
+            .expect("digest must be string"),
         digest,
         "status digest must match the projected digest"
     );

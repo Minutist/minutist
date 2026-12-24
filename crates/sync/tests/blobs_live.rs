@@ -24,6 +24,7 @@
 //! `MINUTIST_SYNC_RELAY` overrides the relay URL (default the crate's
 //! `DEFAULT_RELAY_URL`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, RelayUrl};
@@ -63,12 +64,22 @@ async fn media_converges_through_the_deployed_relay() {
         relay_ips: Vec::new(),
     };
 
-    let engine_a = SyncEngine::start(cfg(dir_a.path()), id_a, Some(ContentKey::for_tests()))
-        .await
-        .expect("engine A binds");
-    let engine_b = SyncEngine::start(cfg(dir_b.path()), id_b, Some(ContentKey::for_tests()))
-        .await
-        .expect("engine B binds");
+    let engine_a = SyncEngine::start(
+        cfg(dir_a.path()),
+        id_a,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine A binds");
+    let engine_b = SyncEngine::start(
+        cfg(dir_b.path()),
+        id_b,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine B binds");
     eprintln!(
         "blobs_live: A={} B={}",
         engine_a.endpoint_id(),

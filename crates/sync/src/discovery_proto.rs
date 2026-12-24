@@ -275,10 +275,16 @@ mod tests {
             id.0
         );
         let decoded = decode(raw.as_bytes()).expect("decode");
-        assert_eq!(decoded, vec![entry(ProcessingLifecycle::Local)]
-            .into_iter()
-            .map(|mut e| { e.meeting_id = id; e })
-            .collect::<Vec<_>>());
+        assert_eq!(
+            decoded,
+            vec![entry(ProcessingLifecycle::Local)]
+                .into_iter()
+                .map(|mut e| {
+                    e.meeting_id = id;
+                    e
+                })
+                .collect::<Vec<_>>()
+        );
     }
 
     // The UUID-dir scan itself is tested canonically in `notes_crdt::folder`
@@ -305,5 +311,52 @@ mod tests {
         let (processing, deletion) = read_local_state(tmp.path(), id);
         assert_eq!(processing, ProcessingLifecycle::Local);
         assert_eq!(deletion, DeletionState::default());
+    }
+
+    /// A discovery frame body as sent by v1.9.3.
+    const BATCH_V1_9_3: &str = r#"[
+        {"meeting_id":"6f9619ff-8b86-4011-b42d-00c04fc964ff",
+         "processing":{"state":"local"},
+         "deletion":{"deleted":false,"version":0,"by":"","changed_at":""}},
+        {"meeting_id":"0e37df36-f698-41e6-ad6b-3a1c0e2a9b10",
+         "processing":{"state":"claimed","claim":{"host":"endpoint-a",
+             "claimed_at":"2026-09-01T10:00:00Z",
+             "lease_expires_at":"2026-09-01T10:30:00Z"}},
+         "deletion":{"deleted":true,"version":2,"by":"endpoint-b",
+             "changed_at":"2026-09-02T08:00:00Z"}}
+    ]"#;
+
+    #[test]
+    fn decode_reads_a_v1_9_3_batch() {
+        let decoded = decode(BATCH_V1_9_3.as_bytes()).expect("decode");
+
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].processing, ProcessingLifecycle::Local);
+        assert_eq!(decoded[0].deletion, DeletionState::default());
+        assert!(matches!(
+            &decoded[1].processing,
+            ProcessingLifecycle::Claimed { claim } if claim.host.0 == "endpoint-a"
+        ));
+        assert!(decoded[1].deletion.deleted);
+        assert_eq!(decoded[1].deletion.version, 2);
+    }
+
+    #[test]
+    fn decode_tolerates_unknown_extra_fields() {
+        let raw = r#"[{"meeting_id":"6f9619ff-8b86-4011-b42d-00c04fc964ff",
+            "processing":{"state":"processed","processed_by":"endpoint-a",
+                "at":"2026-09-01T10:00:00Z","future":1},
+            "deletion":{"deleted":true,"version":1,"by":"endpoint-a",
+                "changed_at":"2026-09-01T10:00:00Z","future":true},
+            "future_field":{"nested":[1,2]}}]"#;
+
+        let decoded = decode(raw.as_bytes()).expect("decode");
+
+        assert_eq!(decoded.len(), 1);
+        assert!(matches!(
+            decoded[0].processing,
+            ProcessingLifecycle::Processed { .. }
+        ));
+        assert!(decoded[0].deletion.deleted);
     }
 }

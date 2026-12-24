@@ -14,6 +14,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 
 use iroh::EndpointAddr;
 use minutist_common::MeetingId;
@@ -73,12 +74,22 @@ async fn keyed_engines(
 ) -> (SyncEngine, SyncEngine) {
     let id_a = DeviceIdentity::load_or_generate(root_a).expect("identity a");
     let id_b = DeviceIdentity::load_or_generate(root_b).expect("identity b");
-    let a = SyncEngine::start_direct(id_a, key_a, root_a.to_path_buf())
-        .await
-        .expect("engine a");
-    let b = SyncEngine::start_direct(id_b, key_b, root_b.to_path_buf())
-        .await
-        .expect("engine b");
+    let a = SyncEngine::start_direct(
+        id_a,
+        key_a,
+        root_a.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine a");
+    let b = SyncEngine::start_direct(
+        id_b,
+        key_b,
+        root_b.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine b");
     a.add_peer(direct_addr(&b));
     b.add_peer(direct_addr(&a));
     (a, b)
@@ -367,12 +378,22 @@ async fn sync_resolves_notes_under_the_meetings_root_not_the_app_data_base() {
     );
 
     // Engines bind their MEETINGS root (mirrors SyncConfig::new(meetings_root)).
-    let a = SyncEngine::start_direct(id_a, Some(ContentKey::for_tests()), meetings_a.clone())
-        .await
-        .expect("engine a");
-    let b = SyncEngine::start_direct(id_b, Some(ContentKey::for_tests()), meetings_b.clone())
-        .await
-        .expect("engine b");
+    let a = SyncEngine::start_direct(
+        id_a,
+        Some(ContentKey::for_tests()),
+        meetings_a.clone(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine a");
+    let b = SyncEngine::start_direct(
+        id_b,
+        Some(ContentKey::for_tests()),
+        meetings_b.clone(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine b");
     a.add_peer(direct_addr(&b));
     b.add_peer(direct_addr(&a));
 
@@ -419,12 +440,22 @@ async fn an_unpaired_peer_is_rejected_and_leaves_the_meeting_untouched() {
 
     let id_a = DeviceIdentity::load_or_generate(root_a).expect("identity a");
     let id_b = DeviceIdentity::load_or_generate(root_b).expect("identity b");
-    let a = SyncEngine::start_direct(id_a, Some(ContentKey::for_tests()), root_a.to_path_buf())
-        .await
-        .expect("engine a");
-    let b = SyncEngine::start_direct(id_b, Some(ContentKey::for_tests()), root_b.to_path_buf())
-        .await
-        .expect("engine b");
+    let a = SyncEngine::start_direct(
+        id_a,
+        Some(ContentKey::for_tests()),
+        root_a.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine a");
+    let b = SyncEngine::start_direct(
+        id_b,
+        Some(ContentKey::for_tests()),
+        root_b.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine b");
 
     // ONE-directional pairing: A can dial B, but B has not added A.
     a.add_peer(direct_addr(&b));

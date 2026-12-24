@@ -91,10 +91,11 @@ use clap::{Parser, Subcommand};
 use minutist_common::{AppError, AppResult, DeletionState, MeetingId, ProcessingLifecycle};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use sync::blobs::PurgeGuard;
 use sync::{
-    pending_from, run_account_refresh_loop_v2, safety_code, AccountEndpoint,
-    AccountEndpointSource, ContentKey, DeviceIdentity, EnrolmentStore, RefreshSink, SyncConfig,
-    SyncEngine, SyncEngineRefreshSink, Verdict,
+    pending_from, run_account_refresh_loop_v2, safety_code, AccountEndpoint, AccountEndpointSource,
+    ContentKey, DeviceIdentity, EnrolmentStore, RefreshSink, SyncConfig, SyncEngine,
+    SyncEngineRefreshSink, Verdict,
 };
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio_util::sync::CancellationToken;
@@ -841,11 +842,12 @@ async fn bind_sync_engine(
     config: SyncConfig,
     identity: DeviceIdentity,
     content_key: Option<ContentKey>,
+    purge: Arc<dyn PurgeGuard>,
 ) -> sync::Result<SyncEngine> {
     if std::env::var_os("MINUTIST_HUB_INSECURE_RELAY_TLS").is_some() {
-        SyncEngine::start_insecure(config, identity, content_key).await
+        SyncEngine::start_insecure(config, identity, content_key, purge).await
     } else {
-        SyncEngine::start(config, identity, content_key).await
+        SyncEngine::start(config, identity, content_key, purge).await
     }
 }
 
@@ -855,8 +857,9 @@ async fn bind_sync_engine(
     config: SyncConfig,
     identity: DeviceIdentity,
     content_key: Option<ContentKey>,
+    purge: Arc<dyn PurgeGuard>,
 ) -> sync::Result<SyncEngine> {
-    SyncEngine::start(config, identity, content_key).await
+    SyncEngine::start(config, identity, content_key, purge).await
 }
 
 /// Adds every ticket in `MINUTIST_HUB_TEST_PEERS` (comma-separated) directly to
@@ -925,10 +928,18 @@ async fn start_engine(
         config = config.with_relay_auth_token(token);
     }
 
+    // A meeting this hub purged is refused by every per-meeting sync. Reads the
+    // tombstones on each check so a purge takes effect on the running engine; a
+    // read failure fails open, as `purged_lookup` does.
+    let purge_dir = data_dir.to_path_buf();
+    let purge: Arc<dyn PurgeGuard> = Arc::new(move |id: MeetingId| {
+        persistence::purged::PurgedStore::is_purged(&purge_dir, id).unwrap_or(false)
+    });
+
     // Binding opens the QUIC socket and spawns the inbound accept loop; the relay
     // is dialled lazily, so the engine starts even if the relay is momentarily
     // unreachable.
-    let engine = bind_sync_engine(config, identity, content_key).await?;
+    let engine = bind_sync_engine(config, identity, content_key, purge).await?;
     seed_test_peers(&engine);
 
     // Account-mediated peer discovery (5.5b / B4): when a seeded device credential
@@ -1013,8 +1024,10 @@ async fn serve_until_shutdown(
     // Ticks immediately on the first `.tick()`, then every `TRASH_SWEEP_INTERVAL`
     // — so a meeting deleted while the hub was offline is purged promptly on
     // this run's first tick, not just on the hourly cadence thereafter.
-    let mut trash_sweep_poll =
-        tokio::time::interval(dur_or_env("MINUTIST_HUB_TRASH_SWEEP_MS", TRASH_SWEEP_INTERVAL));
+    let mut trash_sweep_poll = tokio::time::interval(dur_or_env(
+        "MINUTIST_HUB_TRASH_SWEEP_MS",
+        TRASH_SWEEP_INTERVAL,
+    ));
     let mut peer_events = engine.subscribe_peer_events();
     let meetings_root = data_dir.join("meetings");
     let mut last_push: HashMap<_, Instant> = HashMap::new();
@@ -1199,15 +1212,27 @@ async fn apply_lifecycle_events(
                 .await
                 {
                     Ok(true) => {}
-                    Ok(false) => tracing::debug!(target: "hub", meeting_id = %meeting_id.0, "synced lifecycle for a meeting not present locally; skipping (re-applied on a later discovery)"),
-                    Err(e) => tracing::warn!(target: "hub", meeting_id = %meeting_id.0, error = %e, "failed to apply synced lifecycle"),
+                    Ok(false) => {
+                        tracing::debug!(target: "hub", meeting_id = %meeting_id.0, "synced lifecycle for a meeting not present locally; skipping (re-applied on a later discovery)")
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "hub", meeting_id = %meeting_id.0, error = %e, "failed to apply synced lifecycle")
+                    }
                 }
                 // The hub runs no `index.db` — unlike `persistence::meeting_ops`'s
                 // index-aware wrapper, call the leaf directly (nothing to mirror).
-                match notes_crdt::apply_synced_deletion_if_present(&meetings_root, meeting_id, deletion) {
+                match notes_crdt::apply_synced_deletion_if_present(
+                    &meetings_root,
+                    meeting_id,
+                    deletion,
+                ) {
                     Ok(true) => {}
-                    Ok(false) => tracing::debug!(target: "hub", meeting_id = %meeting_id.0, "synced deletion state for a meeting not present locally; skipping"),
-                    Err(e) => tracing::warn!(target: "hub", meeting_id = %meeting_id.0, error = %e, "failed to apply synced deletion state"),
+                    Ok(false) => {
+                        tracing::debug!(target: "hub", meeting_id = %meeting_id.0, "synced deletion state for a meeting not present locally; skipping")
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "hub", meeting_id = %meeting_id.0, error = %e, "failed to apply synced deletion state")
+                    }
                 }
             }
             Err(RecvError::Lagged(dropped)) => {

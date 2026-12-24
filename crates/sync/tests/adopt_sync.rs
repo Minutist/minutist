@@ -4,6 +4,7 @@
 //! `relay_live`'s local-by-default harness.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::{EndpointAddr, RelayUrl};
@@ -55,12 +56,22 @@ async fn adopt_pulls_lacked_meetings_and_skips_held() {
         backoff_policy: Default::default(),
         relay_ips: Vec::new(),
     };
-    let a = SyncEngine::start_insecure(cfg(dir_a.path()), id_a, Some(ContentKey::for_tests()))
-        .await
-        .expect("engine A binds");
-    let b = SyncEngine::start_insecure(cfg(dir_b.path()), id_b, Some(ContentKey::for_tests()))
-        .await
-        .expect("engine B binds");
+    let a = SyncEngine::start_insecure(
+        cfg(dir_a.path()),
+        id_a,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine A binds");
+    let b = SyncEngine::start_insecure(
+        cfg(dir_b.path()),
+        id_b,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine B binds");
 
     // Pair relay-only (id + relay), the hub addressing shape. Pairing is also the
     // accept-side authorisation.
@@ -132,12 +143,22 @@ async fn adopt_never_resurrects_a_locally_purged_meeting() {
         backoff_policy: Default::default(),
         relay_ips: Vec::new(),
     };
-    let a = SyncEngine::start_insecure(cfg(dir_a.path()), id_a, Some(ContentKey::for_tests()))
-        .await
-        .expect("engine A binds");
-    let b = SyncEngine::start_insecure(cfg(dir_b.path()), id_b, Some(ContentKey::for_tests()))
-        .await
-        .expect("engine B binds");
+    let a = SyncEngine::start_insecure(
+        cfg(dir_a.path()),
+        id_a,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine A binds");
+    let b = SyncEngine::start_insecure(
+        cfg(dir_b.path()),
+        id_b,
+        Some(ContentKey::for_tests()),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine B binds");
 
     a.add_peer(EndpointAddr::new(b.endpoint_id()).with_relay_url(relay.clone()));
     b.add_peer(EndpointAddr::new(a.endpoint_id()).with_relay_url(relay.clone()));

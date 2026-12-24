@@ -117,12 +117,57 @@ pub(crate) struct BlobExchange<'a> {
     pub(crate) endpoint: &'a Endpoint,
     pub(crate) peer: EndpointId,
     pub(crate) root: &'a Path,
+    /// The purge guard the media/artifacts pull choke points consult before
+    /// writing a purged meeting's files back (issue 0063). Always supplied by
+    /// the engine; never optional at a call site.
+    pub(crate) purge: &'a dyn PurgeGuard,
 }
 
 impl<'a> BlobExchange<'a> {
     /// A [`Framer`](crate::frame::Framer) for this exchange bound to `kind`.
     pub(crate) fn framer(&self, kind: crate::notes_proto::StreamKind) -> crate::frame::Framer<'a> {
         crate::frame::Framer::new(self.cipher, kind)
+    }
+}
+
+/// The purge-guard seam: `true` when `id` is a meeting this device purged
+/// (tombstoned) and must never be resurrected from a peer that still holds it.
+///
+/// The hub's bulk adopt sweep consults this knowledge via the `is_purged`
+/// closure `adopt_from_peer`/`adopt_all` take; the per-meeting sync protocols
+/// need the same answer at their own choke points (issue 0063). `sync` has no
+/// `persistence` edge by design (the C-heavy graph stays off the phone build),
+/// so the consumer supplies this at engine construction: the desktop and the
+/// hub back it with `PurgedStore::is_purged` over their app-data root, and the
+/// phone, which has no purge operation, passes [`NoPurge`].
+pub trait PurgeGuard: Send + Sync {
+    /// Whether `id` was purged on this device and must not be pulled back.
+    fn is_purged(&self, id: MeetingId) -> bool;
+}
+
+impl<F> PurgeGuard for F
+where
+    F: Fn(MeetingId) -> bool + Send + Sync,
+{
+    fn is_purged(&self, id: MeetingId) -> bool {
+        self(id)
+    }
+}
+
+impl std::fmt::Debug for dyn PurgeGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PurgeGuard")
+    }
+}
+
+/// The guard for a device with no purge operation (the phone, and tests): every
+/// id passes. Passing it is a deliberate, visible choice at the construction
+/// site.
+pub struct NoPurge;
+
+impl PurgeGuard for NoPurge {
+    fn is_purged(&self, _id: MeetingId) -> bool {
+        false
     }
 }
 
@@ -440,8 +485,9 @@ impl BlobStore {
         // implementation detail of a pinned third-party crate, not a contract
         // this codebase can assert on. Idempotent and cheap.
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Protocol(format!("creating export directory {parent:?}: {e}")))?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::Protocol(format!("creating export directory {parent:?}: {e}"))
+            })?;
         }
         let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("");
         let tmp = target.with_extension(format!("{ext}.{hash}.tmp"));
@@ -1335,7 +1381,10 @@ mod tests {
     #[test]
     fn safe_rel_accepts_audio_and_assets() {
         assert!(is_safe_rel("audio.opus"));
-        assert!(is_safe_rel("audio.m4a"), "a synced phone recording is audio.m4a");
+        assert!(
+            is_safe_rel("audio.m4a"),
+            "a synced phone recording is audio.m4a"
+        );
         assert!(is_safe_rel("assets/abc123.png"));
         // The stem must be exactly `audio`, the ext one of the supported set.
         assert!(!is_safe_rel("audio.wav"), "unsupported container");
@@ -1568,7 +1617,10 @@ mod tests {
 
         // No record yet + a local Processed → producer fallback stamps the entry
         // from the metadata authority and records it.
-        let producer = Some((HostRef("host-a".to_string()), "2026-06-30T10:00:00Z".to_string()));
+        let producer = Some((
+            HostRef("host-a".to_string()),
+            "2026-06-30T10:00:00Z".to_string(),
+        ));
         let m = store
             .import_artifacts(root, id, producer)
             .await
@@ -1621,7 +1673,10 @@ mod tests {
             .import_artifacts(
                 root,
                 id,
-                Some((HostRef("host-a".to_string()), "2026-06-30T10:00:00Z".to_string())),
+                Some((
+                    HostRef("host-a".to_string()),
+                    "2026-06-30T10:00:00Z".to_string(),
+                )),
             )
             .await
             .expect("seed record");
@@ -1633,7 +1688,10 @@ mod tests {
             .import_artifacts(
                 root,
                 id,
-                Some((HostRef("host-b".to_string()), "2026-06-30T11:00:00Z".to_string())),
+                Some((
+                    HostRef("host-b".to_string()),
+                    "2026-06-30T11:00:00Z".to_string(),
+                )),
             )
             .await
             .expect("reimport");
@@ -1783,8 +1841,13 @@ mod tests {
             .expect("import path");
 
         // The target's parent (a meeting folder) does not exist yet.
-        let target = root.join("11111111-1111-1111-1111-111111111111").join("audio.opus");
-        assert!(!target.parent().unwrap().exists(), "parent must not pre-exist");
+        let target = root
+            .join("11111111-1111-1111-1111-111111111111")
+            .join("audio.opus");
+        assert!(
+            !target.parent().unwrap().exists(),
+            "parent must not pre-exist"
+        );
 
         store
             .export_atomic(hash, &target)

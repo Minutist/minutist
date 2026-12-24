@@ -57,8 +57,7 @@ pub fn write_metadata(meeting_dir: &Path, meta: &MeetingMeta) -> AppResult<()> {
 /// directly.
 pub fn write_metadata_atomic(path: &Path, meta: &MeetingMeta) -> Result<()> {
     let json = serde_json::to_vec_pretty(meta).map_err(Error::Serialise)?;
-    minutist_common::fs::write_atomic(path, &json)
-        .map_err(|e| Error::Io(std::io::Error::other(e)))
+    minutist_common::fs::write_atomic(path, &json).map_err(|e| Error::Io(std::io::Error::other(e)))
 }
 
 /// Read and deserialise `metadata.json` from a meeting folder (`{root}/{uuid}/`).
@@ -246,7 +245,7 @@ mod tests {
         let out: MetaUpdate<()> = update_metadata_if(tmp.path(), id, |m| {
             observed = Some(m.processing.clone());
             m.title = "speculative".to_string(); // mutate...
-            // Predicate fails (only claim if Local; it is Pending) → skip.
+                                                 // Predicate fails (only claim if Local; it is Pending) → skip.
             if matches!(m.processing, ProcessingLifecycle::Local) {
                 Some(())
             } else {
@@ -274,5 +273,65 @@ mod tests {
         })
         .expect("rmw");
         assert_eq!(out, MetaUpdate::SkippedAbsent);
+    }
+
+    /// A `metadata.json` as written by v1.9.3, with every field populated.
+    const METADATA_V1_9_3: &str = r#"{
+  "uuid": "6f9619ff-8b86-4011-b42d-00c04fc964ff",
+  "title": "Design review",
+  "started_at": "2026-09-01T09:00:00Z",
+  "ended_at": "2026-09-01T10:00:00Z",
+  "duration_ms": 3600000,
+  "speaker_count": 2,
+  "audio_format": {
+    "codec": "opus",
+    "sample_rate": 16000,
+    "channels": 1,
+    "bitrate_kbps": 24
+  },
+  "asr_model": { "name": "parakeet", "quantisation": "int8", "version": "3" },
+  "llm_model": { "name": "qwen", "quantisation": null, "version": "1" },
+  "diarizer": null,
+  "speaker_names": { "A": "Alice" },
+  "notes_format": 1,
+  "collection_id": "0e37df36-f698-41e6-ad6b-3a1c0e2a9b10",
+  "processing": {
+    "state": "processed",
+    "processed_by": "endpoint-a",
+    "at": "2026-09-01T10:05:00Z"
+  },
+  "recording_started": true,
+  "deletion": {
+    "deleted": true,
+    "version": 3,
+    "by": "endpoint-b",
+    "changed_at": "2026-09-02T08:00:00Z"
+  },
+  "app_version": "1.9.3"
+}"#;
+
+    #[test]
+    fn read_metadata_parses_a_v1_9_3_file() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        std::fs::write(tmp.path().join("metadata.json"), METADATA_V1_9_3).expect("write");
+
+        let meta = read_metadata(tmp.path()).expect("v1.9.3 metadata must parse");
+
+        assert_eq!(meta.title, "Design review");
+        assert_eq!(meta.duration_ms, 3_600_000);
+        assert_eq!(meta.audio_format.bitrate_kbps, Some(24));
+        assert_eq!(
+            meta.speaker_names.get("A").map(String::as_str),
+            Some("Alice")
+        );
+        assert_eq!(meta.notes_format, 1);
+        assert!(meta.collection_id.is_some());
+        assert!(matches!(
+            meta.processing,
+            ProcessingLifecycle::Processed { .. }
+        ));
+        assert!(meta.deletion.deleted);
+        assert_eq!(meta.deletion.version, 3);
+        assert_eq!(meta.app_version, "1.9.3");
     }
 }

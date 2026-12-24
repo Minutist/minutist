@@ -116,12 +116,25 @@ fn producer_authority(root: &Path, meeting_id: MeetingId) -> Option<(HostRef, St
 /// possibly-newer local bytes. The local file is kept (stuck until its authority is
 /// re-established) and the situation logged. `peer_manifest` has been validated
 /// before this runs.
+///
+/// A meeting this device purged (`ex.purge`) is skipped whole: the fs blob
+/// store's export creates the meeting folder the moment a blob is written, so
+/// this pull is the one place artifacts sync can resurrect a purged meeting
+/// (issue 0063). Both the initiator and the responder side funnel through here.
 async fn pull_superseding(
     ex: BlobExchange<'_>,
     meeting_id: MeetingId,
     local_manifest: &ArtifactManifest,
     peer_manifest: &ArtifactManifest,
 ) -> Result<()> {
+    if ex.purge.is_purged(meeting_id) {
+        tracing::info!(
+            target: "sync",
+            meeting_id = %meeting_id.0,
+            "skipping artifact pull for a purged meeting"
+        );
+        return Ok(());
+    }
     for entry in &peer_manifest.entries {
         let should_pull = match local_manifest.entry(&entry.rel_path) {
             // We advertise a provable copy: take the peer's only if its bytes differ

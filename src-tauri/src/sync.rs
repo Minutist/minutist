@@ -50,7 +50,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
 use election::{Capability, ElectionConfig, ElectionDriver};
-use ipc_bridge::{ChatHandles, EnrolmentSnapshot, SyncControl};
+use ipc_bridge::{ChatHandles, EnrolmentSnapshot, PurgedStore, SyncControl};
 use minutist_common::{AppError, AppEvent, AppResult, HostRef, MeetingId, SyncStatus};
 use settings::SettingsHandle;
 use sync::{
@@ -298,7 +298,14 @@ impl ConnectedSync {
             cap: std::time::Duration::from_secs(3600),
         });
 
-        match SyncEngine::start(config, identity, content_key).await {
+        // A meeting purged on this device is refused by every per-meeting sync.
+        // Reads the tombstones on each check so a purge takes effect on the
+        // running engine; a read failure fails open.
+        let purge_base = app_data_base.clone();
+        let purge =
+            Arc::new(move |id: MeetingId| PurgedStore::is_purged(&purge_base, id).unwrap_or(false));
+
+        match SyncEngine::start(config, identity, content_key, purge).await {
             Ok(engine) => {
                 let engine = Arc::new(engine);
 
@@ -1610,9 +1617,14 @@ mod tests {
         // engine-level integration tests use, so the loop runs without a relay.
         let identity = sync::DeviceIdentity::load_or_generate(&app_data).expect("device identity");
         let engine = std::sync::Arc::new(
-            sync::SyncEngine::start_direct(identity, None, meetings_dir.clone())
-                .await
-                .expect("start_direct"),
+            sync::SyncEngine::start_direct(
+                identity,
+                None,
+                meetings_dir.clone(),
+                std::sync::Arc::new(sync::blobs::NoPurge),
+            )
+            .await
+            .expect("start_direct"),
         );
         let driver: std::sync::Arc<dyn election::ElectionDriver> =
             std::sync::Arc::new(DesktopElectionDriver {

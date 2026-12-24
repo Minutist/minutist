@@ -8,6 +8,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 
 use iroh::EndpointAddr;
 use minutist_common::MeetingId;
@@ -33,13 +34,19 @@ fn direct_addr(engine: &SyncEngine) -> EndpointAddr {
 async fn unenrolled_pair(root_a: &Path, root_b: &Path) -> (SyncEngine, SyncEngine) {
     let id_a = DeviceIdentity::load_or_generate(root_a).expect("identity a");
     let id_b = DeviceIdentity::load_or_generate(root_b).expect("identity b");
-    let a = SyncEngine::start_direct(id_a, Some(ContentKey::for_tests()), root_a.to_path_buf())
-        .await
-        .expect("engine a");
+    let a = SyncEngine::start_direct(
+        id_a,
+        Some(ContentKey::for_tests()),
+        root_a.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine a");
     let b = SyncEngine::start_direct(
         id_b,
         Some(ContentKey::from_bytes([0xdd; 32])),
         root_b.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
     )
     .await
     .expect("engine b");
@@ -237,10 +244,14 @@ async fn a_confirmation_survives_an_engine_restart() {
     a.shutdown().await.expect("shutdown a");
 
     let id_a = DeviceIdentity::load_or_generate(root_a).expect("identity a");
-    let restarted =
-        SyncEngine::start_direct(id_a, Some(ContentKey::for_tests()), root_a.to_path_buf())
-            .await
-            .expect("restart a");
+    let restarted = SyncEngine::start_direct(
+        id_a,
+        Some(ContentKey::for_tests()),
+        root_a.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("restart a");
     assert!(
         restarted.is_enrolled(&b_id),
         "the confirmation must outlive the process"
@@ -285,14 +296,24 @@ async fn a_keyless_device_serves_enrolment_but_syncs_nothing() {
 
     let id_a = DeviceIdentity::load_or_generate(root_a).expect("identity a");
     let id_b = DeviceIdentity::load_or_generate(root_b).expect("identity b");
-    let a = SyncEngine::start_direct(id_a, Some(ContentKey::for_tests()), root_a.to_path_buf())
-        .await
-        .expect("engine a");
+    let a = SyncEngine::start_direct(
+        id_a,
+        Some(ContentKey::for_tests()),
+        root_a.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine a");
     // B is the joining device: no key, exactly what `load_or_mint` returns for a
     // device that finds other devices already on the account.
-    let b = SyncEngine::start_direct(id_b, None, root_b.to_path_buf())
-        .await
-        .expect("a keyless engine must still bind and serve");
+    let b = SyncEngine::start_direct(
+        id_b,
+        None,
+        root_b.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("a keyless engine must still bind and serve");
     a.add_peer(direct_addr(&b));
     b.add_peer(direct_addr(&a));
 
@@ -347,12 +368,22 @@ async fn a_decision_written_by_another_process_reaches_the_running_engine() {
 
     let id_a = DeviceIdentity::load_or_generate(root_a).expect("identity a");
     let id_b = DeviceIdentity::load_or_generate(root_b).expect("identity b");
-    let a = SyncEngine::start_direct(id_a, Some(ContentKey::for_tests()), root_a.to_path_buf())
-        .await
-        .expect("engine a");
-    let b = SyncEngine::start_direct(id_b, None, root_b.to_path_buf())
-        .await
-        .expect("engine b");
+    let a = SyncEngine::start_direct(
+        id_a,
+        Some(ContentKey::for_tests()),
+        root_a.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine a");
+    let b = SyncEngine::start_direct(
+        id_b,
+        None,
+        root_b.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine b");
     a.add_peer(direct_addr(&b));
     b.add_peer(direct_addr(&a));
 
@@ -516,9 +547,10 @@ async fn a_failed_mint_is_reported_rather_than_leaving_a_silently_dead_device() 
     let dir = tempfile::TempDir::new().expect("tempdir");
     let root = dir.path();
     let id = DeviceIdentity::load_or_generate(root).expect("identity");
-    let engine = SyncEngine::start_direct(id, None, root.to_path_buf())
-        .await
-        .expect("keyless engine binds");
+    let engine =
+        SyncEngine::start_direct(id, None, root.to_path_buf(), Arc::new(sync::blobs::NoPurge))
+            .await
+            .expect("keyless engine binds");
     assert!(!engine.is_enrolled_self());
 
     // A key file of the wrong length: `load` refuses it rather than minting

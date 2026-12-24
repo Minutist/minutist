@@ -51,7 +51,8 @@ use minutist_common::{
 };
 use notes_crdt::{MeetingFolder, NotesStore};
 use sync::{
-    ContentKey, DeviceIdentity, PendingEnrolment as EnginePendingEnrolment, SyncConfig, SyncEngine,
+    blobs::NoPurge, ContentKey, DeviceIdentity, PendingEnrolment as EnginePendingEnrolment,
+    SyncConfig, SyncEngine,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -372,7 +373,13 @@ impl FfiSyncEngine {
             backoff_policy: Default::default(),
             relay_ips,
         };
-        let engine = rt.block_on(SyncEngine::start(config, identity, content_key))?;
+        // The phone has no purge operation, so it has no tombstones to guard.
+        let engine = rt.block_on(SyncEngine::start(
+            config,
+            identity,
+            content_key,
+            Arc::new(NoPurge),
+        ))?;
 
         Ok(Arc::new(Self {
             inner: Mutex::new(Some(Arc::new(engine))),

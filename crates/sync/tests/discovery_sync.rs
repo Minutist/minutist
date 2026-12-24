@@ -17,6 +17,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::EndpointAddr;
@@ -42,12 +43,22 @@ fn direct_addr(engine: &SyncEngine) -> EndpointAddr {
 async fn paired_engines(root_a: &Path, root_b: &Path) -> (SyncEngine, SyncEngine) {
     let id_a = DeviceIdentity::load_or_generate(root_a).expect("identity a");
     let id_b = DeviceIdentity::load_or_generate(root_b).expect("identity b");
-    let a = SyncEngine::start_direct(id_a, Some(ContentKey::for_tests()), root_a.to_path_buf())
-        .await
-        .expect("engine a");
-    let b = SyncEngine::start_direct(id_b, Some(ContentKey::for_tests()), root_b.to_path_buf())
-        .await
-        .expect("engine b");
+    let a = SyncEngine::start_direct(
+        id_a,
+        Some(ContentKey::for_tests()),
+        root_a.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine a");
+    let b = SyncEngine::start_direct(
+        id_b,
+        Some(ContentKey::for_tests()),
+        root_b.to_path_buf(),
+        Arc::new(sync::blobs::NoPurge),
+    )
+    .await
+    .expect("engine b");
     a.add_peer(direct_addr(&b));
     b.add_peer(direct_addr(&a));
     (a, b)

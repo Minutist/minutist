@@ -81,12 +81,25 @@ fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>> {
 /// just imported); an entry already present in it, with the same relative path
 /// and content hash, is skipped. `peer_manifest` has been validated against path
 /// traversal before this runs.
+///
+/// A meeting this device purged (`ex.purge`) is skipped whole: the fs blob
+/// store's export creates the meeting folder the moment a blob is written, so
+/// this pull is the one place media sync can resurrect a purged meeting (issue
+/// 0063). Both the initiator and the responder side funnel through here.
 async fn pull_missing(
     ex: BlobExchange<'_>,
     meeting_id: MeetingId,
     local_manifest: &Manifest,
     peer_manifest: &Manifest,
 ) -> Result<()> {
+    if ex.purge.is_purged(meeting_id) {
+        tracing::info!(
+            target: "sync",
+            meeting_id = %meeting_id.0,
+            "skipping media pull for a purged meeting"
+        );
+        return Ok(());
+    }
     let held: HashSet<(&str, [u8; 32])> = local_manifest
         .entries
         .iter()

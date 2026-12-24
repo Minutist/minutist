@@ -416,7 +416,8 @@ forward-only migration runner, `rebuild_from_disk`, and the self-heal
 (trash — a soft delete only flips `MeetingMeta.deletion`, leaving the folder,
 voiceprints, and blobs untouched until restore or purge; purge is the
 destructive op, also driven by an automatic 7-day sweep, and records a
-`purged.json` tombstone so a hub's peer-adopt sweep can never resurrect it —
+`purged.json` tombstone so neither a hub's peer-adopt sweep nor a per-meeting
+notes, media or artifacts sync (the engine's `PurgeGuard`) can resurrect it —
 see `crates/persistence/src/meeting_ops.rs` and `src/purged.rs`); a
 `collections.json` store; a per-meeting RAG cache (`meeting.db`); and a
 separate `voiceprints.db` speaker-voiceprint library.

@@ -418,7 +418,9 @@ pub mod sync;
 use orchestrator::Orchestrator;
 use tauri_specta::{collect_commands, collect_events, Builder};
 
-pub use account::{disabled_account, AccountControl, AccountSnapshot, DisabledAccount, PairingPrompt};
+pub use account::{
+    disabled_account, AccountControl, AccountSnapshot, DisabledAccount, PairingPrompt,
+};
 pub use attachments::{
     requeue_pending, spawn_attachment_convert_worker, ConvertJob, GemmaVlm,
     ATTACHMENT_CONVERT_QUEUE_BOUND,
@@ -435,11 +437,12 @@ pub use ipc_state::{
 pub use lifecycle::spawn_lifecycle_subscriber;
 pub use live_agent::{spawn_live_agent, LiveAgentHandles, LiveCopilotHandle};
 /// Re-exports so `app-main` can name these types without direct deps on
-/// `persistence` and `summariser`; both already appear in the public API
-/// (`open_meeting_index` returns `Arc<MeetingIndex>`;
+/// `persistence` and `summariser`. `MeetingIndex` and `LlamaSummariser` already
+/// appear in the public API (`open_meeting_index` returns `Arc<MeetingIndex>`;
 /// `IpcState::chat_runtime.summariser` holds
-/// `Arc<OnceCell<Arc<LlamaSummariser>>>`).
-pub use persistence::MeetingIndex;
+/// `Arc<OnceCell<Arc<LlamaSummariser>>>`); `PurgedStore` backs the sync
+/// engine's purge guard.
+pub use persistence::{MeetingIndex, PurgedStore};
 pub use summariser::LlamaSummariser;
 pub use sync::{disabled_sync, DisabledSync, EnrolmentSnapshot, PendingEnrolment, SyncControl};
 

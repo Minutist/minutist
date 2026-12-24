@@ -65,6 +65,7 @@ use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::Update;
 
+use crate::blobs::PurgeGuard;
 use crate::content_key::FrameCipher;
 use crate::frame::Framer;
 use crate::timeouts::{FRAME_IO_TIMEOUT, RESPONDER_CLOSE_TIMEOUT};
@@ -195,8 +196,27 @@ fn is_noop_update(diff: &[u8]) -> Result<bool> {
 /// device that lacks its folder does not fail for want of the directory;
 /// `notes-crdt` owns the folder/metadata creation (a placeholder `metadata.json`
 /// the authoritative one later overwrites).
-fn apply_inbound(root: &Path, meeting_id: MeetingId, diff: &[u8]) -> Result<()> {
+///
+/// A meeting this device purged (`purge`) is skipped whole before the ensure:
+/// that `ensure()` is the one place the notes protocol recreates a meeting
+/// folder, so without the guard any peer still holding a purged meeting's
+/// notes resurrects it as a placeholder on the next sync (issue 0063). Both
+/// the initiator and the responder side funnel through here.
+fn apply_inbound(
+    root: &Path,
+    meeting_id: MeetingId,
+    diff: &[u8],
+    purge: &dyn PurgeGuard,
+) -> Result<()> {
     if is_noop_update(diff)? {
+        return Ok(());
+    }
+    if purge.is_purged(meeting_id) {
+        tracing::info!(
+            target: "sync",
+            meeting_id = %meeting_id.0,
+            "skipping notes apply for a purged meeting"
+        );
         return Ok(());
     }
     notes_crdt::MeetingFolder::ensure(root, meeting_id)
@@ -244,11 +264,15 @@ pub(crate) fn project_meta_best_effort(root: &Path, meeting_id: MeetingId) {
 /// are missing and applies it (so we converge). The caller closes `conn` after
 /// this returns: the initiator is the last reader, so closing then is safe. See
 /// the module wire-protocol diagram.
+///
+/// `purge` guards the inbound apply: a purged meeting's diff is not merged
+/// (issue 0063; see [`apply_inbound`]).
 pub(crate) async fn initiate_notes_sync(
     conn: &Connection,
     cipher: &FrameCipher,
     root: &Path,
     meeting_id: MeetingId,
+    purge: &dyn PurgeGuard,
 ) -> Result<()> {
     let framer = Framer::new(cipher, StreamKind::Notes);
     let local_state = local_v1_state(root, meeting_id)?;
@@ -279,7 +303,7 @@ pub(crate) async fn initiate_notes_sync(
 
     // Read the diff we are missing and merge it last (initiator is last reader).
     let diff_for_us = framer.read(&mut recv).await?;
-    apply_inbound(root, meeting_id, &diff_for_us)?;
+    apply_inbound(root, meeting_id, &diff_for_us, purge)?;
     Ok(())
 }
 
@@ -294,6 +318,9 @@ pub(crate) async fn initiate_notes_sync(
 /// last write) before the initiator has read it. See the module wire-protocol
 /// diagram.
 ///
+/// `purge` guards the inbound apply: a purged meeting's diff is not merged
+/// (issue 0063; see [`apply_inbound`]).
+///
 /// [`Connection::closed`]: iroh::endpoint::Connection::closed
 pub(crate) async fn respond_notes_sync(
     conn: &Connection,
@@ -301,6 +328,7 @@ pub(crate) async fn respond_notes_sync(
     send: &mut SendStream,
     recv: &mut RecvStream,
     root: &Path,
+    purge: &dyn PurgeGuard,
 ) -> Result<()> {
     let framer = Framer::new(cipher, StreamKind::Notes);
     // REQUEST: meeting id then the initiator's state vector. Bounded by
@@ -333,7 +361,7 @@ pub(crate) async fn respond_notes_sync(
 
     // Apply the initiator's diff (we converge), then send the diff it is missing.
     let diff_for_us = framer.read(recv).await?;
-    apply_inbound(root, meeting_id, &diff_for_us)?;
+    apply_inbound(root, meeting_id, &diff_for_us, purge)?;
 
     let diff_for_init = diff_against(&local_state, &init_sv)?;
     framer.write(send, &diff_for_init).await?;

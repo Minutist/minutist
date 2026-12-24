@@ -112,6 +112,13 @@ pub struct SyncEngine {
     /// edge, so it emits rather than writes. Bounded; a consumer that hits
     /// [`broadcast::error::RecvError::Lagged`] recovers by re-running discovery.
     lifecycle_events: broadcast::Sender<(MeetingId, ProcessingLifecycle, DeletionState)>,
+    /// The device's purge guard: consulted by every per-meeting sync choke
+    /// point (notes apply, media pull, artifacts pull) so a meeting purged on
+    /// this device is never resurrected by a peer that still holds it (issue
+    /// 0063). Same knowledge the hub's bulk sweep gets through `adopt_all`'s
+    /// `is_purged` closure. The consumer supplies a
+    /// [`crate::blobs::PurgeGuard`] at construction.
+    purge: Arc<dyn crate::blobs::PurgeGuard>,
 }
 
 /// The error a device that holds no content key gives for anything but
@@ -520,6 +527,7 @@ impl SyncEngine {
         config: SyncConfig,
         identity: DeviceIdentity,
         content_key: Option<ContentKey>,
+        purge: Arc<dyn crate::blobs::PurgeGuard>,
     ) -> Result<Self> {
         let relay_mode = Self::relay_mode(&config)?;
         let peers = PeerDirectory::new();
@@ -572,6 +580,7 @@ impl SyncEngine {
             content_key,
             BackoffRegistry::new(config.backoff_policy),
             config.relay_url,
+            purge,
         ))
     }
 
@@ -597,6 +606,7 @@ impl SyncEngine {
         content_key: Option<ContentKey>,
         backoff: BackoffRegistry,
         relay_url: String,
+        purge: Arc<dyn crate::blobs::PurgeGuard>,
     ) -> Self {
         let (peer_events, _rx) = broadcast::channel(PEER_EVENTS_CAP);
         let (lifecycle_events, _lrx) = broadcast::channel(LIFECYCLE_EVENTS_CAP);
@@ -617,6 +627,7 @@ impl SyncEngine {
                 peer_arrivals: PeerArrivalTracker::new(),
                 lifecycle_events: lifecycle_events.clone(),
                 app_data_dir: app_data_dir.clone(),
+                purge: Arc::clone(&purge),
             },
         );
         Self {
@@ -631,6 +642,7 @@ impl SyncEngine {
             relay_url,
             peer_events,
             lifecycle_events,
+            purge,
         }
     }
 
@@ -717,6 +729,7 @@ impl SyncEngine {
             endpoint: &self.endpoint,
             peer,
             root: &self.meetings_root,
+            purge: &*self.purge,
         }
     }
 
@@ -751,6 +764,7 @@ impl SyncEngine {
         identity: DeviceIdentity,
         content_key: Option<ContentKey>,
         meetings_root: PathBuf,
+        purge: Arc<dyn crate::blobs::PurgeGuard>,
     ) -> Result<Self> {
         let peers = PeerDirectory::new();
         let blobs = BlobStore::open(&meetings_root).await?;
@@ -774,6 +788,7 @@ impl SyncEngine {
             // The relay-less test path never addresses a peer relay-only, so it
             // has no relay URL; `push_all_to` is unused here.
             String::new(),
+            purge,
         ))
     }
 
@@ -799,6 +814,7 @@ impl SyncEngine {
         config: SyncConfig,
         identity: DeviceIdentity,
         content_key: Option<ContentKey>,
+        purge: Arc<dyn crate::blobs::PurgeGuard>,
     ) -> Result<Self> {
         let relay_mode = Self::relay_mode(&config)?;
         let peers = PeerDirectory::new();
@@ -831,6 +847,7 @@ impl SyncEngine {
             content_key,
             BackoffRegistry::new(config.backoff_policy),
             config.relay_url,
+            purge,
         ))
     }
 
@@ -1480,6 +1497,7 @@ impl SyncEngine {
             &self.cipher()?,
             &self.meetings_root,
             meeting_id,
+            &*self.purge,
         )
         .await;
         let result = finish_exchange(&conn, b"notes-sync-done", result);
@@ -1994,6 +2012,9 @@ struct AcceptHook {
     /// Fires each `(MeetingId, ProcessingLifecycle, DeletionState)` received on an inbound
     /// discovery exchange (see [`SyncEngine::subscribe_lifecycle_events`]).
     lifecycle_events: broadcast::Sender<(MeetingId, ProcessingLifecycle, DeletionState)>,
+    /// The device's purge guard, shared with [`SyncEngine`]: every responder
+    /// consults it before writing a purged meeting's files back (issue 0063).
+    purge: Arc<dyn crate::blobs::PurgeGuard>,
 }
 
 impl ProtocolHandler for AcceptHook {
@@ -2067,6 +2088,7 @@ impl AcceptHook {
             endpoint: &self.endpoint,
             peer,
             root: &self.meetings_root,
+            purge: &*self.purge,
         }
     }
 
@@ -2116,6 +2138,7 @@ impl AcceptHook {
                     &mut send,
                     &mut recv,
                     &self.meetings_root,
+                    &*self.purge,
                 )
                 .await
             }
@@ -2419,6 +2442,7 @@ mod tests {
             id_a,
             Some(ContentKey::for_tests()),
             dir_a.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
         )
         .await
         .expect("engine a");
@@ -2426,6 +2450,7 @@ mod tests {
             id_b,
             Some(ContentKey::for_tests()),
             dir_b.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
         )
         .await
         .expect("engine b");
@@ -2459,6 +2484,7 @@ mod tests {
                 id,
                 Some(ContentKey::for_tests()),
                 dir.path().to_path_buf(),
+                Arc::new(crate::blobs::NoPurge),
             )
             .await
             .expect("engine");
@@ -2474,10 +2500,14 @@ mod tests {
     async fn add_account_peer_registers_a_valid_id_and_relay() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let id = DeviceIdentity::load_or_generate(dir.path()).expect("identity");
-        let engine =
-            SyncEngine::start_direct(id, Some(ContentKey::for_tests()), dir.path().to_path_buf())
-                .await
-                .expect("engine");
+        let engine = SyncEngine::start_direct(
+            id,
+            Some(ContentKey::for_tests()),
+            dir.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
+        )
+        .await
+        .expect("engine");
 
         let other = iroh::SecretKey::generate().public();
         engine
@@ -2492,10 +2522,14 @@ mod tests {
     async fn add_account_peer_accepts_direct_addrs_and_skips_unparseable() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let id = DeviceIdentity::load_or_generate(dir.path()).expect("identity");
-        let engine =
-            SyncEngine::start_direct(id, Some(ContentKey::for_tests()), dir.path().to_path_buf())
-                .await
-                .expect("engine");
+        let engine = SyncEngine::start_direct(
+            id,
+            Some(ContentKey::for_tests()),
+            dir.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
+        )
+        .await
+        .expect("engine");
 
         let other = iroh::SecretKey::generate().public();
         // A good direct addr and an unparseable one: the peer still registers
@@ -2553,10 +2587,14 @@ mod tests {
     async fn add_account_peer_rejects_a_malformed_endpoint_id() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let id = DeviceIdentity::load_or_generate(dir.path()).expect("identity");
-        let engine =
-            SyncEngine::start_direct(id, Some(ContentKey::for_tests()), dir.path().to_path_buf())
-                .await
-                .expect("engine");
+        let engine = SyncEngine::start_direct(
+            id,
+            Some(ContentKey::for_tests()),
+            dir.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
+        )
+        .await
+        .expect("engine");
 
         assert!(matches!(
             engine.add_account_peer("not-hex", "https://sync.example/relay", &[]),
@@ -2570,10 +2608,14 @@ mod tests {
     async fn add_account_peer_rejects_a_malformed_relay_url() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let id = DeviceIdentity::load_or_generate(dir.path()).expect("identity");
-        let engine =
-            SyncEngine::start_direct(id, Some(ContentKey::for_tests()), dir.path().to_path_buf())
-                .await
-                .expect("engine");
+        let engine = SyncEngine::start_direct(
+            id,
+            Some(ContentKey::for_tests()),
+            dir.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
+        )
+        .await
+        .expect("engine");
 
         let other = iroh::SecretKey::generate().public();
         assert!(matches!(
@@ -2616,6 +2658,7 @@ mod tests {
             id_a,
             Some(ContentKey::for_tests()),
             dir_a.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
         )
         .await
         .expect("engine a");
@@ -2623,6 +2666,7 @@ mod tests {
             id_b,
             Some(ContentKey::for_tests()),
             dir_b.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
         )
         .await
         .expect("engine b");
@@ -2664,10 +2708,14 @@ mod tests {
     async fn dial_refuses_a_suppressed_peer_without_recording_a_failure() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let id = DeviceIdentity::load_or_generate(dir.path()).expect("identity");
-        let engine =
-            SyncEngine::start_direct(id, Some(ContentKey::for_tests()), dir.path().to_path_buf())
-                .await
-                .expect("engine");
+        let engine = SyncEngine::start_direct(
+            id,
+            Some(ContentKey::for_tests()),
+            dir.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
+        )
+        .await
+        .expect("engine");
 
         let peer = iroh::SecretKey::generate().public();
         let peer_hex = peer.to_string();
@@ -2697,10 +2745,14 @@ mod tests {
     async fn peers_to_dial_excludes_dial_suppressed_peers() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let id = DeviceIdentity::load_or_generate(dir.path()).expect("identity");
-        let engine =
-            SyncEngine::start_direct(id, Some(ContentKey::for_tests()), dir.path().to_path_buf())
-                .await
-                .expect("engine");
+        let engine = SyncEngine::start_direct(
+            id,
+            Some(ContentKey::for_tests()),
+            dir.path().to_path_buf(),
+            Arc::new(crate::blobs::NoPurge),
+        )
+        .await
+        .expect("engine");
 
         let reachable = iroh::SecretKey::generate().public();
         let stale = iroh::SecretKey::generate().public();

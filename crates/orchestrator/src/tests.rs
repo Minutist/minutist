@@ -1685,3 +1685,304 @@ mod voiceprints {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// §2.3.1 word-level speech selection — the pure selection every voiceprint
+// extraction site (enrolment, cross-meeting matching, ephemeral name-carry)
+// shares. Model-free: no PCM, no clock table, no encoder.
+//
+// The acceptance criterion these guard is that REJECTED audio never reaches
+// `VoiceprintExtractor`: `voiceprint_word_clips` is the only thing that decides
+// which audio the extraction sites hand to `centroid_from_windows`, and an
+// empty result is the abstain path (no centroid, no profile write or refine).
+// ---------------------------------------------------------------------------
+
+mod voiceprint_selection {
+    use minutist_common::{Segment, WordTimestamp};
+
+    use crate::diarize_pipeline::voiceprint_word_clips;
+
+    fn word(start_ms: u64, end_ms: u64, text: &str) -> WordTimestamp {
+        WordTimestamp {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    /// A segment on `label` covering `[start_ms, end_ms)` with `words`.
+    fn seg(start_ms: u64, end_ms: u64, label: &str, words: Vec<WordTimestamp>) -> Segment {
+        Segment {
+            start_ms,
+            end_ms,
+            text: words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            speaker_id: Some(label.into()),
+            confidence: None,
+            words,
+            shared_speakers: Vec::new(),
+            asr: None,
+        }
+    }
+
+    /// A segment carrying `shared_speakers` (the no-word/Qwen mixed case).
+    fn shared_seg(
+        start_ms: u64,
+        end_ms: u64,
+        label: &str,
+        shared: &[&str],
+        words: Vec<WordTimestamp>,
+    ) -> Segment {
+        Segment {
+            start_ms,
+            end_ms,
+            text: String::new(),
+            speaker_id: Some(label.into()),
+            confidence: None,
+            words,
+            shared_speakers: shared.iter().map(|s| (*s).to_string()).collect(),
+            asr: None,
+        }
+    }
+
+    /// `(start_ms, end_ms)` of each clip, for a compact assertion.
+    fn spans(clips: &[crate::diarize_pipeline::TimedWord]) -> Vec<(u64, u64)> {
+        clips.iter().map(|c| (c.start_ms, c.end_ms)).collect()
+    }
+
+    /// A neighbouring speaker's segment without word timings still excludes the
+    /// words beside it.
+    #[test]
+    fn untimed_neighbour_guards_adjacent_words() {
+        let segments = vec![
+            seg(
+                0,
+                2600,
+                "A",
+                vec![word(0, 1200, "a"), word(1300, 2600, "b")],
+            ),
+            seg(2700, 3000, "B", vec![]),
+        ];
+
+        assert_eq!(
+            spans(&voiceprint_word_clips(&segments, "A")),
+            vec![(0, 1200)],
+        );
+    }
+
+    /// A hand-over within the 250 ms guard of another speaker's speech drops
+    /// that word, so the run before it survives as one clip.
+    #[test]
+    fn handover_guard_drops_words_near_another_speaker() {
+        let segments = vec![
+            seg(
+                0,
+                2000,
+                "A",
+                vec![
+                    word(0, 500, "a"),
+                    word(600, 1200, "b"),
+                    word(1300, 1800, "c"),
+                ],
+            ),
+            // B speaks 1900..2100: within the 250 ms guard of A's last word
+            // (1300..1800 ends 100 ms before B starts), so "c" is dropped.
+            seg(1900, 2100, "B", vec![word(1900, 2100, "b")]),
+        ];
+
+        let clips = voiceprint_word_clips(&segments, "A");
+        assert_eq!(
+            spans(&clips),
+            vec![(0, 1200)],
+            "the word adjacent to the hand-over must be dropped"
+        );
+    }
+
+    /// A segment carrying `shared_speakers` contributes nothing, so its words
+    /// never reach the encoder even when they sit far from any other speech.
+    #[test]
+    fn shared_segment_contributes_no_words() {
+        let segments = vec![
+            seg(0, 2000, "A", vec![word(0, 500, "a"), word(600, 1100, "b")]),
+            shared_seg(
+                5000,
+                8000,
+                "A",
+                &["B"],
+                vec![word(5000, 6000, "s1"), word(6500, 7500, "s2")],
+            ),
+        ];
+
+        let clips = voiceprint_word_clips(&segments, "A");
+        assert_eq!(
+            spans(&clips),
+            vec![(0, 1100)],
+            "the shared segment's words must be excluded entirely"
+        );
+    }
+
+    /// An unattributed segment's words are foreign speech: a `label` word within
+    /// the guard of them is dropped, and the run before it survives as one clip.
+    #[test]
+    fn unattributed_neighbour_breaks_the_run() {
+        let segments = vec![
+            seg(
+                0,
+                2500,
+                "A",
+                vec![
+                    word(0, 600, "a"),
+                    word(700, 1300, "b"),
+                    word(1400, 2000, "c"),
+                ],
+            ),
+            Segment {
+                start_ms: 2100,
+                end_ms: 2300,
+                text: String::new(),
+                speaker_id: None,
+                confidence: None,
+                words: vec![word(2100, 2300, "u")],
+                shared_speakers: Vec::new(),
+                asr: None,
+            },
+            seg(
+                4000,
+                6000,
+                "A",
+                vec![word(4000, 4500, "c"), word(4600, 5100, "d")],
+            ),
+        ];
+
+        let clips = voiceprint_word_clips(&segments, "A");
+        assert_eq!(
+            spans(&clips),
+            vec![(0, 1300), (4000, 5100)],
+            "the unattributed word must be dropped and the far clip still pooled"
+        );
+    }
+
+    /// An untimed segment yields nothing: its bounds are never derived into
+    /// timings, so no audio from it can reach the encoder.
+    #[test]
+    fn untimed_segment_yields_nothing() {
+        let segments = vec![seg(0, 5000, "A", Vec::new())];
+        assert!(
+            voiceprint_word_clips(&segments, "A").is_empty(),
+            "a segment without word timings must contribute no clip"
+        );
+    }
+
+    /// A gap over the 300 ms clip-gap threshold between two eligible words starts
+    /// a new clip; a gap at or under it does not.
+    #[test]
+    fn gap_over_threshold_splits_clips() {
+        let tight = vec![seg(
+            0,
+            2500,
+            "A",
+            vec![
+                word(0, 500, "a"),
+                word(800, 1300, "b"),
+                word(1600, 2100, "c"),
+            ],
+        )];
+        assert_eq!(
+            spans(&voiceprint_word_clips(&tight, "A")),
+            vec![(0, 2100)],
+            "gaps of exactly MAX_CLIP_GAP_MS stay inside one clip"
+        );
+
+        let wide = vec![seg(
+            0,
+            11000,
+            "A",
+            vec![
+                word(0, 500, "a"),
+                word(600, 1200, "b"),
+                word(5000, 5600, "c"),
+                word(5700, 6300, "d"),
+                word(9000, 9600, "e"),
+                word(9700, 10300, "f"),
+            ],
+        )];
+        assert_eq!(
+            spans(&voiceprint_word_clips(&wide, "A")),
+            vec![(0, 1200), (5000, 6300), (9000, 10300)],
+            "each gap over MAX_CLIP_GAP_MS must start a new clip"
+        );
+    }
+
+    /// A clip shorter than the 1.0 s minimum is dropped, while a longer one from
+    /// the same label survives.
+    #[test]
+    fn short_clip_is_rejected() {
+        let segments = vec![
+            seg(0, 600, "A", vec![word(0, 300, "a"), word(350, 600, "b")]),
+            seg(
+                5000,
+                7000,
+                "A",
+                vec![word(5000, 5500, "c"), word(5600, 6100, "d")],
+            ),
+        ];
+
+        let clips = voiceprint_word_clips(&segments, "A");
+        assert_eq!(
+            spans(&clips),
+            vec![(5000, 6100)],
+            "only the clip at or above MIN_VOICEPRINT_CLIP_MS survives"
+        );
+    }
+
+    /// Every surviving clip is pooled: several clips from one label all reach the
+    /// encoder, in transcript order.
+    #[test]
+    fn multiple_clips_are_pooled() {
+        let segments = vec![
+            seg(
+                0,
+                2000,
+                "A",
+                vec![
+                    word(0, 500, "a"),
+                    word(600, 1100, "b"),
+                    word(1200, 1700, "c"),
+                ],
+            ),
+            seg(
+                5000,
+                7000,
+                "A",
+                vec![word(5000, 5500, "d"), word(5600, 6100, "e")],
+            ),
+            seg(
+                10000,
+                12000,
+                "A",
+                vec![word(10000, 10500, "f"), word(10600, 11100, "g")],
+            ),
+        ];
+
+        let clips = voiceprint_word_clips(&segments, "A");
+        assert_eq!(
+            spans(&clips),
+            vec![(0, 1700), (5000, 6100), (10000, 11100)],
+            "all eligible clips are pooled for one centroid"
+        );
+    }
+
+    /// A label whose only segments are shared or untimed abstains: no clip, so
+    /// the extraction site skips it rather than sending rejected audio on.
+    #[test]
+    fn abstains_when_no_clip_qualifies() {
+        let segments = vec![
+            seg(0, 5000, "A", Vec::new()),
+            shared_seg(5000, 9000, "A", &["B"], vec![word(5000, 6000, "s")]),
+        ];
+        assert!(voiceprint_word_clips(&segments, "A").is_empty());
+    }
+}

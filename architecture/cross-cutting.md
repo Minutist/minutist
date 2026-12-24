@@ -1831,7 +1831,7 @@ independent per-cluster thresholding. The algorithm in `orchestrator::matcher`:
    similarly-scored identities from both winning the same cluster.
 4. The winning score is classified into the `Accept` / `Uncertain` / `Reject`
    band using the query-side noise guard: when the fresh cluster has fewer than
-   `NOISE_GUARD_MIN_WINDOWS` (placeholder `3`) clean windows, `T_ACCEPT_NOISY`
+   `NOISE_GUARD_MIN_WINDOWS` (placeholder `3`) eligible clips, `T_ACCEPT_NOISY`
    (placeholder `0.70`) is used instead of `T_ACCEPT`, so a noisy centroid cannot
    auto-accept.
 
@@ -1848,8 +1848,9 @@ or post-stop background pass) completes, `ipc-bridge` calls
 `voiceprint_enrolment_enabled` is ON. This method:
 1. Reads the fresh transcript to collect the distinct diarizer labels.
 2. Loads the gallery via `VoiceprintStore::all(model_id)`.
-3. Extracts a centroid for each label using the same §2.3.1 cleanliness filter
-   and clock mapper as `enrol_voiceprint_claimed` (on `spawn_blocking`).
+3. Extracts a centroid for each label using the same §2.3.1 word-level speech
+   selection and clock mapper as `enrol_voiceprint_claimed` (on `spawn_blocking`).
+   A label with no eligible clip abstains and is skipped.
 4. Calls `assign_identities` with the extracted `QueryCluster`s and the gallery.
 5. **Accept-band matches**: writes the matched display names back into
    `metadata.json`'s `speaker_names` (a second write on top of
@@ -1912,10 +1913,11 @@ the user renames a speaker label in the UI, `ipc-bridge::set_speaker_name`
 calls `Orchestrator::enrol_voiceprint(meeting_id, label, name, &VoiceprintStore)`
 after the name write, best-effort (errors are logged and swallowed). The method
 takes an offline claim (§2.3 — see below) and, if the model is locally
-available, collects all *clean* segments for that label from the stored
-transcript (§2.3.1 cleanliness filter: `speaker_id == label`,
-`shared_speakers.is_empty()`, duration ≥ 1000 ms), reads the corresponding PCM
-windows, and hands them to `VoiceprintExtractor::centroid`, which produces a
+available, applies the §2.3.1 word-level speech selection to the stored
+transcript (only genuine word timings of segments with `speaker_id == label` and
+no `shared_speakers`, each word kept clear of other/unattributed/shared speech
+within 250 ms, pooled into clips of at least 1000 ms), reads the corresponding
+PCM windows, and hands them to `VoiceprintExtractor::centroid`, which produces a
 single CAM++ embedding. Depending on whether an identity already exists for
 the given `display_name + model_id`, the embedding is written via
 `VoiceprintStore::enrol` (first association) or `VoiceprintStore::refine`
@@ -1941,7 +1943,7 @@ meeting's weight.
 
 The same `spawn_blocking` + offline-claim path used for enrolment (§2.3) is
 reused unchanged: the flag, lock discipline, and clock hazards all apply. The
-contribution's weight (`count` = number of clean windows) is clamped by
+contribution's weight (`count` = number of eligible clips) is clamped by
 `REFINE_WEIGHT_CAP` inside `VoiceprintStore::refine` to bound a single
 meeting's influence on an established centroid. Because contributions are
 retained (§2.9.1 invariant), a later `reject_match` can drop the
@@ -1963,8 +1965,9 @@ two additional steps surround this:
    clears names, the snapshot is used to attempt name restoration for each fresh
    diarizer label via two strategies in order:
    - **Centroid matching** (model-dependent): extracts a centroid from the old named
-     label's clean segments and from the fresh label's clean segments (using the
-     same §2.3.1 filter and clock mapper), then runs `assign_identities` treating
+     label's eligible word clips and from the fresh label's eligible word clips
+     (using the same §2.3.1 word-level selection and clock mapper), then runs
+     `assign_identities` treating
      the old labels' centroids as an ephemeral gallery. Accept-band matches restore
      the name. Skipped gracefully when the embedding model is absent.
    - **Timeline-coherence fallback** (model-free): computes the Jaccard temporal
@@ -1990,10 +1993,10 @@ the pass (before `run_diarization_blocking` overwrites `transcript.json`).
 **Clock-mapper reuse (§2.3 — binding).** Transcript `Segment::start_ms` /
 `end_ms` are on the **pause-EXCLUDING** clock (recording wall time minus all
 accumulated pause durations at that point). `read_audio_pcm` returns
-**pause-INCLUDING** PCM (raw device samples). `enrol_voiceprint_claimed` uses
-`runner::pcm_window_for_excluding_range` — the same mapper used by
-re-ASR — to convert each clean segment's excluding-clock interval to the
-correct PCM byte range. The W1 clamping decision is inherited: a segment whose
+**pause-INCLUDING** PCM (raw device samples). `enrol_voiceprint_claimed` maps each
+eligible word clip's excluding-clock interval through
+`runner::excluding_range_to_pcm_slice` — the same mapper used by re-ASR — to the
+correct PCM byte range. The W1 clamping decision is inherited: a clip whose
 start falls inside a pause region is silently discarded (returns `None`), not
 panicked; the enrolment loop skips `None` windows.
 

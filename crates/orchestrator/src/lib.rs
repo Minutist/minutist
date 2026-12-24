@@ -123,8 +123,8 @@
 //!   tool and the transcript pane's per-segment playback control
 //!   respectively.
 //! - [`Orchestrator::enrol_voiceprint`] — builds a speaker voiceprint centroid
-//!   from clean segments of a finished meeting and enrols it into a
-//!   `VoiceprintStore` passed in by `ipc-bridge`.
+//!   from the word-level eligible clips of a finished meeting and enrols it into
+//!   a `VoiceprintStore` passed in by `ipc-bridge`.
 //!
 //! All of these translate between the transcript's pause-EXCLUDING clock and
 //! the decoded audio's pause-INCLUDING clock via `runner::pcm_window_for_excluding_range`
@@ -190,8 +190,8 @@ use std::time::Duration;
 use audio_capture::AudioCaptureManager;
 use chrono::{DateTime, Utc};
 use diarize_pipeline::{
-    centroid_from_windows, clean_segments_for_label, run_diarization_blocking, segment_windows,
-    timeline_jaccard, total_speech_ms, DiarizationJob, TIMELINE_JACCARD_THRESHOLD,
+    centroid_from_windows, run_diarization_blocking, timeline_jaccard, total_speech_ms,
+    voiceprint_windows_for_label, DiarizationJob, TIMELINE_JACCARD_THRESHOLD,
 };
 use diarizer::OnlineDiarizer;
 #[cfg(feature = "test-source")]
@@ -1273,16 +1273,19 @@ impl Orchestrator {
     /// Steps (all on the blocking thread):
     /// 1. Read `transcript.json` for `meeting_id`.
     /// 2. Read and decode `audio.opus` (pause-INCLUDING PCM).
-    /// 3. Filter to **clean** segments for `label` (§2.3.1 filter): `speaker_id ==
-    ///    label`, `shared_speakers` empty, duration ≥ 1.0 s.
-    /// 4. Map each clean segment through the pause-excl → incl clock mapper
-    ///    (`runner::pcm_window_for_excluding_range`) to get the correct PCM slice.
+    /// 3. Word-level selection (§2.3.1) for `label`: only genuine word timings
+    ///    of segments with `speaker_id == label` and no `shared_speakers`, each
+    ///    word kept clear of other/unattributed/shared speech, pooled into clips
+    ///    of at least 1.0 s. A segment without word timings contributes nothing.
+    /// 4. Map each clip through the pause-excl → incl clock mapper
+    ///    (`runner::excluding_range_to_pcm_slice`) to get the correct PCM slice.
     /// 5. Build a centroid via `diarizer::VoiceprintExtractor::centroid`.
     /// 6. Call `VoiceprintStore::enrol` with the centroid vector, `name`, `model_id`,
     ///    `meeting_id`, and `label`.
     ///
-    /// Skips silently (returns `Ok(())`) when there are no clean windows above the
-    /// minimum duration — enrolment is not forced. Uses `claim_offline` / `release_offline`
+    /// Skips silently (returns `Ok(None)`) when no clip survives the selection —
+    /// enrolment is not forced, and rejected audio never reaches the extractor.
+    /// Uses `claim_offline` / `release_offline`
     /// so a `reprocess` racing this call is rejected until enrolment finishes.
     ///
     /// Returns the `VoiceprintIdentityId` on success, or `Ok(None)` when skipped.
@@ -1386,31 +1389,20 @@ impl Orchestrator {
                 let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
                 let segments = persistence::read_transcript(&meeting_dir)?;
 
-                // §2.3.1 cleanliness filter: speaker_id == label, shared_speakers empty,
-                // duration >= 1.0 s (1000 ms).
-                let clean_segs = clean_segments_for_label(&segments, &label_clone);
-
-                if clean_segs.is_empty() {
-                    tracing::debug!(
-                        target: "orchestrator",
-                        label = %label_clone,
-                        "enrol_voiceprint: no clean segments above minimum duration; skipping"
-                    );
-                    return Ok(None);
-                }
-
-                // Map each clean segment through the pause-excl → incl clock mapper
-                // (§2.3 clock-mismatch hazard), against ONE pause scan for this meeting
-                // (B2). Collect only those windows that the mapper resolves to a
-                // non-empty PCM slice.
+                // §2.3.1 word-level selection: only genuine word timings of
+                // speaker_id == label segments with no shared_speakers, each word
+                // kept clear of other/unattributed/shared speech, pooled into
+                // clips of at least 1.0 s. An untimed segment contributes nothing.
+                // No surviving clip means abstain: no centroid, no profile write.
+                // The pause scan runs ONCE for the meeting (B2).
                 let regions = runner::pause_excluding_segments(&pcm);
-                let windows = segment_windows(&pcm, &regions, &clean_segs);
+                let windows = voiceprint_windows_for_label(&pcm, &regions, &segments, &label_clone);
 
                 if windows.is_empty() {
                     tracing::debug!(
                         target: "orchestrator",
                         label = %label_clone,
-                        "enrol_voiceprint: clock mapper yielded no usable PCM windows; skipping"
+                        "enrol_voiceprint: word-level selection yielded no eligible clips; skipping"
                     );
                     return Ok(None);
                 }
@@ -2849,9 +2841,10 @@ impl Orchestrator {
 
     /// Compute voiceprint matches for all fresh diariser labels in `segments`.
     ///
-    /// For each unique label, extracts a centroid from clean PCM windows (the
-    /// same §2.3.1 filter and clock mapper used by `enrol_voiceprint_claimed`),
-    /// then runs `matcher::assign_identities` against the stored gallery.
+    /// For each unique label, extracts a centroid from the word-level eligible
+    /// clips (the same §2.3.1 selection and clock mapper used by
+    /// `enrol_voiceprint_claimed`), then runs `matcher::assign_identities` against
+    /// the stored gallery. A label with no eligible clip abstains and is skipped.
     ///
     /// Returns `(accepted_names, uncertain_suggestions)` where:
     /// - `accepted_names`: label → display_name for matches in the Accept band.
@@ -2943,20 +2936,19 @@ impl Orchestrator {
                 let mut clusters = Vec::new();
 
                 for label in &labels {
-                    let clean_segs = clean_segments_for_label(&segments_owned, label);
+                    // §2.3.1 word-level selection: abstain (skip the label) when no
+                    // clip of at least 1.0 s survives, so a label whose words are
+                    // all untimed, shared or near another speaker never reaches the
+                    // encoder.
+                    let windows =
+                        voiceprint_windows_for_label(&pcm, &regions, &segments_owned, label);
 
-                    if clean_segs.is_empty() {
+                    if windows.is_empty() {
                         tracing::debug!(
                             target: "orchestrator",
                             label = %label,
-                            "compute_voiceprint_matches: no clean segments for label, skipping"
+                            "compute_voiceprint_matches: no eligible word clips for label, skipping"
                         );
-                        continue;
-                    }
-
-                    let windows = segment_windows(&pcm, &regions, &clean_segs);
-
-                    if windows.is_empty() {
                         continue;
                     }
 
@@ -3287,11 +3279,14 @@ impl Orchestrator {
             let mut id_to_name: std::collections::HashMap<VoiceprintIdentityId, String> = Default::default();
 
             for (old_label, name) in &old_names_owned {
-                let clean_segs = clean_segments_for_label(&old_segments_owned, old_label);
-                if clean_segs.is_empty() {
-                    continue;
-                }
-                let windows = segment_windows(&pcm, &regions, &clean_segs);
+                // §2.3.1 word-level selection. An old label whose words are all
+                // untimed, shared or near another speaker yields no clip, so it
+                // contributes no ephemeral gallery entry and its name is simply
+                // not transferable by centroid matching; the timeline-coherence
+                // fallback in `apply_ephemeral_remap` still runs over every old
+                // name, so the manual name is never cleared by this abstention.
+                let windows =
+                    voiceprint_windows_for_label(&pcm, &regions, &old_segments_owned, old_label);
                 if windows.is_empty() {
                     continue;
                 }
@@ -3329,11 +3324,10 @@ impl Orchestrator {
             // Extract centroids for fresh labels.
             let mut queries: Vec<QueryCluster> = Vec::new();
             for label in new_segments_owned.iter().filter_map(|s| s.speaker_id.as_ref()).collect::<std::collections::HashSet<_>>() {
-                let clean_segs = clean_segments_for_label(&new_segments_owned, label);
-                if clean_segs.is_empty() {
-                    continue;
-                }
-                let windows = segment_windows(&pcm, &regions, &clean_segs);
+                // §2.3.1 word-level selection: a fresh label with no eligible
+                // clip abstains and stays unlabelled.
+                let windows =
+                    voiceprint_windows_for_label(&pcm, &regions, &new_segments_owned, label);
                 if windows.is_empty() {
                     continue;
                 }

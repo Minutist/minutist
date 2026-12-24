@@ -412,7 +412,9 @@ fn diarize_split_merge(
                 ctx,
                 &seg,
                 &regions,
-                backend.as_deref_mut().expect("backend present in this branch"),
+                backend
+                    .as_deref_mut()
+                    .expect("backend present in this branch"),
                 &cluster_letters,
             )? {
                 Some(sub_segments) => out.extend(sub_segments),
@@ -452,49 +454,172 @@ fn diarize_split_merge(
     Ok((segments, count, veto_names))
 }
 
-/// Minimum "clean" segment duration for voiceprint extraction (§2.3.1): long
-/// enough that a single short interjection does not distort a speaker's
-/// average embedding. Shared by every "segments → PCM windows → centroid"
-/// extraction site: enrolment, cross-meeting matching, and ephemeral
-/// name-carry matching.
-const MIN_CLEAN_VOICEPRINT_DURATION_MS: u64 = 1000;
+/// §2.3.1 word-level speech selection for voiceprint extraction.
+///
+/// Replaces the old segment-level filter (a whole segment qualified when
+/// `speaker_id == label`, `shared_speakers` was empty and it lasted at least
+/// 1 s, and then the segment's ENTIRE audio reached the encoder). The word-level
+/// selection below decides WHICH audio is eligible, so a mixed, hand-over or
+/// overlapping passage can no longer ride along inside an otherwise clean
+/// segment. Every "segments → PCM windows → centroid" extraction site uses it:
+/// enrolment, cross-meeting matching, and ephemeral name-carry matching.
 
-/// Segments belonging to `label`: excludes mixed (non-empty `shared_speakers`)
-/// segments and any shorter than [`MIN_CLEAN_VOICEPRINT_DURATION_MS`] (the
-/// §2.3.1 cleanliness filter every voiceprint-extraction call site applies
-/// before mapping segments to PCM windows).
-pub(crate) fn clean_segments_for_label<'a>(
-    segments: &'a [Segment],
-    label: &str,
-) -> Vec<&'a Segment> {
-    segments
-        .iter()
-        .filter(|seg| {
-            seg.speaker_id.as_deref() == Some(label)
-                && seg.shared_speakers.is_empty()
-                && seg.end_ms.saturating_sub(seg.start_ms) >= MIN_CLEAN_VOICEPRINT_DURATION_MS
-        })
-        .collect()
+/// Minimum duration of one word-level clip handed to the speaker encoder
+/// (§2.3.1): long enough that a single short interjection does not distort a
+/// speaker's average embedding. Replaces the old whole-segment minimum.
+const MIN_VOICEPRINT_CLIP_MS: u64 = 1000;
+
+/// How close a word must be to speech attributed to ANOTHER speaker (or to an
+/// unattributed / shared segment's words) for it to be dropped as a hand-over
+/// or overlap hazard. Measured as the distance from the word to the nearest
+/// such interval; a word inside it is never embedded.
+const HANDOVER_GUARD_MS: u64 = 250;
+
+/// Largest silent gap (ms) a clip may span: two eligible words further apart
+/// than this start a new clip, so a clip is never bridged across a pause.
+const MAX_CLIP_GAP_MS: u64 = 300;
+
+/// One word's span on the pause-EXCLUDING clock. The clip mapper maps each
+/// selected clip through the pause-excl → incl clock table by these bounds.
+#[derive(Clone, Copy)]
+pub(crate) struct TimedWord {
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
 }
 
-/// Map `segs` through the pause-excl → incl clock mapper against the caller's
-/// precomputed `regions`, collecting the non-empty PCM windows.
+/// Word timings of every `label`-owned, non-shared segment of `segments`.
+///
+/// A segment with no `words` contributes nothing and never has its bounds
+/// derived into timings: an untimed segment cannot be attributed per word, so
+/// it yields no audio. A segment whose `speaker_id` is another label, or which
+/// carries `shared_speakers`, is skipped whole.
+fn label_words(segments: &[Segment], label: &str) -> Vec<TimedWord> {
+    let mut out = Vec::new();
+    for seg in segments {
+        if seg.speaker_id.as_deref() != Some(label) || !seg.shared_speakers.is_empty() {
+            continue;
+        }
+        for w in &seg.words {
+            out.push(TimedWord {
+                start_ms: w.start_ms,
+                end_ms: w.end_ms.max(w.start_ms),
+            });
+        }
+    }
+    out
+}
+
+/// Every span of speech NOT owned by `label` alone: the words of other
+/// speakers', unattributed and shared segments, or the whole segment when it
+/// carries no word timings. These only exclude audio; the hand-over guard keeps
+/// an eligible word away from them.
+fn foreign_word_spans(segments: &[Segment], label: &str) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for seg in segments {
+        let owned_exclusively =
+            seg.speaker_id.as_deref() == Some(label) && seg.shared_speakers.is_empty();
+        if owned_exclusively {
+            continue;
+        }
+        if seg.words.is_empty() {
+            out.push((seg.start_ms, seg.end_ms));
+            continue;
+        }
+        out.extend(
+            seg.words
+                .iter()
+                .map(|w| (w.start_ms, w.end_ms.max(w.start_ms))),
+        );
+    }
+    out
+}
+
+/// True when `w` lies within [`HANDOVER_GUARD_MS`] of `other`.
+fn within_guard(w: &TimedWord, other: (u64, u64)) -> bool {
+    let (o_start, o_end) = other;
+    w.start_ms < o_end.saturating_add(HANDOVER_GUARD_MS)
+        && o_start < w.end_ms.saturating_add(HANDOVER_GUARD_MS)
+}
+
+/// Select the audio eligible to build `label`'s voiceprint: the word-level
+/// clips of [`voiceprint_windows_for_label`].
+///
+/// Rules, in order:
+/// 1. Only genuine word timings qualify. A segment without `words` contributes
+///    nothing and its bounds are NEVER turned into timings.
+/// 2. Only segments with `speaker_id == label` and no `shared_speakers`.
+/// 3. A word lying within [`HANDOVER_GUARD_MS`] of speech attributed to another
+///    speaker, or of an unattributed or shared segment's words, is dropped.
+/// 4. Consecutive eligible words form one clip. A rejected word, or a gap over
+///    [`MAX_CLIP_GAP_MS`], starts a new clip; clips are never bridged.
+/// 5. A clip shorter than [`MIN_VOICEPRINT_CLIP_MS`] is dropped.
+///
+/// Returns the clips in transcript order; the caller maps each through the
+/// pause-excl → incl clock table ([`voiceprint_windows_for_label`]). An empty
+/// result is the abstain case: no centroid is built and no profile is written
+/// or refined. Pure (no PCM, no clock table) so the selection itself is
+/// unit-testable.
+pub(crate) fn voiceprint_word_clips(segments: &[Segment], label: &str) -> Vec<TimedWord> {
+    let words = label_words(segments, label);
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let foreign = foreign_word_spans(segments, label);
+
+    let mut clips: Vec<TimedWord> = Vec::new();
+    let mut current: Vec<TimedWord> = Vec::new();
+    for w in &words {
+        let rejected = foreign.iter().any(|&other| within_guard(w, other));
+        let gap = current
+            .last()
+            .is_some_and(|last| w.start_ms.saturating_sub(last.end_ms) > MAX_CLIP_GAP_MS);
+        if (rejected || gap) && !current.is_empty() {
+            clips.push(close_run(&mut current));
+        }
+        if !rejected {
+            current.push(*w);
+        }
+    }
+    if !current.is_empty() {
+        clips.push(close_run(&mut current));
+    }
+    clips.retain(|clip| clip.end_ms.saturating_sub(clip.start_ms) >= MIN_VOICEPRINT_CLIP_MS);
+    clips
+}
+
+/// Close the run of consecutive eligible words as one clip: the run's first
+/// word start and last word end.
+fn close_run(run: &mut Vec<TimedWord>) -> TimedWord {
+    let first = run.first().copied().expect("run is non-empty when closed");
+    let last = run.last().copied().expect("run is non-empty when closed");
+    run.clear();
+    TimedWord {
+        start_ms: first.start_ms,
+        end_ms: last.end_ms,
+    }
+}
+
+/// Map the word-level clips of [`voiceprint_word_clips`] through the pause-excl
+/// → incl clock mapper against the caller's precomputed `regions`, collecting
+/// the non-empty PCM windows.
 ///
 /// `regions` is one [`runner::pause_excluding_segments`] scan for the whole
 /// meeting, computed ONCE by the caller and shared across every label's
-/// mapping — the O(samples) scan must not re-run per segment (B2). `segs`
-/// should already be filtered to one label/cleanliness criterion (see
-/// [`clean_segments_for_label`]); a segment the mapper cannot resolve (out of
-/// range) is silently skipped, matching
-/// [`runner::excluding_range_to_pcm_slice`]'s documented behaviour.
-pub(crate) fn segment_windows(
+/// mapping — the O(samples) scan must not re-run per clip (B2). Every clip is
+/// already word-attributed and at least [`MIN_VOICEPRINT_CLIP_MS`] long; a clip
+/// the mapper cannot resolve (out of range, or fully inside a skipped pause) is
+/// silently skipped, matching [`runner::excluding_range_to_pcm_slice`]'s
+/// documented behaviour.
+pub(crate) fn voiceprint_windows_for_label(
     pcm: &[f32],
     regions: &[runner::KeptRegion],
-    segs: &[&Segment],
+    segments: &[Segment],
+    label: &str,
 ) -> Vec<Vec<f32>> {
-    segs.iter()
-        .filter_map(|seg| {
-            let range = runner::excluding_range_to_pcm_slice(regions, seg.start_ms, seg.end_ms)?;
+    voiceprint_word_clips(segments, label)
+        .iter()
+        .filter_map(|clip| {
+            let range = runner::excluding_range_to_pcm_slice(regions, clip.start_ms, clip.end_ms)?;
             let window = pcm[range].to_vec();
             (!window.is_empty()).then_some(window)
         })
@@ -508,9 +633,9 @@ pub(crate) fn segment_windows(
 /// name-carry matching, and the library-merge prune-veto pass) — those sites
 /// differ only in how `windows` is gathered and in what they do with an
 /// extraction `Err` (propagate vs. log-and-skip), both left to the caller.
-/// The caller checks `windows.is_empty()` itself: the two possible "no usable
-/// audio" cases (no clean segments vs. every clean segment mapping to nothing)
-/// log distinct messages at several call sites.
+/// The caller checks `windows.is_empty()` itself: the possible "no usable
+/// audio" cases (the word-level selection abstained vs. every selected clip
+/// mapping to nothing) log distinct messages at several call sites.
 pub(crate) fn centroid_from_windows(
     extractor: &diarizer::VoiceprintExtractor,
     windows: &[Vec<f32>],

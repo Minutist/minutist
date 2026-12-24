@@ -64,13 +64,13 @@ pub const T_ACCEPT: f32 = 0.60;
 pub const T_REJECT: f32 = 0.45;
 
 /// Noisy-query accept threshold: used in place of `T_ACCEPT` when a fresh
-/// cluster has fewer than `NOISE_GUARD_MIN_WINDOWS` clean windows (§2.4 query-
-/// side noise guard). A higher bar prevents a noisy centroid from auto-accepting.
+/// cluster has fewer than `NOISE_GUARD_MIN_WINDOWS` eligible clips (§2.4
+/// query-side noise guard). A higher bar prevents a noisy centroid from auto-accepting.
 ///
 /// **Placeholder — WU6 calibrates.**
 pub const T_ACCEPT_NOISY: f32 = 0.70;
 
-/// Minimum number of clean PCM windows behind a fresh cluster centroid before
+/// Minimum number of eligible PCM clips behind a fresh cluster centroid before
 /// the normal `T_ACCEPT` bar applies. Below this count, `T_ACCEPT_NOISY` is
 /// used instead.
 ///
@@ -125,7 +125,7 @@ pub struct QueryCluster {
     pub label: String,
     /// The L2-unit-normalised centroid vector for this cluster.
     pub centroid: Vec<f32>,
-    /// Number of clean PCM windows used to build `centroid`. Used by the
+    /// Number of eligible PCM clips used to build `centroid`. Used by the
     /// query-side noise guard (§2.4): a low count raises the effective accept
     /// threshold.
     pub window_count: u64,
@@ -162,10 +162,7 @@ pub fn match_each_cluster(
     gallery: &[StoredVoiceprint],
 ) -> Vec<(String, Option<(VoiceprintIdentityId, f32)>)> {
     if queries.is_empty() || gallery.is_empty() {
-        return queries
-            .iter()
-            .map(|q| (q.label.clone(), None))
-            .collect();
+        return queries.iter().map(|q| (q.label.clone(), None)).collect();
     }
 
     // Group gallery centroids by identity (same as assign_identities).
@@ -327,7 +324,11 @@ pub fn assign_identities(
     }
 
     // Sort descending by similarity for greedy assignment.
-    candidates.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.sort_by(|a, b| {
+        b.similarity
+            .partial_cmp(&a.similarity)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let mut assigned_queries: HashSet<usize> = HashSet::new();
     let mut assigned_identities: HashSet<VoiceprintIdentityId> = HashSet::new();
@@ -442,12 +443,16 @@ mod tests {
     // comparisons are stable across calls within a single test.
     fn id_alice() -> VoiceprintIdentityId {
         minutist_common::VoiceprintIdentityId(
-            "00000000-0000-0000-0000-000000000001".parse().expect("uuid"),
+            "00000000-0000-0000-0000-000000000001"
+                .parse()
+                .expect("uuid"),
         )
     }
     fn id_bob() -> VoiceprintIdentityId {
         minutist_common::VoiceprintIdentityId(
-            "00000000-0000-0000-0000-000000000002".parse().expect("uuid"),
+            "00000000-0000-0000-0000-000000000002"
+                .parse()
+                .expect("uuid"),
         )
     }
     fn cid(n: u64) -> VoiceprintCentroidId {
@@ -486,7 +491,10 @@ mod tests {
         let gallery = vec![gal_entry(id_alice(), cid(1), "Alice", 0.0)];
 
         let matches = assign_identities(&queries, &gallery);
-        assert!(matches.is_empty(), "query below T_REJECT must not appear in results");
+        assert!(
+            matches.is_empty(),
+            "query below T_REJECT must not appear in results"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -589,7 +597,10 @@ mod tests {
         use std::f32::consts::PI;
         // Alice at 0°, Bob at 90° — orthogonal identities.
         // Query A at 5° (near Alice), Query B at 85° (near Bob).
-        let queries = vec![qc("A", 5.0_f32 * PI / 180.0, 10), qc("B", 85.0_f32 * PI / 180.0, 10)];
+        let queries = vec![
+            qc("A", 5.0_f32 * PI / 180.0, 10),
+            qc("B", 85.0_f32 * PI / 180.0, 10),
+        ];
         let alice = gal_entry(id_alice(), cid(1), "Alice", 0.0);
         let bob = gal_entry(id_bob(), cid(2), "Bob", PI / 2.0);
         let gallery = vec![alice, bob];
@@ -708,8 +719,14 @@ mod tests {
         let results = match_each_cluster(&queries, &gallery);
         assert_eq!(results.len(), 2);
 
-        let a_match = results.iter().find(|(l, _)| l == "A").and_then(|(_, m)| m.as_ref());
-        let b_match = results.iter().find(|(l, _)| l == "B").and_then(|(_, m)| m.as_ref());
+        let a_match = results
+            .iter()
+            .find(|(l, _)| l == "A")
+            .and_then(|(_, m)| m.as_ref());
+        let b_match = results
+            .iter()
+            .find(|(l, _)| l == "B")
+            .and_then(|(_, m)| m.as_ref());
 
         assert!(a_match.is_some(), "A must match some identity");
         assert!(b_match.is_some(), "B must match some identity");

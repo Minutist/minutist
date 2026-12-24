@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use minutist_common::Segment;
+use minutist_common::{Segment, WordTimestamp};
 use orchestrator::test_support::{build_meeting, load_fixture_wav, test_orchestrator};
 use persistence::VoiceprintStore;
 
@@ -33,7 +33,11 @@ use persistence::VoiceprintStore;
 // ---------------------------------------------------------------------------
 
 /// Build a single-speaker segment covering `[start_ms, end_ms)` with label
-/// `label`.
+/// `label` and one word spanning the whole segment.
+///
+/// The word is load-bearing: §2.3.1 word-level selection only accepts genuine
+/// word timings, so a segment without words contributes nothing and its bounds
+/// are never derived into timings.
 fn seg(start_ms: u64, end_ms: u64, label: &str) -> Segment {
     Segment {
         start_ms,
@@ -41,7 +45,11 @@ fn seg(start_ms: u64, end_ms: u64, label: &str) -> Segment {
         text: "test".into(),
         speaker_id: Some(label.to_string()),
         confidence: None,
-        words: Vec::new(),
+        words: vec![WordTimestamp {
+            start_ms,
+            end_ms,
+            text: "test".into(),
+        }],
         shared_speakers: Vec::new(),
         asr: None,
     }
@@ -115,7 +123,7 @@ async fn enrol_voiceprint_skips_when_model_absent_and_does_not_panic() {
     let excl_region_b_start = SPEECH_MS as u64;
     let excl_region_b_end = (SPEECH_MS * 2) as u64;
 
-    // A clean segment for "A" inside Region B on the pause-excluding clock.
+    // A word-timed segment for "A" inside Region B on the pause-excluding clock.
     let transcript = vec![seg(excl_region_b_start, excl_region_b_end, "A")];
     let meeting_id = build_meeting(&root, "Enrol test meeting", &samples, &transcript, &[]);
 
@@ -127,7 +135,7 @@ async fn enrol_voiceprint_skips_when_model_absent_and_does_not_panic() {
     // The test orchestrator has an empty ModelRegistry (no models available),
     // so `enrol_voiceprint` must return `Ok(None)` (model-not-available skip)
     // and must NOT return `Err` or panic — proving the clock-mapper path and
-    // the cleanliness filter both execute without crashing.
+    // the §2.3.1 word-level selection both execute without crashing.
     let result = orch
         .enrol_voiceprint(meeting_id, "A".into(), "Alice".into(), &store)
         .await;

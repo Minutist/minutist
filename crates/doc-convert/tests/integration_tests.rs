@@ -122,7 +122,10 @@ fn json_is_fenced_verbatim_not_markdown_mangled() {
     // were treated as markdown (`*` → emphasis, `[` → link). Fencing preserves it.
     let bytes = br#"{"note": "use *asterisks* and [brackets] verbatim", "n": 1}"#;
     let out = convert_to_markdown(bytes, "json", None).expect("json conversion");
-    assert!(out.contains("```json"), "expected a json code fence, got: {out:?}");
+    assert!(
+        out.contains("```json"),
+        "expected a json code fence, got: {out:?}"
+    );
     assert!(
         out.contains(r#""use *asterisks* and [brackets] verbatim""#),
         "content must be preserved verbatim, got: {out:?}"
@@ -135,8 +138,14 @@ fn fenced_text_widens_fence_past_internal_backticks() {
     let bytes = b"line one\n```\nfake fence inside\n```\nline two\n";
     let out = convert_to_markdown(bytes, "log", None).expect("log conversion");
     // The outer fence must be longer than the internal 3-backtick run (>= 4).
-    assert!(out.contains("````"), "outer fence must widen past ``` , got: {out:?}");
-    assert!(out.contains("fake fence inside"), "content preserved, got: {out:?}");
+    assert!(
+        out.contains("````"),
+        "outer fence must widen past ``` , got: {out:?}"
+    );
+    assert!(
+        out.contains("fake fence inside"),
+        "content preserved, got: {out:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -161,8 +170,14 @@ fn eml_no_body_renders_headers_without_debug_formatting() {
     // internal `Address` Debug shape (no "List(", "Addr {", "Some(" leakage).
     let bytes = fixture("headers-only.eml");
     let out = convert_to_markdown(&bytes, "eml", None).expect("eml conversion");
-    assert!(out.contains("**From:**"), "expected From header, got: {out:?}");
-    assert!(out.contains("Jane Doe"), "expected sender name, got: {out:?}");
+    assert!(
+        out.contains("**From:**"),
+        "expected From header, got: {out:?}"
+    );
+    assert!(
+        out.contains("Jane Doe"),
+        "expected sender name, got: {out:?}"
+    );
     assert!(
         out.contains("jane.doe@example.com"),
         "expected sender address, got: {out:?}"
@@ -192,7 +207,8 @@ fn eml_no_body_renders_headers_without_debug_formatting() {
 /// committed.
 fn build_text_pdf(text: &str) -> Vec<u8> {
     use printpdf::{BuiltinFont, Mm, PdfDocument};
-    let (doc, page1, layer1) = PdfDocument::new("doc-convert test", Mm(210.0), Mm(297.0), "Layer 1");
+    let (doc, page1, layer1) =
+        PdfDocument::new("doc-convert test", Mm(210.0), Mm(297.0), "Layer 1");
     let font = doc
         .add_builtin_font(BuiltinFont::Helvetica)
         .expect("add builtin font");
@@ -355,7 +371,10 @@ fn corrupt_pdf_is_classified_as_bad_input_not_internal() {
         "a corrupt PDF must not classify as an Internal fault, got {err:?}"
     );
     assert!(
-        matches!(err, AppError::InvalidInput { .. } | AppError::Unsupported { .. }),
+        matches!(
+            err,
+            AppError::InvalidInput { .. } | AppError::Unsupported { .. }
+        ),
         "expected InvalidInput (open failure) or Unsupported (near-empty), got {err:?}"
     );
 }
@@ -459,15 +478,14 @@ fn build_ods(cells: &[&[&str]]) -> Vec<u8> {
 
 #[test]
 fn ods_converter_produces_table() {
-    let bytes = build_ods(&[
-        &["Name", "Revenue"],
-        &["North", "1200"],
-        &["South", "950"],
-    ]);
+    let bytes = build_ods(&[&["Name", "Revenue"], &["North", "1200"], &["South", "950"]]);
     let out = convert_to_markdown(&bytes, "ods", None).expect("ods conversion");
     assert!(out.contains('|'), "expected table separators, got: {out:?}");
     assert!(out.contains("Name"), "expected header cell, got: {out:?}");
-    assert!(out.contains("Revenue"), "expected header cell, got: {out:?}");
+    assert!(
+        out.contains("Revenue"),
+        "expected header cell, got: {out:?}"
+    );
     assert!(out.contains("North"), "expected data cell, got: {out:?}");
 }
 
@@ -527,7 +545,8 @@ fn build_pptx_with_notes(slide_text: &str, notes_text: &str) -> Vec<u8> {
  <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{notes_text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
 </p:notes>"#
     );
-    zip.start_file("ppt/notesSlides/notesSlide1.xml", opts).unwrap();
+    zip.start_file("ppt/notesSlides/notesSlide1.xml", opts)
+        .unwrap();
     zip.write_all(notes.as_bytes()).unwrap();
 
     zip.finish().unwrap();
@@ -539,8 +558,14 @@ fn pptx_appends_speaker_notes_per_slide() {
     let bytes = build_pptx_with_notes("Roadmap overview", "Remember to mention the Q3 budget");
     let out = convert_to_markdown(&bytes, "pptx", None).expect("pptx conversion");
 
-    assert!(out.contains("Roadmap overview"), "expected slide body, got: {out:?}");
-    assert!(out.contains("Notes"), "expected a Notes block, got: {out:?}");
+    assert!(
+        out.contains("Roadmap overview"),
+        "expected slide body, got: {out:?}"
+    );
+    assert!(
+        out.contains("Notes"),
+        "expected a Notes block, got: {out:?}"
+    );
     assert!(
         out.contains("Remember to mention the Q3 budget"),
         "expected speaker-note text, got: {out:?}"
@@ -590,18 +615,30 @@ fn docx_extracts_paragraph_list_and_table_cells() {
 
     // Heading + body + list-item text all surface as plain paragraph text
     // (the bullet glyph itself is not reconstructed — the bar is content).
-    assert!(out.contains("Project Kickoff"), "expected heading text, got: {out:?}");
+    assert!(
+        out.contains("Project Kickoff"),
+        "expected heading text, got: {out:?}"
+    );
     assert!(
         out.contains("Intro body paragraph text"),
         "expected body paragraph, got: {out:?}"
     );
-    assert!(out.contains("First bullet item"), "expected list item, got: {out:?}");
-    assert!(out.contains("Second bullet item"), "expected list item, got: {out:?}");
+    assert!(
+        out.contains("First bullet item"),
+        "expected list item, got: {out:?}"
+    );
+    assert!(
+        out.contains("Second bullet item"),
+        "expected list item, got: {out:?}"
+    );
 
     // Table cells render as a markdown pipe-table carrying every cell's text.
     assert!(out.contains('|'), "expected table separators, got: {out:?}");
     for cell in &["Region", "Owner", "North", "Alice"] {
-        assert!(out.contains(cell), "expected table cell {cell:?}, got: {out:?}");
+        assert!(
+            out.contains(cell),
+            "expected table cell {cell:?}, got: {out:?}"
+        );
     }
 }
 
@@ -713,8 +750,31 @@ fn image_attachment_routes_to_vlm_stub() {
     let png = build_png();
     let stub = StubVlm::default();
     let out = convert_to_markdown(&png, "png", Some(&stub)).expect("png via stub");
-    assert!(out.contains("STUB-OCR call 1"), "stub output missing: {out:?}");
+    assert!(
+        out.contains("STUB-OCR call 1"),
+        "stub output missing: {out:?}"
+    );
     assert_eq!(stub.calls.load(Ordering::SeqCst), 1, "stub called once");
+}
+
+#[test]
+fn image_attachment_gif_and_webp_reencoded_to_png_for_vlm() {
+    for (ext, format) in [
+        ("gif", image::ImageFormat::Gif),
+        ("webp", image::ImageFormat::WebP),
+    ] {
+        let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut buf, format)
+            .expect("encode fixture");
+        let stub = StubVlm::default();
+        let out = convert_to_markdown(&buf.into_inner(), ext, Some(&stub)).expect(ext);
+        assert!(
+            out.contains("STUB-OCR call 1"),
+            "{ext} stub output missing: {out:?}"
+        );
+    }
 }
 
 #[test]
@@ -741,7 +801,10 @@ fn image_attachment_jpeg_reencoded_to_png_for_vlm() {
 
     let stub = StubVlm::default();
     let out = convert_to_markdown(&jpeg, "jpeg", Some(&stub)).expect("jpeg via stub");
-    assert!(out.contains("STUB-OCR call 1"), "stub output missing: {out:?}");
+    assert!(
+        out.contains("STUB-OCR call 1"),
+        "stub output missing: {out:?}"
+    );
 }
 
 #[test]

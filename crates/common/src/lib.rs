@@ -2210,7 +2210,7 @@ pub trait Summariser: Send + Sync {
 }
 
 /// Injected vision-OCR seam used by `doc-convert` to handle direct image
-/// attachments (`png`/`jpg`/`jpeg`/`tiff`). The seam is deliberately generic
+/// attachments (`png`/`jpg`/`jpeg`/`tiff`/`gif`/`webp`). The seam is deliberately generic
 /// over PNG input, so a future PDF-page rasterisation path (planning issue
 /// 0019) can reuse it without a trait change.
 ///

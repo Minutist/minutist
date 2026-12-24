@@ -35,6 +35,7 @@ import { scrollToNearestAnchor } from "./scroll-to-anchor";
 import { shouldUseDevShim } from "../ipc/dev-shim-guard";
 import { loadNotes } from "../ipc/notes";
 import { openAttachmentById } from "../ipc/attachments";
+import { errorMessage } from "../lib/errors";
 import { readNotesPaperRules } from "../state/notes-paper-settings";
 import { ContextMenu } from "../shell/ContextMenu";
 import { buildEditorMenuEntries } from "./editor-context-menu";
@@ -96,6 +97,10 @@ export function Editor() {
   // checked state (e.g. Bold) always reflects the selection under the cursor
   // when the menu opened.
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+
+  // A failed note attach or open, shown under the notes until dismissed.
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const reportAttachError = (err: unknown) => setAttachError(errorMessage(err));
 
   // Holds the live editor instance for DOM-event handlers wired at construction
   // time (the `drop` handler), which cannot close over `editor` before it is
@@ -176,12 +181,7 @@ export function Editor() {
       onOpenAttachment: (attachmentId) => {
         const meetingId = currentMeetingId();
         if (meetingId === null) return;
-        void openAttachmentById(meetingId, attachmentId).catch(() => {
-          // Best-effort: the attachments pane already surfaces IPC errors via
-          // its own store; a click-to-open failure here has nowhere better to
-          // report to (no notes-editor error surface exists), so it is
-          // swallowed rather than throwing into the DOM event handler.
-        });
+        void openAttachmentById(meetingId, attachmentId).catch(reportAttachError);
       },
     }),
     editorProps: {
@@ -214,6 +214,7 @@ export function Editor() {
             current,
             clipboardEvent,
             currentMeetingId,
+            reportAttachError,
           );
           if (handled) clipboardEvent.preventDefault();
           return handled;
@@ -226,7 +227,12 @@ export function Editor() {
           // MIME type); a file drop is handled only when that misses.
           let handled = handleSegmentDrop(current, dragEvent);
           if (!handled) {
-            handled = handleAttachmentDrop(current, dragEvent, currentMeetingId);
+            handled = handleAttachmentDrop(
+              current,
+              dragEvent,
+              currentMeetingId,
+              reportAttachError,
+            );
           }
           if (handled) dragEvent.preventDefault();
           return handled;
@@ -388,6 +394,9 @@ export function Editor() {
     };
   }, [editor]);
 
+  // An attach failure belongs to the meeting it happened in.
+  useEffect(() => setAttachError(null), [collabMeetingId]);
+
   // Writing-paper rules (on by default; `notes_paper_rules` Appearance setting).
   // Presentation-only — toggles the faint horizontal rules behind the text. The
   // oxblood margin rule that divides the timestamp gutter is structural and
@@ -406,6 +415,15 @@ export function Editor() {
           <EditorContent editor={editor} />
         </div>
       </div>
+
+      {attachError && (
+        <p className="notes-editor__error" role="alert">
+          <span>{attachError}</span>
+          <button type="button" onClick={() => setAttachError(null)}>
+            Dismiss
+          </button>
+        </p>
+      )}
 
       {menuPos && editor && (
         <ContextMenu

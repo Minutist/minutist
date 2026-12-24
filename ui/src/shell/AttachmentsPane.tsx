@@ -27,7 +27,7 @@ import "./AttachmentsPane.css";
  * `doc_convert::supported_exts()`). Used to build the file-picker `accept` list
  * and to reject an unsupported drop before the round-trip.
  *
- * Image extensions (`png`, `jpg`, `jpeg`, `tiff`) route to the VLM OCR path
+ * Image extensions (`png`, `jpg`, `jpeg`, `tiff`, `gif`, `webp`) route to the VLM OCR path
  * (Gemma-4 vision) rather than a pure-Rust converter.
  */
 const SUPPORTED_EXTS = [
@@ -52,6 +52,8 @@ const SUPPORTED_EXTS = [
   "jpg",
   "jpeg",
   "tiff",
+  "gif",
+  "webp",
 ] as const;
 
 const ACCEPT = SUPPORTED_EXTS.map((e) => `.${e}`).join(",");

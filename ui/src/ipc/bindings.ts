@@ -320,16 +320,13 @@ async saveNoteImage(meetingId: MeetingId, bytes: number[], ext: string) : Promis
  * Add a reference-material attachment to a meeting.
  * 
  * Routes DIRECTLY to `persistence` (no orchestrator — attachments are
- * pipeline-independent, like note assets): stores the original bytes under
- * `attachments/<hash>.<ext>`, writes a `Pending` manifest row, emits
- * [`AppEvent::AttachmentAdded`], and enqueues a background conversion job. The
- * blocking filesystem work runs on `spawn_blocking`. Returns the new entry so
- * the webview can insert the row without a re-list.
+ * pipeline-independent, like note assets): [`register_attachment`] runs on
+ * `spawn_blocking`, then this emits [`AppEvent::AttachmentAdded`] and enqueues
+ * a background conversion job. Returns the new entry so the webview can insert
+ * the row without a re-list.
  * 
- * `ext` is validated against `doc_convert::supported_exts()` (a non-supported
- * extension is rejected as `AppError::InvalidInput`). The conversion runs on the
- * shared bounded worker; if its queue is full the row is marked `Failed`
- * (back-pressure surfaced) rather than blocking this command.
+ * The conversion runs on the shared bounded worker. A file type it cannot read,
+ * or a full queue, marks the row `Failed` rather than failing this command.
  */
 async addAttachment(meetingId: MeetingId, bytes: number[], ext: string, originalFilename: string) : Promise<Result<AttachmentEntry, AppError>> {
     try {
@@ -354,11 +351,12 @@ async listAttachments(meetingId: MeetingId) : Promise<Result<AttachmentEntry[], 
 }
 },
 /**
- * Open an attachment original in the HOST OS default application.
+ * Open an attachment original on the HOST OS.
  * 
  * The stored original (`attachments/<hash>.<ext>`) is a real file on disk, so
- * it is handed to the platform opener (`tauri-plugin-opener`) — the OS launches
- * the user's PDF reader / Word / Excel / image viewer for it. The open happens
+ * it is handed to the platform opener (`tauri-plugin-opener`): a type
+ * [`opens_in_default_app`] accepts launches the user's PDF reader / Word /
+ * image viewer, anything else is revealed in the file manager. This happens
  * server-side: this command holds the `persistence` edge to resolve the path and
  * passes it to the opener via its Rust API (so no filesystem path crosses the
  * IPC boundary and no opener capability scope is needed). The webview only ever

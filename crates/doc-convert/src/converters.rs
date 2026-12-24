@@ -40,8 +40,8 @@ pub fn spreadsheet(bytes: &[u8], ext: &str) -> minutist_common::AppResult<String
     enforce_zip_bounds(bytes)?;
 
     let cursor = Cursor::new(bytes);
-    let mut workbook = open_workbook_auto_from_rs(cursor)
-        .map_err(|e| ConvertError::Spreadsheet(e.to_string()))?;
+    let mut workbook =
+        open_workbook_auto_from_rs(cursor).map_err(|e| ConvertError::Spreadsheet(e.to_string()))?;
 
     let sheet_names: Vec<String> = workbook.sheet_names().to_vec();
 
@@ -69,11 +69,7 @@ pub fn spreadsheet(bytes: &[u8], ext: &str) -> minutist_common::AppResult<String
 
         let rows: Vec<Vec<String>> = range
             .rows()
-            .map(|row| {
-                row.iter()
-                    .map(|cell| cell_to_str(cell))
-                    .collect()
-            })
+            .map(|row| row.iter().map(|cell| cell_to_str(cell)).collect())
             .collect();
 
         if rows.is_empty() {
@@ -410,7 +406,7 @@ fn is_near_empty_text(text: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Direct image attachments via the VLM (png / jpg / jpeg / tiff)
+// Direct image attachments via the VLM (png / jpg / jpeg / tiff / gif / webp)
 // ---------------------------------------------------------------------------
 
 /// Direct image attachment converter.
@@ -553,7 +549,8 @@ pub fn pptx(bytes: &[u8]) -> minutist_common::AppResult<String> {
     // Collect slide entry names (ppt/slides/slideN.xml) and, separately, the
     // notes-slide names (ppt/notesSlides/notesSlideN.xml), keyed by ordinal.
     let mut slide_names: Vec<String> = Vec::new();
-    let mut notes_by_num: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut notes_by_num: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
     for i in 0..total_count {
         if let Ok(e) = archive.by_index_raw(i) {
             let name = e.name().map_err(ConvertError::Zip)?.into_owned();
@@ -590,7 +587,8 @@ pub fn pptx(bytes: &[u8]) -> minutist_common::AppResult<String> {
                 let mut notes_bytes = Vec::new();
                 {
                     let mut file = archive.by_name(notes_name).map_err(ConvertError::Zip)?;
-                    file.read_to_end(&mut notes_bytes).map_err(ConvertError::Io)?;
+                    file.read_to_end(&mut notes_bytes)
+                        .map_err(ConvertError::Io)?;
                 }
                 extract_slide_text(&notes_bytes)?
             }
@@ -657,9 +655,7 @@ fn extract_slide_text(xml: &[u8]) -> Result<String> {
             }
             Ok(Event::Text(ref e)) => {
                 if in_a_t {
-                    let s = e
-                        .decode()
-                        .map_err(|e| ConvertError::Xml(e.to_string()))?;
+                    let s = e.decode().map_err(|e| ConvertError::Xml(e.to_string()))?;
                     current_para.push_str(&s);
                 }
             }
@@ -967,7 +963,10 @@ mod tests {
         // The VLM fallback fires strictly below 100 non-whitespace chars.
         // 99 non-ws chars -> near-empty (fallback); exactly 100 -> usable text.
         let just_under = "a".repeat(99);
-        assert!(is_near_empty_text(&just_under), "99 non-ws must be near-empty");
+        assert!(
+            is_near_empty_text(&just_under),
+            "99 non-ws must be near-empty"
+        );
         assert_eq!(non_whitespace_count(&just_under), 99);
 
         let at_threshold = "a".repeat(100);
@@ -979,7 +978,10 @@ mod tests {
         // Whitespace is excluded from the count: padding 99 letters with many
         // spaces/newlines stays near-empty regardless of total length.
         let padded = format!("{}{}", " \n\t".repeat(50), "a".repeat(99));
-        assert!(is_near_empty_text(&padded), "whitespace must not count toward the threshold");
+        assert!(
+            is_near_empty_text(&padded),
+            "whitespace must not count toward the threshold"
+        );
         assert_eq!(non_whitespace_count(&padded), 99);
     }
 
@@ -1014,7 +1016,11 @@ mod tests {
         bmp.extend_from_slice(&0u32.to_le_bytes()); // biYPelsPerMeter
         bmp.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
         bmp.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
-        assert_eq!(bmp.len(), 54, "hand-built BMP header must be exactly 54 bytes");
+        assert_eq!(
+            bmp.len(),
+            54,
+            "hand-built BMP header must be exactly 54 bytes"
+        );
 
         let err = reencode_to_png(&bmp).expect_err("a multi-GB decode allocation must be rejected");
         let msg = err.to_string();

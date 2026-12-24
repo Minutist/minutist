@@ -338,9 +338,10 @@
 //! `add_attachment` / `list_attachments` / `open_attachment` /
 //! `remove_attachment` route directly to `persistence::attachments` on
 //! `spawn_blocking` (no orchestrator involvement, mirroring
-//! `save_note_image`), validating the extension against
+//! `save_note_image`). Any file type can be attached;
 //! `doc_convert::supported_exts()` — the one dependency-table edge this
-//! surface adds. `open_attachment` hands the original's absolute path to
+//! surface adds — decides what converts and what `open_attachment` may launch.
+//! `open_attachment` hands the original's absolute path to
 //! `tauri-plugin-opener`'s Rust API (a host hand-off — no filesystem path
 //! crosses IPC, no opener capability scope needed), distinct from the
 //! inline `attachment:`-scheme thumbnail above.

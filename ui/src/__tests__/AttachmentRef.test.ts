@@ -227,18 +227,61 @@ describe("attachment drop/paste (#0038)", () => {
     expect(addAttachment).not.toHaveBeenCalled();
   });
 
-  it("a file with no extension is skipped via onError, not thrown", async () => {
+  it("a file with no usable extension is attached as .bin under its own name", async () => {
+    const event = {
+      dataTransfer: fakeDataTransfer({
+        files: [makeFile("Makefile", "application/octet-stream")],
+      }),
+      preventDefault: vi.fn(),
+    } as unknown as DragEvent;
+
+    handleAttachmentDrop(editor, event, () => MEETING_ID);
+    await vi.waitFor(() => expect(attachmentRefAttrs(editor)).toHaveLength(1));
+    expect(attachmentRefAttrs(editor)[0]).toMatchObject({
+      originalFilename: "Makefile",
+      ext: "bin",
+    });
+  });
+
+  it("dropping several files keeps every reference and leaves a text cursor after them", async () => {
+    const event = {
+      dataTransfer: fakeDataTransfer({
+        files: [
+          makeFile("a.pdf", "application/pdf"),
+          makeFile("b.zip", "application/zip"),
+          makeFile("c.png", "image/png"),
+        ],
+      }),
+      preventDefault: vi.fn(),
+    } as unknown as DragEvent;
+
+    handleAttachmentDrop(editor, event, () => MEETING_ID);
+    await vi.waitFor(() => expect(attachmentRefAttrs(editor)).toHaveLength(3));
+
+    // Typing must not replace the last inserted reference.
+    editor.commands.insertContent({ type: "text", text: "typed after" });
+    expect(attachmentRefAttrs(editor).map((a) => a.originalFilename)).toEqual([
+      "a.pdf",
+      "b.zip",
+      "c.png",
+    ]);
+    expect(editor.state.doc.lastChild?.textContent).toBe("typed after");
+  });
+
+  it("a failed add reports the cause and leaves no reference", async () => {
+    addAttachment.mockRejectedValueOnce(new Error("disk full"));
     const onError = vi.fn();
     const event = {
       dataTransfer: fakeDataTransfer({
-        files: [makeFile("noext", "application/octet-stream")],
+        files: [makeFile("a.pdf", "application/pdf")],
       }),
       preventDefault: vi.fn(),
     } as unknown as DragEvent;
 
     handleAttachmentDrop(editor, event, () => MEETING_ID, onError);
     await vi.waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
-    expect(addAttachment).not.toHaveBeenCalled();
+    expect(String(onError.mock.calls[0]![0])).toContain("disk full");
+    expect(attachmentRefAttrs(editor)).toHaveLength(0);
   });
 });
 
@@ -312,5 +355,44 @@ describe("AttachmentRef node view", () => {
     card?.click();
     expect(onOpenAttachment).toHaveBeenCalledWith("att-4");
     withCallback.destroy();
+  });
+
+  it("round-trips its attrs through the stored JSON and through HTML", () => {
+    const attrs = {
+      attachmentId: "att-9",
+      filename: "abc123.pdf",
+      originalFilename: "quarterly report.pdf",
+      ext: "pdf",
+      byteLen: 4200,
+    };
+    editor.commands.insertContent({ type: "attachmentRef", attrs });
+
+    for (const stored of [editor.getJSON(), editor.getHTML()]) {
+      const reloaded = makeEditor();
+      reloaded.commands.setContent(stored);
+      expect(attachmentRefAttrs(reloaded)).toEqual([attrs]);
+      reloaded.destroy();
+    }
+  });
+
+  it("a thumbnail whose bytes are missing turns into a card saying so", () => {
+    editor.commands.insertContent({
+      type: "attachmentRef",
+      attrs: {
+        attachmentId: "att-10",
+        filename: "abc123.png",
+        originalFilename: "shot.png",
+        ext: "png",
+        byteLen: 2048,
+      },
+    });
+    editor.view.dom
+      .querySelector(".attachment-ref__thumb")
+      ?.dispatchEvent(new Event("error"));
+
+    expect(editor.view.dom.querySelector(".attachment-ref__thumb")).toBeNull();
+    expect(
+      editor.view.dom.querySelector(".attachment-ref__size")?.textContent,
+    ).toBe("Not available on this device");
   });
 });

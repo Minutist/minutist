@@ -34,17 +34,20 @@
  * # Thumbnail vs file-card
  *
  * An image-extension attachment renders as an `<img>` thumbnail (CSS-capped
- * height; the served bytes are the original — no separate thumbnail generation
- * in this first cut). Any other extension renders as a file-type card (an
- * extension badge, filename, and human-readable size).
+ * height; the served bytes are the original, with no separate thumbnail
+ * generation). Any other extension renders as a file-type card (an extension
+ * badge, filename, and human-readable size).
+ *
+ * Attachments do not sync between devices, so a note can reference bytes this
+ * device does not hold. A thumbnail that fails to load turns into a card saying
+ * so.
  *
  * # Expand on click
  *
  * Image → an in-app lightbox overlay showing the full image (dismissed by
- * clicking it or pressing Escape). Non-image → the pane's existing
- * open-in-OS-default-app affordance (`ipc/attachments.ts`'s
- * `openAttachmentById`), reused via {@link AttachmentRefOptions.onOpenAttachment}
- * rather than re-implemented here.
+ * clicking it or pressing Escape). Non-image → the pane's existing open
+ * affordance (`ipc/attachments.ts`'s `openAttachmentById`), reused via
+ * {@link AttachmentRefOptions.onOpenAttachment} rather than re-implemented here.
  */
 import { Node, mergeAttributes } from "@tiptap/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -133,6 +136,30 @@ function numAttr(element: HTMLElement, name: string): number {
   if (raw === null) return 0;
   const parsed = Number.parseInt(raw, 10);
   return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+/** A file card: extension badge, file name, and a detail line under it. */
+function buildCard(attrs: AttachmentRefAttrs, detail: string): HTMLDivElement {
+  const card = document.createElement("div");
+  card.className = "attachment-ref__card";
+
+  const icon = document.createElement("span");
+  icon.className = "attachment-ref__icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = attrs.ext ? attrs.ext.toUpperCase() : "FILE";
+
+  const text = document.createElement("div");
+  text.className = "attachment-ref__text";
+  const name = document.createElement("span");
+  name.className = "attachment-ref__name";
+  name.textContent = attrs.originalFilename;
+  const sub = document.createElement("span");
+  sub.className = "attachment-ref__size";
+  sub.textContent = detail;
+  text.append(name, sub);
+
+  card.append(icon, text);
+  return card;
 }
 
 export const AttachmentRef = Node.create<AttachmentRefOptions>({
@@ -233,30 +260,15 @@ export const AttachmentRef = Node.create<AttachmentRefOptions>({
         img.alt = attrs.originalFilename;
         img.title = `${attrs.originalFilename} — click to expand`;
         img.addEventListener("click", () => openLightbox(src, attrs.originalFilename));
+        img.addEventListener("error", () => {
+          img.replaceWith(buildCard(attrs, "Not available on this device"));
+        });
         dom.appendChild(img);
       } else {
-        const card = document.createElement("div");
-        card.className = "attachment-ref__card";
+        const card = buildCard(attrs, formatBytes(attrs.byteLen));
         card.setAttribute("role", "button");
         card.tabIndex = 0;
         card.title = `Open ${attrs.originalFilename}`;
-
-        const icon = document.createElement("span");
-        icon.className = "attachment-ref__icon";
-        icon.setAttribute("aria-hidden", "true");
-        icon.textContent = attrs.ext ? attrs.ext.toUpperCase() : "FILE";
-
-        const text = document.createElement("div");
-        text.className = "attachment-ref__text";
-        const name = document.createElement("span");
-        name.className = "attachment-ref__name";
-        name.textContent = attrs.originalFilename;
-        const size = document.createElement("span");
-        size.className = "attachment-ref__size";
-        size.textContent = formatBytes(attrs.byteLen);
-        text.append(name, size);
-
-        card.append(icon, text);
         const activate = () => onOpenAttachment(attrs.attachmentId);
         card.addEventListener("click", activate);
         card.addEventListener("keydown", (event) => {

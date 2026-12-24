@@ -258,13 +258,13 @@ pulldown-cmark-to-cmark = "22"
 # workspace pins).
 pdfium-render = { version = "0.9", features = ["image_025"] }
 # image: image decoding / encoding. Used by doc-convert to re-encode image
-# attachments (png/jpg/jpeg/tiff) to PNG for the VLM, and by the doc-vlm spike
-# for bitmap fixtures.
-# default-features disabled: only the formats doc-convert decodes (png/jpeg/tiff)
-# plus bmp (a test fixture) are enabled. This drops the AVIF *encoder* (ravif ->
-# rav1e), which doc-convert never uses — it only ENCODES PNG — and which pulls
-# libfuzzer-sys (NCSA licence) into the tree.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp"] }
+# attachments (png/jpg/jpeg/tiff/gif/webp) to PNG for the VLM, and by the doc-vlm
+# spike for bitmap fixtures.
+# default-features disabled: only the formats doc-convert decodes
+# (png/jpeg/tiff/gif/webp) plus bmp (a test fixture) are enabled. This drops the
+# AVIF *encoder* (ravif -> rav1e), which doc-convert never uses — it only ENCODES
+# PNG — and which pulls libfuzzer-sys (NCSA licence) into the tree.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "gif", "webp"] }
 
 [patch.crates-io]
 # Local fork restoring `llama-cpp-2`/`llama-cpp-sys-2` 0.1.154's deleted

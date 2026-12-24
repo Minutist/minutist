@@ -28,7 +28,7 @@
 //! | `pdf` | `pdf_oxide` (pure-Rust digital-text extraction, no native lib; a page that fails to decode is skipped, not fatal) |
 //! | `pptx` | `zip` + `quick-xml` walk of `ppt/slides/slideN.xml` `<a:t>` runs (incl. table cells), one `## Slide N` per slide, with per-slide speaker notes appended as a `### Notes` block |
 //! | `docx` | `zip` + `quick-xml` walk of `word/document.xml` (`<w:p>`/`<w:t>`/`<w:tbl>`) |
-//! | `png`, `jpg`, `jpeg`, `tiff` | VLM OCR only — no pure-Rust text path |
+//! | `png`, `jpg`, `jpeg`, `tiff`, `gif`, `webp` | VLM OCR only — no pure-Rust text path; an animated image converts its first frame |
 //!
 //! For `pptx`/`docx` the bar is textual content for the summariser, not
 //! faithful structure: paragraph/list/cell text is captured; numbering
@@ -51,7 +51,7 @@
 //!
 //! # VLM OCR for image attachments
 //!
-//! Direct image attachments (`png`/`jpg`/`jpeg`/`tiff`) have no pure-Rust text
+//! Direct image attachments (`png`/`jpg`/`jpeg`/`tiff`/`gif`/`webp`) have no pure-Rust text
 //! path, so they convert through the injected [`minutist_common::DocVlm`]
 //! (vision OCR). When `vlm` is `None` they return [`AppError::Unsupported`];
 //! every digital-text path ignores it. Scanned / image-only PDFs are not
@@ -62,9 +62,9 @@ use std::panic::AssertUnwindSafe;
 
 use minutist_common::{AppError, AppResult, DocVlm};
 
+mod converters;
 mod error;
 mod normalise;
-mod converters;
 
 pub use error::ConvertError;
 
@@ -92,13 +92,13 @@ const MAX_IMAGE_DECODED_BYTES: u64 = 500 * 1024 * 1024; // 500 MiB
 
 /// The file extensions this crate can convert. Lower-cased, dot-less.
 ///
-/// The image extensions (`png`/`jpg`/`jpeg`/`tiff`) have no pure-Rust text
+/// The image extensions (`png`/`jpg`/`jpeg`/`tiff`/`gif`/`webp`) have no pure-Rust text
 /// path: they convert ONLY when a [`DocVlm`] is injected into
 /// [`convert_to_markdown`]; without one they return `AppError::Unsupported`.
 pub fn supported_exts() -> &'static [&'static str] {
     &[
         "txt", "md", "csv", "tsv", "json", "yaml", "yml", "xml", "log", "xlsx", "ods", "html",
-        "htm", "eml", "pdf", "pptx", "docx", "png", "jpg", "jpeg", "tiff",
+        "htm", "eml", "pdf", "pptx", "docx", "png", "jpg", "jpeg", "tiff", "gif", "webp",
     ]
 }
 
@@ -118,7 +118,7 @@ pub fn supported_exts() -> &'static [&'static str] {
 /// format (bounded by `MAX_INPUT_BYTES`), never the zip guard.
 ///
 /// `vlm` is the optional vision-OCR backend. It is consulted only for direct
-/// image attachments (`png`/`jpg`/`jpeg`/`tiff`), which have no pure-Rust text
+/// image attachments (`png`/`jpg`/`jpeg`/`tiff`/`gif`/`webp`), which have no pure-Rust text
 /// path. When `None`, those paths return `AppError::Unsupported`; all
 /// digital-text paths ignore it.
 ///
@@ -129,11 +129,7 @@ pub fn supported_exts() -> &'static [&'static str] {
 /// `AppError::InvalidInput`.
 ///
 /// Empty input is allowed and returns an empty string.
-pub fn convert_to_markdown(
-    bytes: &[u8],
-    ext: &str,
-    vlm: Option<&dyn DocVlm>,
-) -> AppResult<String> {
+pub fn convert_to_markdown(bytes: &[u8], ext: &str, vlm: Option<&dyn DocVlm>) -> AppResult<String> {
     // Hard size guard — checked before any parser is invoked.
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(AppError::InvalidInput {
@@ -148,9 +144,7 @@ pub fn convert_to_markdown(
     // Wrap in catch_unwind so a panicking parser cannot crash the conversion
     // worker. `bytes` and `ext` are both `UnwindSafe`; the closure only reads
     // them.
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        dispatch(bytes, ext, vlm)
-    }));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| dispatch(bytes, ext, vlm)));
 
     match result {
         Ok(inner) => inner,
@@ -184,7 +178,7 @@ fn dispatch(bytes: &[u8], ext: &str, vlm: Option<&dyn DocVlm>) -> AppResult<Stri
         "pdf" => converters::pdf(bytes),
         "pptx" => converters::pptx(bytes),
         "docx" => converters::docx(bytes),
-        "png" | "jpg" | "jpeg" | "tiff" => converters::image(bytes, ext, vlm),
+        "png" | "jpg" | "jpeg" | "tiff" | "gif" | "webp" => converters::image(bytes, ext, vlm),
         // Test-only hook: drive the `catch_unwind` arm in `convert_to_markdown`
         // with a real parser panic (no third-party input panics deterministically).
         #[cfg(test)]
@@ -229,7 +223,10 @@ mod tests {
     fn supported_exts_are_lowercase_dotless() {
         for ext in supported_exts() {
             assert_eq!(*ext, ext.to_lowercase(), "ext {ext:?} must be lowercase");
-            assert!(!ext.starts_with('.'), "ext {ext:?} must not have a leading dot");
+            assert!(
+                !ext.starts_with('.'),
+                "ext {ext:?} must not have a leading dot"
+            );
         }
     }
 

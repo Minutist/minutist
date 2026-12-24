@@ -26,6 +26,17 @@
   padding: 0;
 }
 
+.notes-editor__error {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 0;
+  padding: 0.5rem 0.9rem;
+  border-top: 1px solid var(--rule);
+  font-size: 0.85rem;
+  color: var(--accent);
+}
+
 /* The page — a sheet of binder paper that fills the pane. No floating-card lift
    or border: the resize separator divides it from the transcript, and the
    `--sheet` surface IS the paper. The margin rule + ruled lines are painted on
@@ -366,11 +377,14 @@
   border: 1px solid var(--rule);
   border-radius: var(--radius);
   background: var(--sheet-quiet);
-  cursor: pointer;
   max-width: 28rem;
 }
 
-.attachment-ref__card:hover,
+.attachment-ref__card[role="button"] {
+  cursor: pointer;
+}
+
+.attachment-ref__card[role="button"]:hover,
 .attachment-ref__card:focus-visible {
   border-color: var(--accent);
 }

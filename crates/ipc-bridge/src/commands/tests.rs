@@ -96,12 +96,21 @@ fn normalise_attachment_ext_accepts_supported_rejects_others() {
             "ext {ext:?} should normalise from a dotted upper-case form"
         );
     }
-    // Rejected — executable / unsupported document extensions. Image
-    // extensions (png/jpg/jpeg/tiff) and Office docx ARE supported now (the
-    // VLM OCR fallback and the OOXML walk respectively), so they are
-    // exercised by the supported-exts loop above; "doc" (legacy binary
-    // Word) and "rtf" remain unsupported.
-    for evil in ["exe", "", "pdf.exe", "../pdf", "rtf", "doc"] {
+    // Types `doc_convert` cannot read are still attachable.
+    for ext in ["zip", "doc", "rtf", "exe", "7z"] {
+        assert_eq!(normalise_attachment_ext(ext).expect("well-formed ext"), ext);
+    }
+    // Rejected: anything that would not be a single plain extension on disk.
+    for evil in [
+        "",
+        ".",
+        "..pdf",
+        "pdf.exe",
+        "../pdf",
+        "a/b",
+        "a b",
+        "abcdefghijklmnopq",
+    ] {
         assert!(
             matches!(
                 normalise_attachment_ext(evil),
@@ -110,6 +119,67 @@ fn normalise_attachment_ext_accepts_supported_rejects_others() {
             "ext {evil:?} must be rejected"
         );
     }
+}
+
+#[test]
+fn only_convertible_types_open_in_the_default_app() {
+    for ext in ["pdf", "docx", "png", "gif", "webp"] {
+        assert!(opens_in_default_app(ext), "{ext} should open");
+    }
+    for ext in ["exe", "bat", "lnk", "zip", "bin"] {
+        assert!(!opens_in_default_app(ext), "{ext} must only be revealed");
+    }
+}
+
+#[test]
+fn register_attachment_stores_bytes_once_and_serves_them_to_the_notes_node() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path();
+    let meeting_id = MeetingId::new();
+    MeetingFolder::create(root, meeting_id).expect("folder");
+    let bytes = b"PK\x03\x04 archive".to_vec();
+
+    let first = register_attachment(root, meeting_id, &bytes, ".ZIP", "a.ZIP".to_string())
+        .expect("first add");
+    let second = register_attachment(root, meeting_id, &bytes, "zip", "b.zip".to_string())
+        .expect("second add");
+
+    assert_eq!(first.ext, "zip");
+    assert_eq!(first.byte_len, bytes.len() as u64);
+    assert!(matches!(first.conversion, ConversionState::Pending));
+    assert_eq!(
+        persistence::read_manifest(root, meeting_id).expect("manifest"),
+        vec![first.clone(), second.clone()],
+    );
+
+    // One content-addressed original on disk, whatever the number of rows.
+    let originals: Vec<_> =
+        std::fs::read_dir(MeetingFolder::open(root, meeting_id).attachments_dir())
+            .expect("read attachments dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".zip"))
+            .collect();
+    assert_eq!(originals, vec![format!("{}.zip", first.hash)]);
+
+    // The `<hash>.<ext>` ref the notes node carries resolves to the bytes.
+    let path = format!("/{}%2F{}.{}", meeting_id.0, second.hash, second.ext);
+    let served = crate::resolve_attachment_asset(root, &path).expect("resolve");
+    assert_eq!(served.bytes, bytes);
+}
+
+#[test]
+fn register_attachment_rejects_a_malformed_extension_without_writing() {
+    let tempdir = TempDir::new().expect("tempdir");
+    let root = tempdir.path();
+    let meeting_id = MeetingId::new();
+    MeetingFolder::create(root, meeting_id).expect("folder");
+
+    let err = register_attachment(root, meeting_id, b"x", "../exe", "x".to_string())
+        .expect_err("malformed ext");
+    assert!(matches!(err, AppError::InvalidInput { .. }));
+    assert!(persistence::read_manifest(root, meeting_id)
+        .expect("manifest")
+        .is_empty());
 }
 
 #[test]

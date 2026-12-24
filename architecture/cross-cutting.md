@@ -2294,16 +2294,19 @@ synchronous `std::fs` on `spawn_blocking`, matching `chat.rs` and `assets.rs`.
 
 ### Opening an attachment original (host hand-off)
 
-"Open" hands an attachment original to the HOST OS default application — the
-user's PDF reader / Word / Excel / image viewer — NOT a webview navigation or a
-custom-URI render. The `open_attachment` command (`ipc-bridge`) resolves the
+"Open" hands an attachment original to the HOST OS — NOT a webview navigation or
+a custom-URI render. The `open_attachment` command (`ipc-bridge`) resolves the
 stored original's on-disk path via `persistence::attachment_original_path` (which
 applies the path-traversal guard) and passes it to `tauri-plugin-opener`'s Rust
-API (`app.opener().open_path`). The open happens server-side, so no filesystem
-path crosses the IPC boundary and no opener capability scope is needed (the
-capability system gates only JS-invoked commands, not the Rust manager API). The
-originals are real files (content-addressed `attachments/<hash>.<ext>`), so no
-temp file is written.
+API. Any file type can be attached, so what happens depends on the extension: a
+type in `doc_convert::supported_exts()` opens in the default application
+(`app.opener().open_path`: PDF reader / Word / Excel / image viewer); anything
+else is only revealed in its folder (`reveal_item_in_dir`), so a click inside the
+app never launches an executable or script. This happens server-side, so no
+filesystem path crosses the IPC boundary and no opener capability scope is needed
+(the capability system gates only JS-invoked commands, not the Rust manager
+API). The originals are real files (content-addressed
+`attachments/<hash>.<ext>`), so no temp file is written.
 
 "Open" is a host hand-off, not a webview fetch, so it uses no custom URI scheme.
 Inline **display** of an attachment inside the notes editor (the `AttachmentRef`
@@ -2399,7 +2402,7 @@ hiding a `Mutex`-guarded `&mut` resource.
 **The VLM handles only inputs with no pure-Rust text path.** Every digital
 document (`txt`/`md`/`xlsx`/`ods`/`html`/`eml`/`pdf`/`pptx`/`docx`) extracts via
 its pure-Rust converter; the VLM is consulted only for direct image attachments
-(`png`/`jpg`/`jpeg`/`tiff`). Rationale: digital text extracts instantly and
+(`png`/`jpg`/`jpeg`/`tiff`/`gif`/`webp`). Rationale: digital text extracts instantly and
 losslessly, whereas a ~4–14 s/page GPU pass buys nothing for text-bearing
 documents and can *introduce* OCR errors; it would also contend with
 summarise/ASR on the shared GPU. The single bounded conversion worker serialises

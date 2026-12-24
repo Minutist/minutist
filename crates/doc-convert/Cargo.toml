@@ -27,7 +27,7 @@ quick-xml     = { workspace = true }          # PPTX OOXML walk (ppt/slides/*.xm
 zip           = { workspace = true }          # PPTX / XLSX / ODS zip container + bomb guard
 
 # Image-attachment VLM OCR (third-party only — keeps doc-convert a common-only
-# leaf; no workspace-component edge). `image` decodes a png/jpg/jpeg/tiff
+# leaf; no workspace-component edge). `image` decodes a png/jpg/jpeg/tiff/gif/webp
 # attachment and re-encodes it to PNG, the format the injected `DocVlm` expects.
 image = { workspace = true }
 

@@ -1026,12 +1026,18 @@ the `@tiptap/extension-table` family + `tiptap-markdown`
   dropped or pasted into the editor — any type — is registered as a normal
   meeting attachment (manifest row → attachments pane → doc-convert markdown
   fed to the summariser), leaving an inline `AttachmentRef` atom node in the
-  notes body (transcript-segment drop takes precedence). The node carries a
-  **portable** ref (attachment id + on-disk filename + metadata) — never a
-  URL — resolved to a display URL at render time via
+  notes body (transcript-segment drop takes precedence). A type doc-convert
+  cannot read is stored and referenced all the same, with its conversion
+  `Failed`; a name with no usable extension is stored as `.bin`. The node
+  carries a **portable** ref (attachment id + on-disk filename + metadata) —
+  never a URL — resolved to a display URL at render time via
   `convertFileSrc(<meetingId>/<filename>, "attachment")`. Images render as a
-  thumbnail (click → lightbox); other types as a file card (click → OS
-  default app). The older `NoteImage` node is unchanged and coexists.
+  thumbnail (click → lightbox); other types as a file card (click →
+  `open_attachment`, which launches the OS default app for convertible types
+  and only reveals anything else in its folder). Attachments do not sync, so
+  on a device without the bytes a thumbnail becomes a "Not available on this
+  device" card. A failed attach or open is reported under the notes. The
+  `NoteImage` node renders images already stored as note-assets and coexists.
 - **Margin marginalia (`anchor-marginalia.ts`).** A **presentation-only**
   decoration (no node attributes, no transactions) rendering each anchored
   paragraph's timestamp in the sheet's left gutter as the **local

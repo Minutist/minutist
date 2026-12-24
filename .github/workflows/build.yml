@@ -319,7 +319,9 @@ jobs:
             !target/release/bundle/deb/**
             !target/release/bundle/rpm/**
 
-  # Free-tier build: --no-default-features omits mcp-server/rmcp.
+  # Free-tier build: --no-default-features omits the account/sync tier.  The
+  # local MCP server is free/always-on (issue 0044, D15), so it is in every
+  # artifact.
   # Linux-only at this stage to contain runner costs (the connected matrix
   # already builds all 3 platforms; the free variant exercises the feature
   # flag but does not need a per-platform signing matrix for validation).
@@ -430,16 +432,17 @@ jobs:
           projectPath: src-tauri
           args: --verbose -- --no-default-features --features vulkan
 
-      # Verify the MCP pane token-reveal label is absent from the dist that
+      # Verify the Sync pane string is absent from the dist that
       # tauri-action actually bundled (runs after tauri-action, not before).
-      - name: Verify free bundle excludes MCP pane
+      # The MCP pane is NOT gated (issue 0044, D15) and is expected present.
+      - name: Verify free bundle excludes Sync pane
         shell: bash
         run: |
-          if grep -r "Enable MCP server" ui/dist/; then
-            echo "ERROR: MCP pane string found in free bundle"
+          if grep -r "Sync this meeting now" ui/dist/; then
+            echo "ERROR: Sync pane string found in free bundle"
             exit 1
           fi
-          echo "PASS: MCP pane absent from free bundle"
+          echo "PASS: Sync pane absent from free bundle"
 
       - name: Upload free bundles
         uses: actions/upload-artifact@v4

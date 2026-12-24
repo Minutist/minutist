@@ -7,13 +7,14 @@
 //!
 //! # The `connected` feature — free vs paid artifact split
 //!
-//! `mcp-server`, `tunnel-client`, `sync`, `election`, and `account-directory`
-//! are all optional dependency edges gated behind the single Cargo feature
-//! `connected`. Building without it produces the free, fully local artifact
-//! (no MCP server, no sync/account code compiled in at all — verified by
-//! `cargo build -p minutist --no-default-features`); building with it adds
-//! the paid connected tier (account sign-in and cross-device sync). The
-//! feature gate is checked at compile time throughout this crate
+//! `tunnel-client`, `sync`, `election`, and `account-directory` are optional
+//! dependency edges gated behind the single Cargo feature `connected`. The
+//! local MCP server is NOT part of that tier (issue 0044, D15): `mcp-server`
+//! compiles unconditionally in both artifacts. Building without `connected`
+//! produces the free, fully local artifact (no sync/account code compiled in
+//! at all — verified by `cargo build -p minutist --no-default-features`);
+//! building with it adds the paid connected tier (account sign-in and
+//! cross-device sync). The feature gate is checked at compile time throughout this crate
 //! (`#[cfg(feature = "connected")]` on `sync.rs` / `account.rs` and the code
 //! paths that construct their state), so the split is enforced by the
 //! compiler, not by a runtime flag alone. In the free build,
@@ -63,7 +64,8 @@
 //!
 //! # MCP server lifecycle
 //!
-//! Gated on the `mcp_enabled` setting (off by default) and started/stopped by
+//! Gated on the `mcp_enabled` setting (off by default) and compiled in every
+//! build variant, started/stopped by
 //! `do_start_mcp_server`, which loads the summariser, spawns the inter-agent
 //! driver with a shutdown watch channel, builds the MCP tool registry and a
 //! bearer token (generated on first enable, persisted with owner-only
@@ -370,7 +372,6 @@ fn resolve_silero_model(app: &tauri::AppHandle) {
 /// `src-tauri/Cargo.toml`; adding it is deferred to a dedicated Windows-platform
 /// hardening commit. The loopback bind + bearer + Host/Origin checks are the
 /// primary controls regardless. The token is NEVER logged.
-#[cfg(feature = "connected")]
 fn resolve_mcp_token(app_data_dir: &std::path::Path) -> String {
     let token_path = app_data_dir.join("mcp_token");
 
@@ -408,7 +409,6 @@ fn resolve_mcp_token(app_data_dir: &std::path::Path) -> String {
 ///
 /// Shared by the MCP bearer token (`mcp_token`) and the connected-tier device
 /// credential (`tunnel_device.json`, S5b) so both get the same 0600 discipline.
-#[cfg(feature = "connected")]
 pub(crate) fn write_secret_file(path: &std::path::Path, token: &str) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -438,7 +438,6 @@ pub(crate) fn write_secret_file(path: &std::path::Path, token: &str) -> std::io:
 
 /// The live per-instance handles for the running MCP server accept loop.
 /// Stored inside [`McpShutdownState`].
-#[cfg(feature = "connected")]
 struct McpInstanceHandles {
     /// Fires the shutdown signal to the accept loop.
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -446,7 +445,7 @@ struct McpInstanceHandles {
     done_rx: tokio::sync::oneshot::Receiver<()>,
 }
 
-/// Live handles to the running MCP server instance (connected build only).
+/// Live handles to the running MCP server instance.
 ///
 /// Held in Tauri's managed state so the settings watcher (which holds an
 /// `Arc<McpShutdownState>` clone) can stop the server on `mcp_enabled → false`
@@ -456,12 +455,10 @@ struct McpInstanceHandles {
 /// Storing the completion receiver alongside the shutdown sender lets the
 /// watcher await the accept-loop exit before re-enabling, preventing a rapid
 /// off→on toggle from racing the port release.
-#[cfg(feature = "connected")]
 struct McpShutdownState(std::sync::Mutex<Option<McpInstanceHandles>>);
 
 /// Parameters passed to [`do_start_mcp_server`] to keep the signature
 /// manageable (all values are needed both at boot and on re-enable).
-#[cfg(feature = "connected")]
 struct McpStartParams {
     orchestrator: Arc<orchestrator::Orchestrator>,
     index: Arc<ipc_bridge::MeetingIndex>,
@@ -494,7 +491,6 @@ struct McpStartParams {
 ///
 /// This function is `async` and must be awaited inside the watcher task (not
 /// spawned independently) so the watcher serialises stop→start sequentially.
-#[cfg(feature = "connected")]
 async fn do_start_mcp_server(params: McpStartParams) {
     let settings_now = params.settings.current();
     let allow_writes = settings_now.mcp_write_tools;
@@ -1087,10 +1083,9 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
             // attachment-conversion VLM — is constructed earlier, before the
             // conversion worker that carries the `GemmaVlm` backed by it.)
 
-            // The MCP server info slot (URL + token). In the connected build this
-            // is filled once the MCP server binds; in the free build it is
-            // permanently None (get_mcp_server_info returns None, the MCP pane is
-            // absent from the UI bundle).
+            // The MCP server info slot (URL + token). Filled once the MCP
+            // server binds; stays None while it is disabled or not yet bound,
+            // which is what `get_mcp_server_info` reports.
             let mcp_info: Arc<std::sync::Mutex<Option<ipc_bridge::McpServerInfo>>> =
                 Arc::new(std::sync::Mutex::new(None));
 
@@ -1244,9 +1239,8 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
 
             // --- Phase 10: the MCP server + the inter-agent bridge ------------
             //
-            // Compiled only in the `connected` build (the free build elides the
-            // entire block — no mcp-server crate, no rmcp, no listening socket).
-            // `settings.mcp_enabled` (off by default) gates the listener at
+            // Compiled in every build variant (the MCP server is free /
+            // always-on, issue 0044). `settings.mcp_enabled` (off by default) gates the listener at
             // startup; toggling it at runtime starts or stops the server live
             // (the settings watcher task below drives that). Changing the port
             // or write-tools setting is still restart-required (the running
@@ -1258,7 +1252,6 @@ fn run(_log_guard: tracing_appender::non_blocking::WorkerGuard) {
             // start (bind error or summariser failure) be retried by the user
             // toggling the setting off then on again: desired=true +
             // achieved=false (None) lets `do_start_mcp_server` fire again.
-            #[cfg(feature = "connected")]
             {
                 // Per-instance handles held in managed state so the settings
                 // watcher (which holds an Arc clone) can stop the server

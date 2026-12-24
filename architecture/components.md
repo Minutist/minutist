@@ -48,18 +48,19 @@ appears in:
 | `app-main` (bin) | 1 | `common`, `orchestrator`, `ipc-bridge`, `model-registry`, `settings`, `agent-tools`, `mcp-server`†, `tunnel-client`‡, `sync`§, `election`※, `account-directory`Δ |
 | `headless` (bin) | WS4-B | `common`, `persistence`, `notes-crdt`, `sync`, `tunnel-client`⊕ ‖, `account-directory` |
 
-† `mcp-server` is an **optional** edge of `app-main`, gated by the `connected`
-Cargo feature (default ON). The free artifact is built with
-`--no-default-features` and omits `mcp-server` and its transitive rmcp stack.
+† `mcp-server` is an UNCONDITIONAL edge of `app-main`: the local MCP server is
+free/always-on (issue 0044, D15), so it compiles in both artifacts — the free
+artifact built with `--no-default-features` includes it and its rmcp stack.
 See `cross-cutting.md` — "Build variants".
 
 ‡ See the `tunnel-client` component section for its dependency shape and
 `connected`-feature gating.
 
-§ `sync` is an **optional** edge of `app-main`, gated by the same `connected`
-Cargo feature as `mcp-server` / `tunnel-client` (part of the connected-tier
-surface — the free build does not sync). See the `sync` section below for its
-dependency shape and protocols, and `cross-cutting.md` — "Build variants".
+§ `sync` is an **optional** edge of `app-main`, gated by the `connected`
+Cargo feature (part of the connected-tier account/sync surface — the free build
+does not sync; `mcp-server` is no longer gated by it, see †). See the `sync`
+section below for its dependency shape and protocols, and
+`cross-cutting.md` — "Build variants".
 Account-mediated peer discovery (the `AccountEndpointSource` trait seam) is
 documented in `crates/sync/src/lib.rs` and the `sync` section below, not
 here — it adds no new dependency-table edge. `SyncControl::set_enabled(bool)`
@@ -892,13 +893,15 @@ enable/disable but requiring a restart for port/write-tool changes), and
 the bindings-generation harness.
 
 **Dependency shape:** the feature-gated `connected` Cargo feature is the
-free-vs-paid artifact split — `mcp-server`, `tunnel-client`, `sync`,
-`election`, and `account-directory` are all optional edges behind this
+free-vs-paid artifact split for the account/sync tier — `tunnel-client`,
+`sync`, `election`, and `account-directory` are optional edges behind this
 single feature, enforced at compile time
 (`cargo build -p minutist --no-default-features` produces the free
-artifact with none of that code compiled in). The free build injects
-`ipc_bridge::disabled_account()` into `IpcState.connected.account` so
-`ipc-bridge`'s surface is identical either way.
+artifact with none of that code compiled in). `mcp-server` is NOT part of
+that tier (issue 0044, D15): it is an unconditional edge, compiled in both
+artifacts. The free build injects `ipc_bridge::disabled_account()` into
+`IpcState.connected.account` and `ipc_bridge::disabled_sync()` into
+`IpcState.connected.sync` so `ipc-bridge`'s surface is identical either way.
 
 See `src-tauri/src/main.rs` for implementation detail.
 
@@ -930,7 +933,9 @@ and in the `sync-ffi` API surface — see "Device pairing" under `sync` above �
 but neither the hub nor the desktop expose them any more); `status` prints
 the hub's state (including sign-in status) as JSON from a pure filesystem
 read with no engine bind, so an automated harness uses it as a read-only
-convergence oracle.
+convergence oracle; `logout` removes the stored device credential so the next
+daemon start discovers no peers — local only, like the desktop sign-out
+(meetings, the device identity key, and the account content key are kept).
 
 Convergence behaviour, tracing, configuration, and packaging are documented
 in `cross-cutting.md` — "Headless server daemon". See

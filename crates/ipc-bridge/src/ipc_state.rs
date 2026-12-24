@@ -20,10 +20,10 @@ use settings::SettingsHandle;
 use summariser::LlamaSummariser;
 use tokio::sync::{broadcast, mpsc, OnceCell};
 
+use crate::account::AccountControl;
 use crate::attachments::ConvertJob;
 use crate::chat_runtime::ChatHandles;
 use crate::live_agent::LiveCopilotHandle;
-use crate::account::AccountControl;
 use crate::sync::SyncControl;
 
 /// Adapts `orchestrator::Orchestrator` to `agent_tools::RecordingControl`.
@@ -129,10 +129,11 @@ pub struct ChatRuntimeState {
 
 /// The connected-tier (WS4-A / WS4-B) control surfaces: account sign-in, notes
 /// sync, and the live MCP endpoint. Grouped together because all three are
-/// injected as one unit by `app-main` — a free build gets the disabled
-/// implementations for `account`/`sync` and a permanently-`None` `mcp_info`;
-/// a connected build wires all three to the real account/sync/MCP-server
-/// state.
+/// injected as one unit by `app-main`. The account/sync surfaces get the
+/// disabled implementations in a free build; the MCP endpoint is NOT part of
+/// that tier (issue 0044, D15): `mcp_info` is filled in every build variant
+/// once the local MCP server binds, and stays `None` while it is disabled or
+/// not yet listening.
 pub struct ConnectedState {
     /// The connected-tier account sign-in control surface (WS4-A S5b).
     /// `app-main` injects a `connected`-gated implementation (holding the
@@ -361,7 +362,10 @@ impl IpcState {
     /// automatic sweep leaves nothing behind that a manual "Delete forever"
     /// would have cleaned up. Called by `app-main` once at startup and on a
     /// periodic timer for the life of the run.
-    pub async fn run_trash_sweep(&self, ttl_days: i64) -> AppResult<Vec<minutist_common::MeetingId>> {
+    pub async fn run_trash_sweep(
+        &self,
+        ttl_days: i64,
+    ) -> AppResult<Vec<minutist_common::MeetingId>> {
         let app_data_root = self
             .index_db_path
             .parent()

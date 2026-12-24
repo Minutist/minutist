@@ -78,7 +78,7 @@ export function McpSettingsPane() {
 
       <label
         className="settings-drawer__toggle"
-        title="Run a local Model Context Protocol server so external agents (e.g. Claude Desktop, via the bridge) can read this app's meetings. Loopback-only and bearer-token protected. Off by default."
+        title="Run a local Model Context Protocol server so external agents (e.g. Claude Code) can read this app's meetings. Loopback-only and bearer-token protected. Off by default."
       >
         <input
           type="checkbox"

@@ -30,6 +30,12 @@
 //!   this hub for the account's content key (see `confirm` below); on success
 //!   it prints a hint to run `confirm` if this device is joining an account
 //!   that already has others on it.
+//! - `logout` — sign this hub out: remove the stored device credential
+//!   (`{data-dir}/tunnel_device.json`) so the next daemon start discovers no
+//!   peers, mirroring the desktop's Settings → Sync sign-out. Local only, like
+//!   the desktop path: no account-service call. Meetings, the device identity
+//!   key, and the account content key are all kept — only the credential goes.
+//!   Idempotent: removing a credential that is already absent succeeds.
 //! - `confirm [peer]` / `refuse <peer>` — decide whether a device the account
 //!   directory lists is one the operator actually owns, before it may hold or
 //!   be sent the account's shared content key
@@ -298,7 +304,10 @@ impl std::fmt::Debug for Cli {
         f.debug_struct("Cli")
             .field("data_dir", &self.data_dir)
             .field("relay_url", &self.relay_url)
-            .field("relay_token", &self.relay_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "relay_token",
+                &self.relay_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("relay_api_url", &self.relay_api_url)
             .field("command", &self.command)
             .finish()
@@ -311,6 +320,11 @@ enum Command {
     /// prints a URL to open in any browser, polls until approved, and
     /// persists the issued credential to `{data-dir}/tunnel_device.json`.
     Login,
+    /// Sign this hub out: remove the stored device credential so the next
+    /// daemon start discovers no peers. Local only (no account-service call);
+    /// meetings, the device identity key, and the account content key are
+    /// kept. Idempotent.
+    Logout,
     /// Print the hub's state as JSON (endpoint id, sign-in status, held
     /// meetings + a content digest of each). A read-only oracle for tests.
     Status,
@@ -346,6 +360,7 @@ async fn main() -> AppResult<()> {
     match cli.command {
         None => run_daemon(&data_dir, cli.relay_url, cli.relay_token, cli.relay_api_url).await,
         Some(Command::Login) => login(&data_dir, &cli.relay_api_url).await,
+        Some(Command::Logout) => logout(&data_dir),
         Some(Command::Status) => print_status(&data_dir, cli.relay_url),
         Some(Command::CreateMeeting { title }) => create_meeting(&data_dir, &title),
         Some(Command::Confirm { peer }) => confirm(&data_dir, &cli.relay_api_url, peer).await,
@@ -374,8 +389,7 @@ async fn run_daemon(
         "minutist-hub starting"
     );
 
-    let (engine, account_args) =
-        start_engine(data_dir, relay_url, relay_token, api_url).await?;
+    let (engine, account_args) = start_engine(data_dir, relay_url, relay_token, api_url).await?;
     // Shared with the account-refresh loop's `SyncEngineRefreshSink`, which needs an
     // owned `Arc<SyncEngine>`. Sole ownership is reclaimed below for the consuming
     // `SyncEngine::shutdown(self)` once `serve_until_shutdown` returns and drops the
@@ -448,8 +462,8 @@ async fn run_daemon(
 /// approves, is declined, or the code expires. On success, persists the
 /// credential and exits 0; the next `run_daemon` picks it up.
 async fn login(data_dir: &Path, api_url: &str) -> AppResult<()> {
-    let client = tunnel_client::DeviceCodeClient::new(api_url.to_string())
-        .map_err(map_pairing_err)?;
+    let client =
+        tunnel_client::DeviceCodeClient::new(api_url.to_string()).map_err(map_pairing_err)?;
     let start = client
         .start(Some("Minutist hub"))
         .await
@@ -459,7 +473,10 @@ async fn login(data_dir: &Path, api_url: &str) -> AppResult<()> {
     if start.verification_uri_complete.is_none() {
         println!("Then enter this code: {}", start.user_code);
     }
-    println!("This code expires in {} minute(s).", start.expires_in.div_ceil(60));
+    println!(
+        "This code expires in {} minute(s).",
+        start.expires_in.div_ceil(60)
+    );
 
     // Enforced client-side too, not just left to the server's own
     // `expired_token` response: a CLI run unattended (a provisioning script,
@@ -511,6 +528,34 @@ async fn login(data_dir: &Path, api_url: &str) -> AppResult<()> {
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+/// Sign this hub out: remove the stored device credential, mirroring the
+/// desktop's `ipc_bridge::account::sign_out` (which forgets the local
+/// credential without any network call). Local only: no account-service
+/// request is made, so this device's endpoint row and any confirmed-peer state
+/// other devices hold for it are not revoked server-side (same as the desktop
+/// path, issue 0071). Meetings, the device identity key, and the account
+/// content key are untouched — only `tunnel_device.json` goes. The next
+/// daemon start then discovers no peers. Idempotent: an absent credential file
+/// is not an error.
+fn logout(data_dir: &Path) -> AppResult<()> {
+    let cred_path = data_dir.join(CREDENTIAL_FILE);
+    match std::fs::remove_file(&cred_path) {
+        Ok(()) => println!(
+            "Signed out: removed {}. The next daemon start discovers no peers.",
+            cred_path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("Not signed in: no credential file to remove.");
+        }
+        Err(e) => {
+            return Err(AppError::Io {
+                context: format!("removing {CREDENTIAL_FILE}: {e}"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Map a `tunnel-client` pairing error to the CLI's error type. Mirrors
@@ -572,7 +617,10 @@ fn map_account_err(e: tunnel_client::AccountDirectoryError) -> AppError {
 /// directory lists (self filtered out) — the two inputs `confirm`/`refuse`
 /// share. Requires a stored credential (from `login`); does not bind the sync
 /// engine, only the identity file read and one `GET /v1/account/devices`.
-async fn account_peer_ids(data_dir: &Path, api_url: &str) -> AppResult<(iroh::EndpointId, Vec<String>)> {
+async fn account_peer_ids(
+    data_dir: &Path,
+    api_url: &str,
+) -> AppResult<(iroh::EndpointId, Vec<String>)> {
     let Some(cred) = StoredCredential::load(data_dir) else {
         return Err(AppError::InvalidInput {
             context: "not signed in; run `minutist-hub login` first".to_string(),
@@ -1409,7 +1457,8 @@ mod tests {
             "account_id": "acct_12345",
             "device_id": "dev_67890"
         });
-        std::fs::write(&cred_path, serde_json::to_string(&json).expect("serialize")).expect("write");
+        std::fs::write(&cred_path, serde_json::to_string(&json).expect("serialize"))
+            .expect("write");
 
         let result = StoredCredential::load(base.path()).expect("load credential");
         assert_eq!(result.device_credential, "mdc_test_credential");
@@ -1426,7 +1475,8 @@ mod tests {
             "account_id": "acct_12345",
             "device_id": "dev_67890"
         });
-        std::fs::write(&cred_path, serde_json::to_string(&json).expect("serialize")).expect("write");
+        std::fs::write(&cred_path, serde_json::to_string(&json).expect("serialize"))
+            .expect("write");
 
         let result = StoredCredential::load(base.path());
         assert_eq!(result, None, "empty device_credential returns None");
@@ -1467,6 +1517,63 @@ mod tests {
     }
 
     #[test]
+    fn logout_removes_only_the_credential() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let dir = base.path();
+
+        // What `login` writes: the device credential.
+        StoredCredential {
+            device_credential: "mdc_dev.secret".to_string(),
+            account_id: "acct-1".to_string(),
+            device_id: "dev-1".to_string(),
+        }
+        .store(dir)
+        .expect("store");
+        // What must survive a logout: the device identity key, the account
+        // content key, and a held meeting.
+        let identity = DeviceIdentity::load_or_generate(dir).expect("generate identity");
+        ContentKey::load_or_mint(dir).expect("mint a content key");
+        let meeting = MeetingId(uuid::Uuid::new_v4());
+        notes_crdt::MeetingFolder::ensure(dir, meeting).expect("ensure folder");
+
+        logout(dir).expect("logout");
+
+        assert!(
+            StoredCredential::load(dir).is_none(),
+            "logout must remove the stored credential"
+        );
+        assert!(
+            !dir.join(CREDENTIAL_FILE).exists(),
+            "the credential file itself must be gone"
+        );
+        assert!(
+            DeviceIdentity::key_path(dir).exists(),
+            "logout must keep the device identity key"
+        );
+        assert_eq!(
+            DeviceIdentity::load_or_generate(dir)
+                .expect("reload identity")
+                .endpoint_id(),
+            identity.endpoint_id(),
+            "the reloaded identity must be the same key"
+        );
+        assert!(
+            ContentKey::load(dir).expect("load content key").is_some(),
+            "logout must keep the account content key"
+        );
+        assert!(
+            notes_crdt::folder::list_meeting_ids(dir).contains(&meeting),
+            "logout must keep meetings"
+        );
+    }
+
+    #[test]
+    fn logout_is_idempotent_when_not_signed_in() {
+        let base = tempfile::tempdir().expect("tempdir");
+        logout(base.path()).expect("logout with no credential must succeed");
+    }
+
+    #[test]
     #[cfg(unix)]
     fn stored_credential_store_tightens_a_pre_existing_looser_mode() {
         use std::os::unix::fs::PermissionsExt;
@@ -1482,9 +1589,14 @@ mod tests {
             account_id: "acct-1".to_string(),
             device_id: "dev-1".to_string(),
         };
-        cred.store(base.path()).expect("store over the looser-mode file");
+        cred.store(base.path())
+            .expect("store over the looser-mode file");
 
-        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(
             mode, 0o600,
             "the atomic rename must replace a pre-existing looser-mode file with a 0600 one"
@@ -1536,8 +1648,8 @@ mod tests {
     #[test]
     fn status_reports_not_enrolled_when_no_content_key_exists() {
         let base = tempfile::tempdir().expect("tempdir");
-        let status = build_status(base.path(), "wss://relay.example".to_string())
-            .expect("build status");
+        let status =
+            build_status(base.path(), "wss://relay.example".to_string()).expect("build status");
         assert!(!status.enrolled, "a fresh root holds no content key");
     }
 
@@ -1545,8 +1657,11 @@ mod tests {
     fn status_reports_enrolled_once_a_content_key_is_present() {
         let base = tempfile::tempdir().expect("tempdir");
         ContentKey::load_or_mint(base.path()).expect("mint a content key");
-        let status = build_status(base.path(), "wss://relay.example".to_string())
-            .expect("build status");
-        assert!(status.enrolled, "a present content key must report enrolled");
+        let status =
+            build_status(base.path(), "wss://relay.example".to_string()).expect("build status");
+        assert!(
+            status.enrolled,
+            "a present content key must report enrolled"
+        );
     }
 }

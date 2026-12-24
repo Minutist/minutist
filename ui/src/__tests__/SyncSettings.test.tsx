@@ -8,7 +8,8 @@
  * stores' own event-handler tests live in their own `describe` blocks below.
  * The "absent in the free build / no pane" property is verified by the
  * free-build grep in CI (VITE_CONNECTED is baked at transform time, so it
- * cannot be toggled from vitest — same as the MCP pane).
+ * cannot be toggled from vitest). The MCP pane is no longer gated
+ * (issue 0044, D15); the Sync pane stays gated.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, act, waitFor } from "@testing-library/react";

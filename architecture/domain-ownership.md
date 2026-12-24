@@ -153,15 +153,17 @@ stay leaf-shaped.
 `mcp-server`: it is transport/IPC-adjacent connective tissue (the app-side
 account client — device-code pairing plus the account-directory HTTP client;
 it stopped being a relay tunnel 2026-08-24, see issue 0044), it shares the
-`connected`-feature gating with `mcp-server`, and `app-main` (systems-engineer)
+`connected`-feature gating with the account/sync tier (`mcp-server` itself is
+no longer gated — issue 0044, D15), and `app-main` (systems-engineer)
 is the assembler that injects its config and wires it behind the feature in
 S5. It owns no domain logic of another crate, so it stays a near-leaf under
 one role.
 
 `sync` (WS4-B) is systems-engineer for the same reason: it is transport
 connective tissue (the device-to-device iroh sync engine), it shares the
-`connected`-feature gating with `mcp-server` / `tunnel-client`, and `app-main`
-(systems-engineer) is the assembler that injects its config and wires it behind
+`connected`-feature gating with `tunnel-client` (`mcp-server` is ungated,
+issue 0044, D15), and `app-main` (systems-engineer) is the assembler that
+injects its config and wires it behind
 the feature in S5. It depends only on `common` (shared types) and `notes-crdt`
 (the `NotesStore` it reads/merges + `MeetingFolder::ensure` for inbound folders)
 — it owns no domain logic of another crate, so it stays a near-leaf under one
@@ -194,7 +196,10 @@ than generating (and persisting) one just to fill the field, so pointing it at
 an unused root cannot silently mint device state. `login` never touches it
 either — a device-code sign-in identifies the device to the account service
 independently of the local iroh identity, which is minted only when the sync
-engine actually binds (the next `run_daemon`).
+engine actually binds (the next `run_daemon`). `logout` removes only the
+stored device credential (`tunnel_device.json`), mirroring the desktop's
+sign-out: meetings, the device identity key, and the account content key are
+kept, and no account-service call is made.
 
 ### `frontend-engineer`
 Owns everything under `ui/src/`. Knowledge expected: React 19, Tiptap +

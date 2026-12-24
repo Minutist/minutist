@@ -29,12 +29,13 @@ metal = ["ipc-bridge/metal"]
 rocm = ["ipc-bridge/rocm"]
 cuda = ["ipc-bridge/cuda"]
 
-# Connected tier (Phase 10): in-process MCP server, bearer-token generation.
-# ON by default so `cargo build` / `cargo run` retain current behaviour.
-# The free artifact is built with --no-default-features (plus an explicit GPU
-# feature when needed, e.g. --no-default-features --features vulkan).
-# See architecture/cross-cutting.md "Build variants".
-connected = ["dep:mcp-server", "dep:tunnel-client", "dep:sync", "dep:election", "dep:account-directory", "dep:async-trait", "dep:rand", "dep:hex"]
+# Connected tier (account sign-in + cross-device sync). ON by default so
+# `cargo build` / `cargo run` retain current behaviour. The local MCP server
+# is NOT part of this tier (issue 0044, D15): it compiles unconditionally in
+# both artifacts. The free artifact is built with --no-default-features
+# (plus an explicit GPU feature when needed, e.g. --no-default-features
+# --features vulkan). See architecture/cross-cutting.md "Build variants".
+connected = ["dep:tunnel-client", "dep:sync", "dep:election", "dep:account-directory", "dep:async-trait"]
 default = ["connected"]
 
 [build-dependencies]
@@ -46,7 +47,7 @@ ipc-bridge = { path = "../crates/ipc-bridge" }
 orchestrator = { path = "../crates/orchestrator" }
 model-registry = { path = "../crates/model-registry" }
 agent-tools = { path = "../crates/agent-tools" }
-mcp-server = { path = "../crates/mcp-server", optional = true }
+mcp-server = { path = "../crates/mcp-server" }
 # WS4-A S5b: the app-side relay tunnel (pairing + reconnect + lifecycle). Part
 # of the connected feature surface — the free build omits it (no relay).
 tunnel-client = { path = "../crates/tunnel-client", optional = true }
@@ -88,10 +89,11 @@ chrono = { workspace = true }
 # (account pairing + the periodic self-endpoint registration) instead of a
 # fixed per-client-type string.
 gethostname = { workspace = true }
-# Phase 10: high-entropy MCP bearer-token generation (256-bit, hex-encoded).
-# Optional: only compiled in the `connected` build.
-rand = { workspace = true, optional = true }
-hex = { workspace = true, optional = true }
+# High-entropy MCP bearer-token generation (256-bit, hex-encoded).
+# Unconditional: the MCP server (and its token) is free/always-on
+# (issue 0044, D15), so both artifacts need it.
+rand = { workspace = true }
+hex = { workspace = true }
 # WS4-A S5b: the ConnectedAccount impl of ipc_bridge::AccountControl is an
 # async-trait. Optional — only the connected build builds the account module.
 async-trait = { workspace = true, optional = true }

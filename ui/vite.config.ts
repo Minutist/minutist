@@ -2,16 +2,19 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
-// VITE_CONNECTED controls whether the MCP settings pane is included in the
-// bundle.  When unset (e.g. free-artifact builds pass VITE_CONNECTED= to vite),
-// the McpSettingsPane import is never reached and tree-shaking drops the pane
-// + mcp-settings/mcp-server-info state modules from the output bundle.
+// VITE_CONNECTED controls whether the Sync settings pane (account sign-in +
+// cross-device sync) is included in the bundle.  When unset (e.g.
+// free-artifact builds pass VITE_CONNECTED= to vite), the SyncSettingsPane
+// import is never reached and tree-shaking drops the pane + its
+// account-status/sync-status state modules from the output bundle.  The MCP
+// settings pane is NOT gated (issue 0044, D15): the local MCP server is
+// free/always-on, so it is in every bundle.
 //
 // The default is "1" (connected tier) so `npm run dev`, production builds, and
 // vitest all keep current behaviour without any explicit env-var.
 //
 // To verify the free-build strip: VITE_CONNECTED= npm run build followed by
-// grep -r "Enable MCP server" dist/ — the string must be absent.
+// grep -r "Sync this meeting now" dist/ — the string must be absent.
 const VITE_CONNECTED =
   process.env.VITE_CONNECTED !== undefined ? process.env.VITE_CONNECTED : "1";
 

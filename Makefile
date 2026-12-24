@@ -131,20 +131,21 @@ windows-build: ## Build the portable Windows CPU app (WSL -> Windows MSVC)
 windows-build-vulkan: ## Build the portable Windows Vulkan app (WSL -> Windows MSVC)
 	$(WIN_RUN) -Features vulkan -GitSha '$(GIT_SHA)'
 
-# --- Free-tier (no MCP server) local builds --------------------------------
-# The free artifact is --no-default-features + an explicit GPU backend.
-# VITE_CONNECTED must be unset so the Vite bundler drops the MCP settings
-# pane.  Set it explicitly to empty here to prevent shell inheritance of a
-# parent VITE_CONNECTED=1.
+# --- Free-tier (no account/sync) local builds ------------------------------
+# The free artifact is --no-default-features + an explicit GPU backend.  The
+# local MCP server is free/always-on (issue 0044, D15), so it is in every
+# artifact; VITE_CONNECTED must be unset so the Vite bundler drops the Sync
+# settings pane.  Set it explicitly to empty here to prevent shell
+# inheritance of a parent VITE_CONNECTED=1.
 #
 # Both targets build the frontend first (Node is not on Windows; keep the
 # same WSL-prebuilt-then-mirror pattern if you adapt these for Windows).
 
-build-free: ## Free-tier debug build (no MCP server, CPU only)
+build-free: ## Free-tier debug build (no account/sync, CPU only)
 	cd $(UI_DIR) && VITE_CONNECTED= npm run build
 	$(CARGO) build --no-default-features
 
-build-free-vulkan: ## Free-tier debug build (no MCP server, Vulkan GPU)
+build-free-vulkan: ## Free-tier debug build (no account/sync, Vulkan GPU)
 	cd $(UI_DIR) && VITE_CONNECTED= npm run build
 	$(CARGO) build --no-default-features --features vulkan
 

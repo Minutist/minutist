@@ -11,12 +11,13 @@
  * through those same seams.
  *
  * The lazy-wiring tests (describe "MCP pane lazy wiring") assert that the
- * drawer mounts McpSettingsPane via the Suspense/lazy path in the connected
- * build, and that the error boundary absorbs a render failure cleanly.
- * VITE_CONNECTED is baked to "1" by vite.config.ts at transform time, so
- * vi.stubEnv cannot change it after the module is loaded — the "gate hides
- * pane when not connected" case cannot be exercised in the vitest suite
- * (that property is verified by the free-build grep in CI instead).
+ * drawer mounts McpSettingsPane via the Suspense/lazy path in every build,
+ * and that the error boundary absorbs a render failure cleanly. The MCP pane
+ * is no longer gated on VITE_CONNECTED (issue 0044, D15); SyncSettingsPane
+ * stays gated, and VITE_CONNECTED is baked to "1" by vite.config.ts at
+ * transform time, so the Sync gate's false branch cannot be exercised in the
+ * vitest suite (that property is verified by the free-build grep in CI
+ * instead).
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
@@ -290,23 +291,22 @@ describe("SettingsDrawer", () => {
 describe("MCP pane lazy wiring", () => {
   beforeEach(() => seedStore());
 
-  // In the connected build (VITE_CONNECTED="1", baked at transform time),
-  // LazyMcpSettingsPane is non-null and rendered inside Suspense/McpPaneErrorBoundary.
-  // This test verifies that the Suspense resolves and the pane appears in the DOM,
-  // catching a broken lazy/gate wiring before it reaches users.
+  // The MCP pane is present in every build (issue 0044, D15 ungated it);
+  // LazyMcpSettingsPane is a plain lazy component rendered inside
+  // Suspense/McpPaneErrorBoundary. This test verifies that the Suspense
+  // resolves and the pane appears in the DOM, catching a broken lazy wiring
+  // before it reaches users.
   //
-  // The "gate hides pane when not connected" case is not exercised here:
-  // VITE_CONNECTED is statically replaced by vite.config.ts `define` at transform
-  // time, so vi.stubEnv has no effect after the module is loaded. That property
-  // is verified by the free-build grep in the build-free CI job instead.
-  it("renders the MCP pane via the lazy path in the connected build", async () => {
+  // (The MCP pane has no gate left to exercise: issue 0044, D15 removed the
+  // VITE_CONNECTED gating from it.)
+  it("renders the MCP pane via the lazy path", async () => {
     render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
     // The lazy chunk resolves asynchronously; findByText waits for it.
     await screen.findByText("Enable MCP server (loopback)");
   });
 
-  // The Sync pane (which also carries account sign-in) is gated the same way;
-  // verify it resolves via the lazy path in
+  // The Sync pane (which also carries account sign-in) stays gated on
+  // VITE_CONNECTED; verify it resolves via the lazy path in
   // the connected build. The free-build absence is verified by the CI grep.
   it("renders the Sync pane via the lazy path in the connected build", async () => {
     render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);

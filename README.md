@@ -39,6 +39,30 @@ See [`architecture/`](architecture/). The C4 model diagrams and docs there
 are authoritative for component boundaries, interfaces, and ownership.
 Read [`architecture/README.md`](architecture/README.md) first.
 
+## Connecting an external agent (MCP)
+
+Minutist can run a local Model Context Protocol (MCP) server on loopback so
+an external agent can read and (optionally) act on your meetings. It is off by
+default: open Settings, find the "Connections (MCP)" section, and turn on
+"Enable MCP server (loopback)". The pane then shows the live endpoint URL
+(for example `http://127.0.0.1:8765/mcp`) and the bearer token; use "Copy
+token" or "Copy command" to take them with you. The token is also stored in the
+`mcp_token` file in the app's data directory; delete it and restart to rotate.
+
+To add the server to Claude Code, run the command the pane shows, which is
+equivalent to:
+
+```bash
+claude mcp add --transport http minutist http://127.0.0.1:8765/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Claude Desktop cannot consume a loopback HTTP server like this one today: its
+Settings → Connectors expects a publicly reachable URL, and there is no
+desktop extension bridging to a local server at the moment. The write-tool
+exposure is a separate opt-in in the same pane; heavy or destructive
+operations are never exposed over MCP.
+
 ## Workspace layout
 
 ```

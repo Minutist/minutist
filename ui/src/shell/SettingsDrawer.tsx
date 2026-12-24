@@ -67,26 +67,15 @@ class McpPaneErrorBoundary extends Component<
   }
 }
 
-// McpSettingsPane is present only in the connected build.  `import.meta.env.VITE_CONNECTED`
-// is replaced with a string literal by Vite's `define` at bundle time (see
-// vite.config.ts), so the false branch and its `import()` call are
-// dead-code-eliminated, dropping McpSettingsPane, mcp-settings.ts, and
-// mcp-server-info.ts from the free bundle.
-//
-// `npm run dev` and vitest both default to VITE_CONNECTED="1" (see
-// vite.config.ts), so the pane renders and tests pass unchanged.
-//
-// Verification: VITE_CONNECTED= npm run build && grep -r "Enable MCP server" dist/
-// → no matches expected in the free bundle.
-const LazyMcpSettingsPane =
-  import.meta.env.VITE_CONNECTED === "1"
-    ? lazy(() =>
-        import("./McpSettingsPane").then((m) => ({ default: m.McpSettingsPane })),
-      )
-    : null;
+// McpSettingsPane is present in every build: the local MCP server is free /
+// always-on (issue 0044, D15), so the pane is not gated on VITE_CONNECTED.
+// It stays a lazy chunk so the drawer's initial bundle is unchanged.
+const LazyMcpSettingsPane = lazy(() =>
+  import("./McpSettingsPane").then((m) => ({ default: m.McpSettingsPane })),
+);
 
-// SyncSettingsPane (account sign-in + the peer-to-peer notes sync) is likewise
-// present only in the connected build, gated by the same VITE_CONNECTED
+// SyncSettingsPane (account sign-in + the peer-to-peer notes sync) is present
+// only in the connected build, gated by the same VITE_CONNECTED
 // literal. The false branch and its `import()` are dead-code-eliminated,
 // dropping the pane and its state modules (account-status.ts, sync-status.ts)
 // from the free bundle.
@@ -402,13 +391,11 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
           </McpPaneErrorBoundary>
         )}
 
-        {LazyMcpSettingsPane && (
-          <McpPaneErrorBoundary>
-            <Suspense fallback={null}>
-              <LazyMcpSettingsPane />
-            </Suspense>
-          </McpPaneErrorBoundary>
-        )}
+        <McpPaneErrorBoundary>
+          <Suspense fallback={null}>
+            <LazyMcpSettingsPane />
+          </Suspense>
+        </McpPaneErrorBoundary>
 
         <VoiceprintPane />
 

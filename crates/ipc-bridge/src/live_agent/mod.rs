@@ -381,10 +381,6 @@ pub fn spawn_live_agent(
     // worker thread.
     let worker_orchestrator = orchestrator.clone();
     let worker_settings = settings.clone();
-    let worker_meetings_dir = meetings_dir.clone();
-    // U1: the driver persists each digest into the meeting's live co-pilot
-    // session (ChatStore root = the meetings dir), so it needs its own handle.
-    let driver_meetings_dir = meetings_dir.clone();
 
     // C2/M5: the startup cancel flag is shared between the driver (which raises
     // it on shutdown) and the worker thread (which uses it as the cancel token
@@ -405,7 +401,7 @@ pub fn spawn_live_agent(
                 embedder,
                 worker_orchestrator,
                 worker_settings,
-                worker_meetings_dir,
+                meetings_dir,
                 startup_cancel,
             )
         }) {
@@ -433,10 +429,11 @@ pub fn spawn_live_agent(
         );
     }
 
+    let events = orchestrator.subscribe_events();
     tauri::async_runtime::spawn(async move {
         driver::run_driver_task(
             meeting_id,
-            orchestrator,
+            events,
             event_tx,
             settings,
             transcript_req_tx,
@@ -445,7 +442,6 @@ pub fn spawn_live_agent(
             res_rx,
             &mut shutdown,
             driver_startup_cancel,
-            driver_meetings_dir,
         )
         .await;
         tracing::info!(

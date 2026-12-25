@@ -1,22 +1,21 @@
 //! The async driver task: owns the event loop, the transcript cadence gate,
 //! and turn persistence.
 //!
-//! Subscribes to the orchestrator's `AppEvent` bus, accumulates a rolling
+//! Reads the `AppEvent` bus, accumulates a rolling
 //! transcript tail, and arbitrates between user-typed messages (HIGH
 //! priority) and cadence-gated transcript windows (LOW priority), forwarding
 //! each as a [`super::CopilotTurnRequest`] to the worker thread. See the
 //! `live_agent` module doc for the full session lifecycle.
 
 use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chat_agent::{CancelFlag, SamplerConfig};
 use minutist_common::{AppEvent, ChatMessage, ChatRole, MeetingId};
-use orchestrator::Orchestrator;
 use persistence::ChatStore;
 use settings::SettingsHandle;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
 
 use super::{
     context, CopilotTurnRequest, TurnKind, UserChatRequest, UserReplyChunk, WorkerResult,
@@ -53,7 +52,8 @@ const ASR_BACKPRESSURE_COOLDOWN: Duration = Duration::from_secs(8);
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_driver_task(
     meeting_id: MeetingId,
-    orchestrator: Arc<Orchestrator>,
+    // The `AppEvent` bus, subscribed by the caller before this task starts.
+    mut events: broadcast::Receiver<AppEvent>,
     event_tx: broadcast::Sender<AppEvent>,
     settings: SettingsHandle,
     // LOW-priority transcript-turn sender.
@@ -67,10 +67,7 @@ pub(crate) async fn run_driver_task(
     // C2/M5: raised on shutdown to abort the worker thread's startup prefix
     // seed if it is still in progress (the ~40 s prefill).
     startup_cancel: CancelFlag,
-    _meetings_dir: std::path::PathBuf,
 ) {
-    let mut events = orchestrator.subscribe_events();
-
     let mut tail = String::new();
     let mut new_segments: u32 = 0;
     let mut last_refresh = Instant::now();
@@ -79,6 +76,8 @@ pub(crate) async fn run_driver_task(
     // Once the held context is exhausted OR a terminal decode error occurs,
     // stop dispatching further turns.
     let mut terminal = false;
+    // Cleared once the registry handle drops the user-chat sender.
+    let mut user_lane_open = true;
     // Set to a future instant on ASR flush-queue backpressure; the transcript
     // cadence gate (not the user-chat lane) yields until this elapses.
     // Initialised to "now" so the gate is open from the first iteration.
@@ -94,58 +93,21 @@ pub(crate) async fn run_driver_task(
         // === User-priority arbitration ===
         //
         // A pending user message always beats a not-yet-started transcript
-        // turn (spec B2 / §8). Drain the user lane with `try_recv` BEFORE
-        // evaluating the cadence gate so a queued user message is dispatched
-        // immediately on this iteration and the cadence gate is skipped.
-        // This replaces the earlier approach where the cadence gate ran first
-        // (causing transcript turns to preempt user turns — a priority
-        // inversion), and makes the `biased` select in the worker meaningful:
-        // the worker sees both lanes ready only when the driver sends on both
-        // in rapid succession, which is now impossible because the driver
-        // drains the user lane first.
+        // turn (spec B2 / §8), so drain the user lane before evaluating the
+        // cadence gate.
         if !in_flight && !terminal {
             if let Ok(user_req) = user_msg_rx.try_recv() {
-                // Use the cancel flag from the request so that `cancel_chat_turn`
-                // registered by the command task can raise it to stop the decode loop.
-                let cancel = user_req.cancel.clone();
-                active_cancel = Some(cancel.clone());
                 in_flight = true;
-                // Flush any transcript accumulated since the last cadence turn
-                // into THIS user turn, so the co-pilot answers with the meeting
-                // current to now — not just to the last batch. Bounded to the
-                // recent window; older transcript is already in the held context
-                // (prior transcript turns) and reachable via RAG retrieval.
-                let pending = std::mem::take(&mut tail);
-                new_segments = 0;
-                let content = compose_user_turn_content(
-                    &user_req.message,
-                    context::tail_chars(&pending, LIVE_WINDOW_BUDGET_CHARS),
+                active_cancel = Some(
+                    dispatch_user_turn(
+                        meeting_id,
+                        user_req,
+                        &mut tail,
+                        &mut new_segments,
+                        &user_req_tx,
+                    )
+                    .await,
                 );
-                tracing::debug!(
-                    target: "ipc-bridge",
-                    meeting_id = %meeting_id.0,
-                    pending_chars = pending.len(),
-                    "live-agent user turn dispatched (preempts pending transcript; \
-                     flushed pending transcript into the turn)"
-                );
-                let req = CopilotTurnRequest {
-                    kind: TurnKind::UserChat,
-                    content,
-                    retrieved: None,
-                    sampler: SamplerConfig {
-                        max_tokens: 1024,
-                        ..SamplerConfig::deterministic()
-                    },
-                    cancel,
-                    reply_tx: Some(user_req.reply_tx),
-                };
-                if user_req_tx.send(req).await.is_err() {
-                    tracing::warn!(
-                        target: "ipc-bridge",
-                        meeting_id = %meeting_id.0,
-                        "live-agent worker disappeared while forwarding user message"
-                    );
-                }
             }
         }
 
@@ -272,22 +234,11 @@ pub(crate) async fn run_driver_task(
                 }
             }
 
-            // A raw user message arrived from the registry handle but was not
-            // caught by the try_recv above (e.g. arrived after the try_recv but
-            // before the select, or while in_flight was true).
-            //
-            // When the driver is not terminal: wrap the request into a
-            // CopilotTurnRequest and forward on the HIGH-priority channel.
-            //
-            // When the driver is terminal (context exhausted or decode error):
-            // reject the request immediately via its embedded reply_tx so the
-            // drain task in `route_live_chat_message` terminates and clears
-            // both `chat_in_flight` and the chat UI. The guard includes
-            // `terminal` (enabling the arm when terminal && !in_flight) so the
-            // select wakes up promptly for newly queued requests even after the
-            // context is exhausted — otherwise the select would sleep until
-            // another arm fires, delaying the rejection.
-            user_msg = user_msg_rx.recv(), if !in_flight => {
+            // A user message that arrived while the driver was waiting. In the
+            // terminal state it is rejected at once through its `reply_tx`, so
+            // the drain task in `route_live_chat_message` terminates and clears
+            // both `chat_in_flight` and the chat UI.
+            user_msg = user_msg_rx.recv(), if !in_flight && user_lane_open => {
                 match user_msg {
                     Some(user_req) if terminal => {
                         // Terminal: reject the request and let the drain task
@@ -303,32 +254,22 @@ pub(crate) async fn run_driver_task(
                         ));
                     }
                     Some(user_req) => {
-                        // Use the cancel flag from the request so that `cancel_chat_turn`
-                        // registered by the command task can reach the decode loop.
-                        let cancel = user_req.cancel.clone();
-                        active_cancel = Some(cancel.clone());
                         in_flight = true;
-                        let req = CopilotTurnRequest {
-                            kind: TurnKind::UserChat,
-                            content: user_req.message,
-                            retrieved: None,
-                            sampler: SamplerConfig {
-                                max_tokens: 1024,
-                                ..SamplerConfig::deterministic()
-                            },
-                            cancel,
-                            reply_tx: Some(user_req.reply_tx),
-                        };
-                        if user_req_tx.send(req).await.is_err() {
-                            tracing::warn!(
-                                target: "ipc-bridge",
-                                meeting_id = %meeting_id.0,
-                                "live-agent worker disappeared while forwarding user message"
-                            );
-                        }
+                        active_cancel = Some(
+                            dispatch_user_turn(
+                                meeting_id,
+                                user_req,
+                                &mut tail,
+                                &mut new_segments,
+                                &user_req_tx,
+                            )
+                            .await,
+                        );
                     }
                     None => {
-                        // The registry handle was dropped (session ended).
+                        // The registry handle was dropped. A closed channel is
+                        // always ready, so stop polling it.
+                        user_lane_open = false;
                         tracing::debug!(
                             target: "ipc-bridge",
                             meeting_id = %meeting_id.0,
@@ -482,6 +423,55 @@ pub(crate) async fn run_driver_task(
             }
         }
     }
+}
+
+/// Forward a user message to the worker on the HIGH-priority lane, together
+/// with the transcript gathered since the last turn, so the co-pilot answers
+/// with the meeting current to now. Clears `tail` and `new_segments`.
+///
+/// Returns the request's cancel flag, which `cancel_chat_turn` raises to stop
+/// the decode loop.
+async fn dispatch_user_turn(
+    meeting_id: MeetingId,
+    user_req: UserChatRequest,
+    tail: &mut String,
+    new_segments: &mut u32,
+    user_req_tx: &mpsc::Sender<CopilotTurnRequest>,
+) -> CancelFlag {
+    let pending = std::mem::take(tail);
+    *new_segments = 0;
+    // Bounded to the recent window; older transcript is in the held context
+    // (prior transcript turns) or reachable via RAG retrieval.
+    let content = compose_user_turn_content(
+        &user_req.message,
+        context::tail_chars(&pending, LIVE_WINDOW_BUDGET_CHARS),
+    );
+    tracing::debug!(
+        target: "ipc-bridge",
+        meeting_id = %meeting_id.0,
+        pending_chars = pending.len(),
+        "live-agent user turn dispatched with the pending transcript"
+    );
+    let cancel = user_req.cancel;
+    let req = CopilotTurnRequest {
+        kind: TurnKind::UserChat,
+        content,
+        retrieved: None,
+        sampler: SamplerConfig {
+            max_tokens: 1024,
+            ..SamplerConfig::deterministic()
+        },
+        cancel: cancel.clone(),
+        reply_tx: Some(user_req.reply_tx),
+    };
+    if user_req_tx.send(req).await.is_err() {
+        tracing::warn!(
+            target: "ipc-bridge",
+            meeting_id = %meeting_id.0,
+            "live-agent worker disappeared while forwarding user message"
+        );
+    }
+    cancel
 }
 
 /// Persist one conversational turn to the meeting's live `ChatSession`.

@@ -290,7 +290,8 @@ impl Tool for RetrieveChunks {
     }
     fn description(&self) -> &'static str {
         "Semantic + keyword retrieval over a meeting's attachments and transcript. \
-         Returns the passages most relevant to `query`, each with its text and source. \
+         Returns the passages most relevant to `query`, each with its text and source; \
+         attachment passages also carry `document`, the file name. \
          Prefer this over reading whole attachments/transcripts when only the relevant \
          parts are needed. Returns no chunks when the meeting has not been indexed yet."
     }
@@ -343,6 +344,16 @@ impl Tool for RetrieveChunks {
             .map(|c| (c.chunk_id.as_str(), c))
             .collect();
 
+        let names = if fused
+            .iter()
+            .any(|cid| by_id.get(cid).is_some_and(|c| c.doc_type == "attachment"))
+        {
+            let root = ctx.meetings_dir.clone();
+            spawn_blocking_io(move || Ok(persistence::read_attachment_names(&root, id))).await?
+        } else {
+            std::collections::HashMap::new()
+        };
+
         let chunks: Vec<serde_json::Value> = fused
             .iter()
             .filter_map(|cid| by_id.get(cid).copied())
@@ -353,12 +364,18 @@ impl Tool for RetrieveChunks {
                 } else {
                     c.source_id.as_str()
                 };
-                json!({
+                let mut chunk = json!({
                     "text": c.text,
                     "source": source,
                     "doc_type": c.doc_type,
                     "byte_offset": c.byte_offset,
-                })
+                });
+                if c.doc_type == "attachment" {
+                    if let Some(name) = names.get(&c.source_id) {
+                        chunk["document"] = json!(name);
+                    }
+                }
+                chunk
             })
             .collect();
         let n = chunks.len();

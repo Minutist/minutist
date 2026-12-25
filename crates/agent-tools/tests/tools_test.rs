@@ -1538,3 +1538,63 @@ async fn start_then_stop_recording_via_registry_round_trips() {
         "stop_recording returns the meeting duration"
     );
 }
+
+#[tokio::test]
+async fn retrieve_chunks_names_the_attached_document() {
+    let (_tempdir, meetings_dir, mut ctx) = make_ctx().await;
+    ctx.embedder = Some(Arc::new(StubEmbedder));
+    let id = MeetingId::new();
+    std::fs::create_dir_all(meetings_dir.join(id.0.to_string())).unwrap();
+    persistence::add_manifest_entry(
+        &meetings_dir,
+        id,
+        minutist_common::AttachmentEntry {
+            id: minutist_common::AttachmentId::new(),
+            hash: "knownhash".to_string(),
+            original_filename: "Q2\nreport.pdf".to_string(),
+            ext: "pdf".to_string(),
+            byte_len: 1,
+            added_at: "2026-01-01T00:00:00Z".to_string(),
+            conversion: minutist_common::ConversionState::Ready,
+            converted_md_filename: None,
+            awareness: None,
+        },
+    )
+    .unwrap();
+    let store = persistence::RagStore::open(persistence::meeting_db_path(&meetings_dir, id))
+        .await
+        .unwrap();
+    for (hash, text) in [("knownhash", "alpha named"), ("unknownhash", "alpha orphan")] {
+        store
+            .index_source(
+                hash,
+                "attachment",
+                "stub-embed",
+                &[persistence::NewChunk {
+                    text,
+                    byte_offset: 0,
+                    embedding: &[1.0, 0.0, 0.0, 0.0],
+                }],
+            )
+            .await
+            .unwrap();
+    }
+
+    let out = ToolRegistry::v1(false)
+        .dispatch(
+            &ctx,
+            "retrieve_chunks",
+            serde_json::json!({ "meeting_id": id.0.to_string(), "query": "alpha" }),
+        )
+        .await
+        .expect("retrieve_chunks");
+    let chunks = out.data["chunks"].as_array().expect("chunks array");
+    let by_source = |source: &str| {
+        chunks
+            .iter()
+            .find(|c| c["source"] == source)
+            .expect("chunk for source")
+    };
+    assert_eq!(by_source("knownhash")["document"], "Q2 report.pdf");
+    assert!(by_source("unknownhash").get("document").is_none());
+}

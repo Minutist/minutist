@@ -64,3 +64,5 @@ orchestrator = { path = "../orchestrator", features = ["test-source"] }
 # Not a production edge — `ipc-bridge` reaches the registry only through the
 # orchestrator in production.
 model-registry = { path = "../model-registry" }
+# Paused time for the live-agent driver tests.
+tokio = { workspace = true, features = ["test-util"] }

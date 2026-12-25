@@ -294,6 +294,7 @@ pub(crate) fn run_worker_thread(
             embedder_cell,
             store,
             meetings_dir: meetings_dir.clone(),
+            meeting_id,
             k: context::tier_scaled_k(s.live_agent_retrieval_k, is_integrated),
             char_budget: s.live_agent_retrieval_budget_chars,
         }),

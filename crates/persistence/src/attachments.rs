@@ -330,6 +330,53 @@ pub fn read_manifest(root: &Path, meeting_id: MeetingId) -> AppResult<Vec<Attach
     Ok(entries)
 }
 
+/// Longest attachment name, in characters, placed into a model prompt.
+const PROMPT_NAME_MAX_CHARS: usize = 120;
+
+/// Make a user-supplied file name safe to place on one line of a model prompt:
+/// line breaks and control characters become a space, double quotes become
+/// single quotes, and the result is trimmed and capped.
+///
+/// Chat-template markers are left for the prompt builder to neutralise.
+fn prompt_safe_name(name: &str) -> String {
+    let line = name
+        .split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let capped: String = line
+        .chars()
+        .map(|c| if c == '"' { '\'' } else { c })
+        .take(PROMPT_NAME_MAX_CHARS)
+        .collect();
+    capped.trim_end().to_string()
+}
+
+/// Map each attachment's content hash to its prompt-safe file name. The first
+/// manifest row wins when two share a hash, and a blank name is left out.
+///
+/// An unreadable manifest yields an empty map: names only label retrieved text,
+/// so callers fall back to an unnamed label.
+pub fn read_attachment_names(root: &Path, meeting_id: MeetingId) -> HashMap<String, String> {
+    let entries = read_manifest(root, meeting_id).unwrap_or_else(|e| {
+        tracing::debug!(
+            target: "persistence",
+            meeting_id = %meeting_id.0,
+            "attachment names unavailable (manifest read error): {e}"
+        );
+        Vec::new()
+    });
+    let mut names = HashMap::new();
+    for entry in entries {
+        names
+            .entry(entry.hash)
+            .or_insert_with(|| prompt_safe_name(&entry.original_filename));
+    }
+    names.retain(|_, name| !name.is_empty());
+    names
+}
+
 /// Append `entry` to the manifest under the per-meeting write lock.
 ///
 /// The write is atomic (tmp+rename). The meeting folder is expected to exist;
@@ -944,5 +991,25 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert!(tmps.is_empty(), "expected no .tmp residue, found: {tmps:?}");
+    }
+
+    #[test]
+    fn attachment_names_are_prompt_safe_and_first_row_wins() {
+        let (_tmp, root, id) = make_meeting();
+        let long = "é".repeat(200);
+        for (hash, name) in [
+            ("dup", " first\t\"name\"\u{2028}.pdf "),
+            ("dup", "second.pdf"),
+            ("long", long.as_str()),
+        ] {
+            add_manifest_entry(&root, id, make_entry(hash, "pdf", name)).expect("add");
+        }
+
+        let names = read_attachment_names(&root, id);
+        assert_eq!(names["dup"], "first 'name' .pdf");
+        assert_eq!(names["long"], "é".repeat(PROMPT_NAME_MAX_CHARS));
+
+        std::fs::write(manifest_path(&root, id), b"not json").expect("corrupt");
+        assert!(read_attachment_names(&root, id).is_empty());
     }
 }

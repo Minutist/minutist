@@ -2,6 +2,7 @@
 //! prompt prefix, RAG retrieval for per-turn context injection, and the
 //! post-eviction recap loader.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,8 +79,10 @@ const QUERY_CHAR_CAP: usize = 2000;
 pub(crate) struct LiveRetrieval {
     pub(crate) embedder_cell: Arc<OnceCell<Arc<dyn Embedder>>>,
     pub(crate) store: RagStore,
-    /// Meeting folder root — the incremental indexer reads `transcript.json` under it.
+    /// Meeting folder root. The incremental indexer reads `transcript.json` under
+    /// it, and retrieval reads the attachment manifest.
     pub(crate) meetings_dir: PathBuf,
+    pub(crate) meeting_id: MeetingId,
     /// Top-k chunks fused across the dense + lexical legs (tier-scaled).
     pub(crate) k: usize,
     /// Upper bound on injected-context characters. A backstop — `k` is the
@@ -120,14 +123,20 @@ pub(crate) fn tail_chars(s: &str, n: usize) -> &str {
     &s[start..]
 }
 
-/// A human-readable heading for a retrieved chunk, by document type. (The
-/// attachment `source_id` is a content hash, not a filename, so the heading is
-/// generic until a hash→filename lookup is wired in.)
-fn retrieval_source_label(c: &RetrievedChunk) -> &'static str {
+/// A human-readable heading for a retrieved chunk, by document type. An
+/// attachment chunk's `source_id` is its content hash, which `names` maps to the
+/// file name.
+fn retrieval_source_label(
+    c: &RetrievedChunk,
+    names: &HashMap<String, String>,
+) -> Cow<'static, str> {
     match c.doc_type.as_str() {
-        "attachment" => "From an attached document",
-        "transcript" => "Earlier in the meeting",
-        _ => "Relevant context",
+        "attachment" => match names.get(&c.source_id) {
+            Some(name) => format!("From the attached document \"{name}\"").into(),
+            None => "From an attached document".into(),
+        },
+        "transcript" => "Earlier in the meeting".into(),
+        _ => "Relevant context".into(),
     }
 }
 
@@ -203,6 +212,20 @@ pub(crate) async fn build_retrieval_block(rc: &LiveRetrieval, recent: &str) -> O
 
     let mut block = String::new();
     let mut used = 0usize;
+    // Read the manifest once, off the runtime thread, and only when needed.
+    let has_attachment = fused
+        .iter()
+        .any(|id| by_id.get(id).is_some_and(|c| c.doc_type == "attachment"));
+    let names = if has_attachment {
+        let root = rc.meetings_dir.clone();
+        let meeting_id = rc.meeting_id;
+        tokio::task::spawn_blocking(move || persistence::read_attachment_names(&root, meeting_id))
+            .await
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
     for id in fused {
         let Some(chunk) = by_id.get(&id) else {
             continue;
@@ -210,7 +233,7 @@ pub(crate) async fn build_retrieval_block(rc: &LiveRetrieval, recent: &str) -> O
         if used + chunk.text.len() > rc.char_budget {
             break;
         }
-        let label = retrieval_source_label(chunk);
+        let label = retrieval_source_label(chunk, &names);
         block.push_str(&format!("## {label}\n{}\n\n", chunk.text.trim()));
         used += chunk.text.len();
     }

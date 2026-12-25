@@ -29,6 +29,14 @@ vi.mock("@tauri-apps/api/app", () => ({
   getVersion: vi.fn().mockResolvedValue("1.2.3"),
 }));
 
+const noticesModule = vi.hoisted(() => ({ fail: false }));
+vi.mock("../../../resources/third-party-notices.txt?raw", () => ({
+  get default() {
+    if (noticesModule.fail) throw new Error("chunk load failed");
+    return "First notice line\nSecond notice line\n";
+  },
+}));
+
 // The generated bindings: MainWindow mounts stores that read these at module
 // load; provide a minimal commands surface (mirrors Onboarding.test).
 vi.mock("../ipc/bindings", () => ({
@@ -141,9 +149,7 @@ describe("About dialog content (Phase 7 S6)", () => {
 
     // The NOTICE / attribution line is present.
     expect(
-      screen.getByText(
-        /full MIT and Apache-2\.0 license texts and the accompanying NOTICE/i,
-      ),
+      screen.getByText(/licences and notices for the libraries and models/i),
     ).toBeInTheDocument();
   });
 
@@ -158,6 +164,60 @@ describe("About dialog content (Phase 7 S6)", () => {
     // Major OSS components.
     for (const name of ["Tauri", "llama.cpp", "sherpa-onnx", "Tiptap", "React"]) {
       expect(screen.getByText(name)).toBeInTheDocument();
+    }
+  });
+});
+
+describe("About licences and notices view", () => {
+  async function openNotices(onClose: () => void) {
+    render(<About onClose={onClose} />);
+    await screen.findByText(/^Version /);
+    fireEvent.click(
+      screen.getByRole("button", { name: "View licences and notices" }),
+    );
+  }
+
+  it("shows the shipped notices text with focus on Back", async () => {
+    await openNotices(() => {});
+
+    const text = await screen.findByRole("region", {
+      name: "Licences and notices text",
+    });
+    expect(text.textContent).toBe("First notice line\nSecond notice line\n");
+    expect(screen.getByRole("button", { name: "Back" })).toHaveFocus();
+  });
+
+  it.each([
+    [
+      "Back",
+      () => fireEvent.click(screen.getByRole("button", { name: "Back" })),
+    ],
+    ["Escape", () => fireEvent.keyDown(document, { key: "Escape" })],
+  ])("%s returns to About without closing", async (_, leave) => {
+    const onClose = vi.fn();
+    await openNotices(onClose);
+    await screen.findByRole("region", { name: "Licences and notices text" });
+
+    leave();
+
+    expect(
+      screen.getByRole("button", { name: "View licences and notices" }),
+    ).toHaveFocus();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows an error when the notices cannot be loaded", async () => {
+    noticesModule.fail = true;
+    try {
+      await openNotices(() => {});
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not load the licences and notices.",
+      );
+    } finally {
+      noticesModule.fail = false;
     }
   });
 });

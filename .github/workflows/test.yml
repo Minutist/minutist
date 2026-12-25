@@ -297,6 +297,15 @@ jobs:
         working-directory: ui
         run: npm run test
 
+      - name: Install uv
+        if: runner.os == 'macOS'
+        uses: astral-sh/setup-uv@v5
+      # Needs the installed npm packages and every platform's crates, so one
+      # leg is enough.
+      - name: Third-party notices check
+        if: runner.os == 'macOS'
+        run: uv run scripts/generate-notices.py --check
+
       # npm audit: report high/critical findings.  Non-blocking (|| true) because
       # the critical finding (GHSA-67mh-4wv8-2f99, esbuild dev-server) affects the
       # Vite dev server only and requires a breaking vite@8 bump to fix.  The audit

@@ -14,7 +14,7 @@ CARGO  ?= cargo
 UI_DIR := ui
 
 .DEFAULT_GOAL := help
-.PHONY: help build build-release test test-rust test-ui ui-deps bindings \
+.PHONY: help build build-release test test-rust test-ui ui-deps bindings notices \
         clippy fmt fmt-check render-arch clean clean-all \
         windows-build windows-build-vulkan \
         build-free build-free-vulkan \
@@ -88,6 +88,9 @@ fmt-check: ## Check Rust formatting without writing (CI-style)
 # --- Codegen / docs --------------------------------------------------------
 bindings: ## Regenerate ui/src/ipc/bindings.ts from the Rust IPC surface
 	$(CARGO) run -p minutist --bin generate-bindings
+
+notices: ui-deps ## Regenerate resources/third-party-notices.txt
+	uv run scripts/generate-notices.py
 
 render-arch: ## Re-render the C4 SVGs from workspace.dsl (needs Docker)
 	scripts/render-architecture.sh

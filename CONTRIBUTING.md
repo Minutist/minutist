@@ -84,5 +84,7 @@ contribution can't be merged.
 - Read `architecture/README.md` before changing code; component boundaries
   and dependency rules are enforced by a pre-commit hook and by review.
 - Run `make test` (Rust workspace + UI) before pushing.
+- After changing dependencies or `resources/models.json`, run `npm ci` in `ui/`
+  and then `make notices`. CI fails if the notices file is out of date.
 - No `println!` outside test code, no `anyhow::Error` in public signatures,
   no unbounded channels; the full set is in `architecture/cross-cutting.md`.

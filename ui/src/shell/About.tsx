@@ -33,6 +33,9 @@ export type AboutProps = {
 
 export function About({ onClose }: AboutProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
+  const viewLicencesRef = useRef<HTMLButtonElement>(null);
+  const [licencesOpen, setLicencesOpen] = useState(false);
+  const licencesWereOpen = useRef(false);
   const models = useModelsStore((s) => s.models);
   const report = useReportProblemStore((s) => s.report);
   const reporting = useReportProblemStore((s) => s.reporting);
@@ -68,19 +71,28 @@ export function About({ onClose }: AboutProps) {
     [models],
   );
 
-  // Move focus to the Close control on open and close on Escape — the minimum
-  // dialog affordances; mirrors `role="dialog"` usage in the onboarding flow.
+  // Focus Close on open, and the View button on return from the notices view
+  // (which focuses its own Back button).
   useEffect(() => {
-    closeRef.current?.focus();
+    if (!licencesOpen) {
+      const target = licencesWereOpen.current ? viewLicencesRef : closeRef;
+      target.current?.focus();
+    }
+    licencesWereOpen.current = licencesOpen;
+  }, [licencesOpen]);
+
+  // Escape leaves the notices view, or closes the dialog from the About view.
+  useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        if (licencesOpen) setLicencesOpen(false);
+        else onClose();
       }
     }
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [licencesOpen, onClose]);
 
   return (
     <div
@@ -96,81 +108,145 @@ export function About({ onClose }: AboutProps) {
         // Keep clicks inside the sheet from bubbling to the dismiss handler.
         onClick={(e) => e.stopPropagation()}
       >
-        <header className="about__head">
-          <h1 className="about__title" id="about-title">
-            {APP_NAME}
-          </h1>
-          <p className="about__version">Version {version ?? "…"}</p>
-          <p className="about__lede">
-            A calm, local-first place for meeting notes. Transcription,
-            speakers, and summary run on this machine using bundled open models.
-          </p>
-        </header>
+        {licencesOpen ? (
+          <LicenceNotices onBack={() => setLicencesOpen(false)} />
+        ) : (
+          <>
+            <header className="about__head">
+              <h1 className="about__title" id="about-title">
+                {APP_NAME}
+              </h1>
+              <p className="about__version">Version {version ?? "…"}</p>
+              <p className="about__lede">
+                A calm, local-first place for meeting notes. Transcription,
+                speakers, and summary run on this machine using bundled open
+                models.
+              </p>
+            </header>
 
-        <section className="about__section" aria-labelledby="about-models">
-          <h2 className="about__section-title" id="about-models">
-            Bundled models
-          </h2>
-          <ul className="about__list">
-            {bundledModels.map((model) => (
-              <li key={model.id} className="about__row">
-                <span className="about__row-name">{model.displayName}</span>
-                <span className="about__row-license">{model.spdx}</span>
-              </li>
-            ))}
-          </ul>
-          <p className="about__notice">{NOTICE_LINE}</p>
-        </section>
+            <section className="about__section" aria-labelledby="about-models">
+              <h2 className="about__section-title" id="about-models">
+                Bundled models
+              </h2>
+              <ul className="about__list">
+                {bundledModels.map((model) => (
+                  <li key={model.id} className="about__row">
+                    <span className="about__row-name">{model.displayName}</span>
+                    <span className="about__row-license">{model.spdx}</span>
+                  </li>
+                ))}
+              </ul>
+              <p className="about__notice">{NOTICE_LINE}</p>
+              <button
+                ref={viewLicencesRef}
+                type="button"
+                className="about__btn"
+                onClick={() => setLicencesOpen(true)}
+              >
+                View licences and notices
+              </button>
+            </section>
 
-        <section className="about__section" aria-labelledby="about-oss">
-          <h2 className="about__section-title" id="about-oss">
-            Built with
-          </h2>
-          <ul className="about__list">
-            {OSS_COMPONENTS.map((component) => (
-              <li key={component.name} className="about__row">
-                <span className="about__row-name">{component.name}</span>
-                <span className="about__row-license">{component.spdx}</span>
-              </li>
-            ))}
-          </ul>
-        </section>
+            <section className="about__section" aria-labelledby="about-oss">
+              <h2 className="about__section-title" id="about-oss">
+                Built with
+              </h2>
+              <ul className="about__list">
+                {OSS_COMPONENTS.map((component) => (
+                  <li key={component.name} className="about__row">
+                    <span className="about__row-name">{component.name}</span>
+                    <span className="about__row-license">{component.spdx}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
 
-        <section className="about__section" aria-labelledby="about-report">
-          <h2 className="about__section-title" id="about-report">
-            Report a problem
-          </h2>
-          <p className="about__report-note">
-            Opens a pre-filled issue in your browser. The report carries the app
-            version, platform, and a redacted log excerpt — never your meeting
-            content. Nothing is sent until you submit it yourself.
-          </p>
-          <button
-            type="button"
-            className="about__btn"
-            disabled={reporting}
-            onClick={() => void report()}
-          >
-            Report a problem
-          </button>
-          {reportStatus && (
-            <p className="about__report-status" role="status">
-              {reportStatus}
-            </p>
-          )}
-        </section>
+            <section className="about__section" aria-labelledby="about-report">
+              <h2 className="about__section-title" id="about-report">
+                Report a problem
+              </h2>
+              <p className="about__report-note">
+                Opens a pre-filled issue in your browser. The report carries the
+                app version, platform, and a redacted log excerpt, never your
+                meeting content. Nothing is sent until you submit it yourself.
+              </p>
+              <button
+                type="button"
+                className="about__btn"
+                disabled={reporting}
+                onClick={() => void report()}
+              >
+                Report a problem
+              </button>
+              {reportStatus && (
+                <p className="about__report-status" role="status">
+                  {reportStatus}
+                </p>
+              )}
+            </section>
 
-        <footer className="about__footer">
-          <button
-            ref={closeRef}
-            type="button"
-            className="about__btn about__btn--primary"
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </footer>
+            <footer className="about__footer">
+              <button
+                ref={closeRef}
+                type="button"
+                className="about__btn about__btn--primary"
+                onClick={onClose}
+              >
+                Close
+              </button>
+            </footer>
+          </>
+        )}
       </div>
     </div>
+  );
+}
+
+/** The shipped third-party notices, loaded on demand in their own chunk. */
+function LicenceNotices({ onBack }: { onBack: () => void }) {
+  const backRef = useRef<HTMLButtonElement>(null);
+  const [notices, setNotices] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    backRef.current?.focus();
+    import("../../../resources/third-party-notices.txt?raw")
+      .then((module) => setNotices(module.default))
+      .catch(() => setFailed(true));
+  }, []);
+
+  return (
+    <>
+      <header className="about__head">
+        <h1 className="about__title" id="about-title">
+          Licences and notices
+        </h1>
+      </header>
+      {failed && (
+        <p className="about__report-status" role="alert">
+          Could not load the licences and notices.
+        </p>
+      )}
+      {notices !== null && (
+        <pre
+          className="about__licences"
+          role="region"
+          aria-label="Licences and notices text"
+          tabIndex={0}
+        >
+          {notices}
+        </pre>
+      )}
+      <footer className="about__footer">
+        <button
+          ref={backRef}
+          type="button"
+          className="about__btn about__btn--primary"
+          onClick={onBack}
+        >
+          Back
+        </button>
+      </footer>
+    </>
   );
 }

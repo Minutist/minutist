@@ -128,6 +128,25 @@
   color: var(--stone);
 }
 
+/* The notices text takes the sheet's remaining height and scrolls itself. */
+.about__licences {
+  flex: 1 1 auto;
+  min-height: 8rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 /* --- Footer ------------------------------------------------------------- */
 
 .about__footer {

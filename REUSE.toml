@@ -78,3 +78,12 @@ path = "vendor/llama-cpp-sys-2/llama.cpp/vendor/sheredom/**"
 precedence = "closest"
 SPDX-FileCopyrightText = "the sheredom/subprocess.h contributors"
 SPDX-License-Identifier = "Unlicense"
+
+# Verbatim third-party licence texts and the notices file generated from them.
+# Each text keeps its own terms; "override" stops reuse reading the copyright
+# and SPDX tags quoted inside them as these files' own.
+[[annotations]]
+path = ["packaging/notices/**", "resources/third-party-notices.txt"]
+precedence = "override"
+SPDX-FileCopyrightText = "the respective upstream authors"
+SPDX-License-Identifier = "AGPL-3.0-only"

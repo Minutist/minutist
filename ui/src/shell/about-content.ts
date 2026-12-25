@@ -27,6 +27,7 @@ export function spdxDisplay(license: string): string {
     "apache-2.0": "Apache-2.0",
     mit: "MIT",
     openrail: "OpenRAIL",
+    "cc-by-4.0": "CC-BY-4.0",
   };
   return known[license.toLowerCase()] ?? license;
 }
@@ -41,15 +42,14 @@ export type OssComponent = {
 export const OSS_COMPONENTS: OssComponent[] = [
   { name: "Tauri", spdx: "Apache-2.0 OR MIT" },
   { name: "llama.cpp", spdx: "MIT" },
+  { name: "ggml", spdx: "MIT" },
+  { name: "transcribe.cpp", spdx: "MIT" },
+  { name: "ONNX Runtime", spdx: "MIT" },
   { name: "sherpa-onnx", spdx: "Apache-2.0" },
   { name: "Tiptap", spdx: "MIT" },
   { name: "React", spdx: "MIT" },
 ];
 
-/**
- * One-line NOTICE statement: the full MIT and Apache-2.0 license texts and
- * attribution NOTICE ship with the application.
- */
+/** Points the reader to the notices shipped inside the application. */
 export const NOTICE_LINE =
-  "The full MIT and Apache-2.0 license texts and the accompanying NOTICE / " +
-  "attribution files ship with the application.";
+  "Licences and notices for the libraries and models are included with the app.";

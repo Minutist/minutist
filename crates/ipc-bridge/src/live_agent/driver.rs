@@ -78,6 +78,9 @@ pub(crate) async fn run_driver_task(
     let mut terminal = false;
     // Cleared once the registry handle drops the user-chat sender.
     let mut user_lane_open = true;
+    // The transcript (text, segment count) carried by the user turn in flight,
+    // kept so it can be restored if the session discards that turn.
+    let mut carried: Option<(String, u32)> = None;
     // Set to a future instant on ASR flush-queue backpressure; the transcript
     // cadence gate (not the user-chat lane) yields until this elapses.
     // Initialised to "now" so the gate is open from the first iteration.
@@ -98,16 +101,16 @@ pub(crate) async fn run_driver_task(
         if !in_flight && !terminal {
             if let Ok(user_req) = user_msg_rx.try_recv() {
                 in_flight = true;
-                active_cancel = Some(
-                    dispatch_user_turn(
-                        meeting_id,
-                        user_req,
-                        &mut tail,
-                        &mut new_segments,
-                        &user_req_tx,
-                    )
-                    .await,
-                );
+                let (cancel, pending) = dispatch_user_turn(
+                    meeting_id,
+                    user_req,
+                    &mut tail,
+                    &mut new_segments,
+                    &user_req_tx,
+                )
+                .await;
+                active_cancel = Some(cancel);
+                carried = Some(pending);
             }
         }
 
@@ -180,6 +183,7 @@ pub(crate) async fn run_driver_task(
                     .send(CopilotTurnRequest {
                         kind: TurnKind::Transcript,
                         content: tail_snapshot,
+                        user_message: None,
                         retrieved: None, // retrieval is built inside the worker
                         sampler: SamplerConfig {
                             max_tokens: 1024,
@@ -255,16 +259,16 @@ pub(crate) async fn run_driver_task(
                     }
                     Some(user_req) => {
                         in_flight = true;
-                        active_cancel = Some(
-                            dispatch_user_turn(
-                                meeting_id,
-                                user_req,
-                                &mut tail,
-                                &mut new_segments,
-                                &user_req_tx,
-                            )
-                            .await,
-                        );
+                        let (cancel, pending) = dispatch_user_turn(
+                            meeting_id,
+                            user_req,
+                            &mut tail,
+                            &mut new_segments,
+                            &user_req_tx,
+                        )
+                        .await;
+                        active_cancel = Some(cancel);
+                        carried = Some(pending);
                     }
                     None => {
                         // The registry handle was dropped. A closed channel is
@@ -308,6 +312,15 @@ pub(crate) async fn run_driver_task(
                                 role: ChatRole::Assistant,
                                 content,
                             });
+                        }
+                    }
+                    Some(WorkerResult::Discarded) => {
+                        // Put the transcript back ahead of what arrived since,
+                        // so the next turn carries it.
+                        if let Some((mut text, segments)) = carried.take() {
+                            text.push_str(&tail);
+                            tail = context::tail_chars(&text, LIVE_WINDOW_BUDGET_CHARS).to_string();
+                            new_segments += segments;
                         }
                     }
                     Some(WorkerResult::Suppressed) => {
@@ -430,16 +443,17 @@ pub(crate) async fn run_driver_task(
 /// with the meeting current to now. Clears `tail` and `new_segments`.
 ///
 /// Returns the request's cancel flag, which `cancel_chat_turn` raises to stop
-/// the decode loop.
+/// the decode loop, and the transcript (text, segment count) taken from the
+/// driver.
 async fn dispatch_user_turn(
     meeting_id: MeetingId,
     user_req: UserChatRequest,
     tail: &mut String,
     new_segments: &mut u32,
     user_req_tx: &mpsc::Sender<CopilotTurnRequest>,
-) -> CancelFlag {
+) -> (CancelFlag, (String, u32)) {
     let pending = std::mem::take(tail);
-    *new_segments = 0;
+    let segments = std::mem::take(new_segments);
     // Bounded to the recent window; older transcript is in the held context
     // (prior transcript turns) or reachable via RAG retrieval.
     let content = compose_user_turn_content(
@@ -456,6 +470,7 @@ async fn dispatch_user_turn(
     let req = CopilotTurnRequest {
         kind: TurnKind::UserChat,
         content,
+        user_message: Some(user_req.message),
         retrieved: None,
         sampler: SamplerConfig {
             max_tokens: 1024,
@@ -471,7 +486,7 @@ async fn dispatch_user_turn(
             "live-agent worker disappeared while forwarding user message"
         );
     }
-    cancel
+    (cancel, (pending, segments))
 }
 
 /// Persist one conversational turn to the meeting's live `ChatSession`.

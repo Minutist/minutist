@@ -607,7 +607,10 @@ pub(crate) fn process_request<B: LiveSessionBackend + ConversationalTurn>(
     // the U4 chat view shows clean transcript text or the user's literal
     // message — not the scaffolding (NOOP instructions, RAG blocks, or
     // sanitised copies) that is only for the model's consumption.
-    let log_content = req.content.clone();
+    let log_content = req
+        .user_message
+        .clone()
+        .unwrap_or_else(|| req.content.clone());
 
     // Extract the reply channel BEFORE moving req into req_with_retrieved, so
     // it is available for the token callback and the terminal send below.
@@ -697,6 +700,9 @@ pub(crate) fn process_request<B: LiveSessionBackend + ConversationalTurn>(
     // cloneable (Arc-backed). The clones are only live for the duration of
     // their enclosing converse_typed call; `reply_tx` is retained for the
     // terminal Done/Err sends below.
+    // The held context's depth before the decode, to tell whether a cancelled
+    // turn stayed in it.
+    let mut n_past_before = session.n_past();
     let raw = {
         let cb_tx = reply_tx.clone();
         match session.converse_typed(
@@ -732,6 +738,7 @@ pub(crate) fn process_request<B: LiveSessionBackend + ConversationalTurn>(
                     return msg;
                 }
                 generated.clear();
+                n_past_before = session.n_past();
                 let cb_tx2 = reply_tx.clone();
                 match session.converse_typed(
                     "user",
@@ -761,6 +768,9 @@ pub(crate) fn process_request<B: LiveSessionBackend + ConversationalTurn>(
             }
         }
     };
+    // A cancel during prefill returns with the turn pruned from the held
+    // context; a cancel during generation keeps it.
+    let discarded = raw.cancelled && session.n_past() == n_past_before;
 
     // No tools are offered to the live-agent model, so `raw.tool_calls` is
     // always empty here (contrast the non-live chat path, which does dispatch
@@ -828,9 +838,13 @@ pub(crate) fn process_request<B: LiveSessionBackend + ConversationalTurn>(
                     );
                 }
             }
-            WorkerResult::Message {
-                role_is_user_reply: true,
-                content: reply_text,
+            if discarded {
+                WorkerResult::Discarded
+            } else {
+                WorkerResult::Message {
+                    role_is_user_reply: true,
+                    content: reply_text,
+                }
             }
         }
     }

@@ -294,6 +294,10 @@ pub(crate) struct CopilotTurnRequest {
     /// stream the reply back to the `send_chat_message` command. `None` for
     /// transcript turns (those surface via `AppEvent::LiveCopilotMessage`).
     pub(crate) reply_tx: Option<mpsc::Sender<UserReplyChunk>>,
+    /// For `TurnKind::UserChat` turns only: the message exactly as the user
+    /// typed it. It is what the conversation log keeps, while `content` may
+    /// also carry pending transcript for the model.
+    pub(crate) user_message: Option<String>,
 }
 
 /// The result of one worker turn.
@@ -309,6 +313,9 @@ pub(crate) enum WorkerResult {
     /// The transcript turn produced the NOOP sentinel or empty text — nothing
     /// worth surfacing.
     Suppressed,
+    /// A user turn cancelled before it entered the held context, so the model
+    /// has not seen the transcript it carried.
+    Discarded,
     /// The held context reached capacity. No further turns are possible for
     /// this session.
     CapacityExhausted(String),

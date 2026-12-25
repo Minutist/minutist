@@ -4,7 +4,7 @@
 //! No real model is loaded (production always uses `LlamaLiveBackend`).
 
 use super::test_support::{
-    CapturingBackend, NearFullBackend, NoopBackend, OverflowBackend, WorkerBackend,
+    CancelBackend, CapturingBackend, NearFullBackend, NoopBackend, OverflowBackend, WorkerBackend,
 };
 use super::*;
 use chat_agent::{LiveSession, LiveSessionBackend, ConversationalTurn, RawTurn, SamplerConfig, TurnMarkers};
@@ -134,6 +134,7 @@ fn process_request_transcript_non_noop_yields_message() {
     let req = CopilotTurnRequest {
         kind: TurnKind::Transcript,
         content: "Alice: let's schedule a follow-up call".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -165,6 +166,7 @@ fn process_request_transcript_noop_yields_suppressed() {
     let req = CopilotTurnRequest {
         kind: TurnKind::Transcript,
         content: "nothing notable happening".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -196,6 +198,7 @@ fn process_request_user_chat_always_yields_message() {
     let req = CopilotTurnRequest {
         kind: TurnKind::UserChat,
         content: "What is the budget for Q3?".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -244,6 +247,7 @@ async fn process_request_user_chat_with_reply_tx_sends_done() {
     let req = CopilotTurnRequest {
         kind: TurnKind::UserChat,
         content: "What are the action items?".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -328,6 +332,7 @@ fn process_request_transcript_turn_does_not_send_on_reply_tx() {
     let req = CopilotTurnRequest {
         kind: TurnKind::Transcript,
         content: "Alice: let's meet on Thursday".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -364,6 +369,7 @@ fn process_request_overflow_yields_capacity_exhausted() {
     let req = CopilotTurnRequest {
         kind: TurnKind::Transcript,
         content: "overflow test".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -395,6 +401,7 @@ fn worker_backend_seed_prefix_called_once() {
         let req = CopilotTurnRequest {
             kind: TurnKind::Transcript,
             content: format!("segment {i}"),
+            user_message: None,
             retrieved: None,
             sampler: SamplerConfig::deterministic(),
             cancel: CancelFlag::new(),
@@ -454,6 +461,7 @@ async fn scheduler_user_preempts_pending_transcript() {
         .send(CopilotTurnRequest {
             kind: TurnKind::UserChat,
             content: "USER_MESSAGE".to_string(),
+            user_message: None,
             retrieved: None,
             sampler: SamplerConfig::deterministic(),
             cancel: CancelFlag::new(),
@@ -466,6 +474,7 @@ async fn scheduler_user_preempts_pending_transcript() {
         .send(CopilotTurnRequest {
             kind: TurnKind::Transcript,
             content: "TRANSCRIPT_WINDOW".to_string(),
+            user_message: None,
             retrieved: None,
             sampler: SamplerConfig::deterministic(),
             cancel: CancelFlag::new(),
@@ -850,6 +859,7 @@ async fn worker_loop_injects_retrieved_context_and_incrementally_indexes() {
         .send(CopilotTurnRequest {
             kind: TurnKind::Transcript,
             content: "who owns the budget".to_string(),
+            user_message: None,
             retrieved: None,
             sampler: SamplerConfig::deterministic(),
             cancel: CancelFlag::new(),
@@ -1165,6 +1175,7 @@ fn process_request_persists_clean_content_not_framed_prompt() {
     let req = CopilotTurnRequest {
         kind: TurnKind::Transcript,
         content: raw_content.clone(),
+        user_message: None,
         retrieved: retrieved_block,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -1275,6 +1286,7 @@ fn live_copilot_response_policy_real_model() {
         let req = CopilotTurnRequest {
             kind,
             content: content.to_string(),
+            user_message: None,
             retrieved: None,
             sampler: SamplerConfig::deterministic(),
             cancel: CancelFlag::new(),
@@ -1418,6 +1430,7 @@ fn process_request_evicts_and_prepends_recap_header() {
     let req = CopilotTurnRequest {
         kind: TurnKind::UserChat,
         content: "Please summarise the budget discussion.".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -1471,6 +1484,7 @@ fn process_request_no_eviction_when_context_has_room() {
     let req = CopilotTurnRequest {
         kind: TurnKind::UserChat,
         content: "Hello".to_string(),
+        user_message: None,
         retrieved: None,
         sampler: SamplerConfig::deterministic(),
         cancel: CancelFlag::new(),
@@ -1673,6 +1687,7 @@ fn process_request_many_turns_small_budget_survives_via_eviction() {
         let req = CopilotTurnRequest {
             kind: TurnKind::UserChat,
             content: format!("Turn {i}: What is the status?", i = i),
+            user_message: None,
             retrieved: None,
             sampler: SamplerConfig::deterministic(),
             cancel: CancelFlag::new(),
@@ -1779,6 +1794,7 @@ fn live_session_eviction_with_small_n_ctx_survives_and_recalls_recent_context() 
             let req = CopilotTurnRequest {
                 kind,
                 content: content.to_string(),
+                user_message: None,
                 retrieved: None,
                 sampler: SamplerConfig::deterministic(),
                 cancel: CancelFlag::new(),
@@ -1814,6 +1830,7 @@ fn live_session_eviction_with_small_n_ctx_survives_and_recalls_recent_context() 
             WorkerResult::Err(ref msg) => {
                 panic!("Setup turn {i} failed: {msg}");
             }
+            WorkerResult::Discarded => panic!("Setup turn {i} was unexpectedly discarded"),
         }
     }
 
@@ -1851,6 +1868,7 @@ fn live_session_eviction_with_small_n_ctx_survives_and_recalls_recent_context() 
         WorkerResult::Err(ref msg) => {
             panic!("Recall turn failed: {msg}");
         }
+        WorkerResult::Discarded => panic!("Recall turn was unexpectedly discarded"),
     }
 }
 
@@ -2071,6 +2089,7 @@ async fn driver_user_turn_takes_the_pending_transcript_once() {
     assert_eq!(turn.kind, TurnKind::UserChat);
     assert!(turn.content.contains("alpha\nbravo"), "content: {}", turn.content);
     assert!(turn.content.contains("what was said?"));
+    assert_eq!(turn.user_message.as_deref(), Some("what was said?"));
 
     d.finish_turn(WorkerResult::Suppressed).await;
     advance(46_000).await;
@@ -2195,5 +2214,119 @@ async fn driver_closed_user_lane_is_not_polled_again() {
 async fn settle_without_timer() {
     for _ in 0..100 {
         tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn driver_discarded_user_turn_returns_its_transcript() {
+    let mut d = Driver::start(None).await;
+    d.say(&["alpha", "bravo"]).await;
+    let _reply = d.ask("first").await;
+    d.user_turns.try_recv().expect("user turn");
+    d.say(&["charlie"]).await;
+    d.finish_turn(WorkerResult::Discarded).await;
+
+    // With the two returned segments, five more reach the limit of eight.
+    advance(46_000).await;
+    d.say(&BATCH[..5]).await;
+    let turn = d.transcript_turns.try_recv().expect("transcript turn");
+    assert!(
+        turn.content.starts_with("alpha\nbravo\ncharlie\nb0"),
+        "content: {}",
+        turn.content
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn driver_kept_user_turn_does_not_repeat_its_transcript() {
+    let mut d = Driver::start(None).await;
+    d.say(&["alpha", "bravo"]).await;
+    let _reply = d.ask("first").await;
+    d.user_turns.try_recv().expect("user turn");
+    d.finish_turn(WorkerResult::Message {
+        role_is_user_reply: true,
+        content: "partial".to_string(),
+    })
+    .await;
+
+    advance(46_000).await;
+    d.say(&BATCH[..6]).await;
+    assert!(d.transcript_turns.try_recv().is_err(), "count was not restored");
+    d.say(&BATCH[6..]).await;
+    let turn = d.transcript_turns.try_recv().expect("transcript turn");
+    assert!(!turn.content.contains("alpha"), "content: {}", turn.content);
+}
+
+// -----------------------------------------------------------------------
+// process_request - persisted message and cancelled turns
+// -----------------------------------------------------------------------
+
+fn user_turn(typed: &str, pending: &str, cancel: CancelFlag) -> CopilotTurnRequest {
+    CopilotTurnRequest {
+        kind: TurnKind::UserChat,
+        content: compose_user_turn_content(typed, pending),
+        user_message: Some(typed.to_string()),
+        retrieved: None,
+        sampler: SamplerConfig::deterministic(),
+        cancel,
+        reply_tx: None,
+    }
+}
+
+#[test]
+fn user_turn_persists_only_the_typed_message() {
+    let (_tmp, meetings_dir) = make_tmp_meetings_dir();
+    let mid = new_mid();
+    let backend = CapturingBackend::new();
+    let prompts = backend.tails();
+    let mut session = LiveSession::new(backend);
+    session
+        .seed_prefix_typed("sys", &CancelFlag::new())
+        .expect("seed");
+
+    process_request(
+        mid,
+        &mut session,
+        user_turn("who owns it?", "Priya owns the budget", CancelFlag::new()),
+        None,
+        &default_test_markers(),
+        &meetings_dir,
+        &mut 0,
+    );
+
+    let log = ChatStore::find_live(&meetings_dir, mid)
+        .expect("find_live")
+        .expect("live session");
+    assert_eq!(log.messages[0].role, ChatRole::User);
+    assert_eq!(log.messages[0].content, "who owns it?");
+    assert!(prompts.lock().unwrap()[0].contains("Priya owns the budget"));
+}
+
+#[test]
+fn cancelled_user_turn_is_discarded_only_if_the_session_did_not_keep_it() {
+    for keeps_turn in [false, true] {
+        let (_tmp, meetings_dir) = make_tmp_meetings_dir();
+        let mut session = LiveSession::new(CancelBackend::new(keeps_turn));
+        session
+            .seed_prefix_typed("sys", &CancelFlag::new())
+            .expect("seed");
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+
+        let result = process_request(
+            new_mid(),
+            &mut session,
+            user_turn("q", "pending", cancel),
+            None,
+            &default_test_markers(),
+            &meetings_dir,
+            &mut 0,
+        );
+
+        assert_eq!(
+            matches!(result, WorkerResult::Discarded),
+            !keeps_turn,
+            "keeps_turn={keeps_turn}: {result:?}"
+        );
     }
 }

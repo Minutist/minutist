@@ -354,3 +354,72 @@ impl ConversationalTurn for NearFullBackend {
         })
     }
 }
+
+/// A stub whose turns are always cancelled. `keeps_turn` selects whether the
+/// cancel landed during generation (the turn stays in the context) or during
+/// prefill (the context is unchanged).
+pub(crate) struct CancelBackend {
+    keeps_turn: bool,
+    n_past: i32,
+}
+
+impl CancelBackend {
+    pub(crate) fn new(keeps_turn: bool) -> Self {
+        Self {
+            keeps_turn,
+            n_past: 0,
+        }
+    }
+}
+
+impl LiveSessionBackend for CancelBackend {
+    fn prefill_prefix(
+        &mut self,
+        _prefix_text: &str,
+        _cancel: &CancelFlag,
+    ) -> Result<usize, ChatError> {
+        Ok(0)
+    }
+
+    fn refresh(
+        &mut self,
+        _tail_text: &str,
+        _cfg: &SamplerConfig,
+        _cancel: &CancelFlag,
+        _token_cb: &mut dyn FnMut(&str),
+    ) -> Result<RawTurn, ChatError> {
+        unreachable!("the live worker uses converse")
+    }
+
+    fn reset_to_prefix(&mut self) -> Result<(), ChatError> {
+        Ok(())
+    }
+
+    fn has_room_for(&self, _estimated_tokens: usize, _max_gen: usize) -> bool {
+        true
+    }
+
+    fn n_past(&self) -> i32 {
+        self.n_past
+    }
+}
+
+impl ConversationalTurn for CancelBackend {
+    fn converse(
+        &mut self,
+        _role: &str,
+        content: &str,
+        _cfg: &SamplerConfig,
+        _cancel: &CancelFlag,
+        _token_cb: &mut dyn FnMut(&str),
+    ) -> Result<RawTurn, ChatError> {
+        if self.keeps_turn {
+            self.n_past += content.len() as i32;
+        }
+        Ok(RawTurn {
+            text: String::new(),
+            tool_calls: Vec::new(),
+            cancelled: true,
+        })
+    }
+}

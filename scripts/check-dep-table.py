@@ -34,7 +34,7 @@ from pathlib import Path
 # backtick-quoted crate name, but tokens are stripped of them defensively.
 FOOTNOTE_MARKERS = "†‡§※‖¶"
 
-TABLE_HEADER = "| Crate | First phase | May depend on |"
+TABLE_HEADER = "| Crate | May depend on |"
 
 
 def workspace_crates(repo_root: Path) -> dict[str, Path]:
@@ -76,15 +76,15 @@ def parse_dependency_table(components_md: Path) -> dict[str, set[str]]:
         sys.exit(2)
 
     allowed: dict[str, set[str]] = {}
-    # Skip the header row and the `|---|---|---|` separator, then read data
+    # Skip the header row and the `|---|---|` separator, then read data
     # rows until the table ends (a line that no longer starts with '|').
     for line in lines[start + 2 :]:
         if not line.strip().startswith("|"):
             break
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) != 3:
+        if len(cells) != 2:
             continue
-        crate_cell, _phase_cell, deps_cell = cells
+        crate_cell, deps_cell = cells
 
         name_match = re.search(r"`([^`]+)`", crate_cell)
         if not name_match:

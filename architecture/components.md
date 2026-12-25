@@ -16,36 +16,35 @@ unit of agent ownership (see [`domain-ownership.md`](domain-ownership.md)).
 crossing a boundary either flows through trait objects defined in
 `common`, or via the orchestrator wiring everything together.
 
-The explicit cross-component dependencies and the phase each crate first
-appears in:
+The explicit cross-component dependencies:
 
-| Crate | First phase | May depend on |
-|---|---|---|
-| `common` | 1 | (nothing in this workspace) |
-| `audio-capture` | 1 | `common` |
-| `vad-chunker` | 2 | `common` |
-| `asr-transcribe-cpp` | 2 | `common` |
-| `diarizer` | 6 | `common` |
-| `summariser` | 5 | `common` |
-| `notes-crdt` | WS4-B | `common` |
-| `persistence` | 1 (minimal) → 4 (full) | `common`, `notes-crdt` |
-| `model-registry` | 2 | `common` |
-| `settings` | 1 | `common` |
-| `orchestrator` | 1 (minimal) → 2 (live pipeline) | `common`, `audio-capture`, `vad-chunker`, `asr-transcribe-cpp`, `diarizer`, `persistence`, `model-registry`, `settings` |
-| `agent-tools` | 9 | `common`, `persistence`, `notes-crdt`, `rag-retrieval` |
-| `chat-agent` | 9 | `common`, `summariser`, `agent-tools` |
-| `mcp-server` | 10 | `common`, `agent-tools` |
-| `tunnel-client` | WS4-A | (nothing in this workspace) |
-| `account-directory` | B4 | `common`, `sync`, `tunnel-client` |
-| `sync` | WS4-B | `common`, `notes-crdt` |
-| `sync-ffi` | WS4-B (phone) | `common`, `sync`, `notes-crdt` ¶ |
-| `election` | WS4-B (producer-gate) | `common`, `persistence`, `notes-crdt` |
-| `doc-convert` | Attachments WS | `common` |
-| `rag-retrieval` | RAG | `common` |
-| `embedder` | RAG | `common`, `llama-cpp-2` |
-| `ipc-bridge` | 1 | `common`, `orchestrator`, `persistence`, `notes-crdt`, `summariser`, `settings`, `agent-tools`, `chat-agent`, `doc-convert`, `embedder`, `rag-retrieval` |
-| `app-main` (bin) | 1 | `common`, `orchestrator`, `ipc-bridge`, `model-registry`, `settings`, `agent-tools`, `mcp-server`†, `tunnel-client`‡, `sync`§, `election`※, `account-directory`Δ |
-| `headless` (bin) | WS4-B | `common`, `persistence`, `notes-crdt`, `sync`, `tunnel-client`⊕ ‖, `account-directory` |
+| Crate | May depend on |
+|---|---|
+| `common` | (nothing in this workspace) |
+| `audio-capture` | `common` |
+| `vad-chunker` | `common` |
+| `asr-transcribe-cpp` | `common` |
+| `diarizer` | `common` |
+| `summariser` | `common` |
+| `notes-crdt` | `common` |
+| `persistence` | `common`, `notes-crdt` |
+| `model-registry` | `common` |
+| `settings` | `common` |
+| `orchestrator` | `common`, `audio-capture`, `vad-chunker`, `asr-transcribe-cpp`, `diarizer`, `persistence`, `model-registry`, `settings` |
+| `agent-tools` | `common`, `persistence`, `notes-crdt`, `rag-retrieval` |
+| `chat-agent` | `common`, `summariser`, `agent-tools` |
+| `mcp-server` | `common`, `agent-tools` |
+| `tunnel-client` | (nothing in this workspace) |
+| `account-directory` | `common`, `sync`, `tunnel-client` |
+| `sync` | `common`, `notes-crdt` |
+| `sync-ffi` | `common`, `sync`, `notes-crdt` ¶ |
+| `election` | `common`, `persistence`, `notes-crdt` |
+| `doc-convert` | `common` |
+| `rag-retrieval` | `common` |
+| `embedder` | `common`, `llama-cpp-2` |
+| `ipc-bridge` | `common`, `orchestrator`, `persistence`, `notes-crdt`, `summariser`, `settings`, `agent-tools`, `chat-agent`, `doc-convert`, `embedder`, `rag-retrieval` |
+| `app-main` (bin) | `common`, `orchestrator`, `ipc-bridge`, `model-registry`, `settings`, `agent-tools`, `mcp-server`†, `tunnel-client`‡, `sync`§, `election`※, `account-directory`Δ |
+| `headless` (bin) | `common`, `persistence`, `notes-crdt`, `sync`, `tunnel-client`⊕ ‖, `account-directory` |
 
 † `mcp-server` is an UNCONDITIONAL edge of `app-main`: the local MCP server is
 free/always-on (issue 0044, D15), so it compiles in both artifacts — the free

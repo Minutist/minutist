@@ -23,7 +23,8 @@ The model catalogue declares the runtime format and files each consumer opens:
   vision projectors. These GGUFs are not interchangeable with transcribe.cpp
   ASR conversions.
 - sherpa-onnx loads the ONNX segmentation and speaker-embedding models used
-  for diarization.
+  for offline diarization. ONNX Runtime, linked through `ort`, loads the same
+  speaker-embedding model for live labels and voiceprints, and the Silero VAD.
 
 Runtime selection follows the declared catalogue format, not a `.gguf` or
 `.onnx` directory scan. Windows packages isolate transcribe.cpp's GGML in

@@ -81,7 +81,7 @@ pub(crate) async fn build_diarizer(
 ///   model / sherpa load error) → `warn` log, `None`.
 ///
 /// `list_models()` is synchronous, so this is a plain (non-async) fn; the heavy
-/// `EmbeddingExtractor::new` load inside `open` is the caller's responsibility to
+/// `EmbeddingModel::open` load inside `open` is the caller's responsibility to
 /// run off the async executor (the start path drives it on `spawn_blocking`,
 /// mirroring the on-stop diarizer build).
 pub(crate) fn build_online_diarizer(model_registry: &ModelRegistry) -> Option<Arc<OnlineDiarizer>> {

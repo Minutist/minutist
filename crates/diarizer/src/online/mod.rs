@@ -1,6 +1,6 @@
 //! `online` — additive, live speaker labelling.
 //!
-//! A streaming-style speaker labeller that wraps a sherpa `EmbeddingExtractor`
+//! A streaming-style speaker labeller that wraps an [`EmbeddingModel`]
 //! (CAM++ embedding model) behind a `Mutex` and delegates clustering to a pure
 //! [`OnlineClusterer`]. It emits sticky first-seen labels ("A", "B", …) per VAD
 //! segment as the segment closes and NEVER retroactively relabels.
@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use minutist_common::AppResult;
-use sherpa_rs::speaker_id::{EmbeddingExtractor, ExtractorConfig};
 
-use crate::{alpha_label, require_model_file, require_supported_sample_rate, Error, REQUIRED_SAMPLE_RATE};
+use crate::embedding::EmbeddingModel;
+use crate::{alpha_label, require_supported_sample_rate, Error};
 
 use clusterer::{OnlineClusterer, OnlineClustererConfig};
 
@@ -32,15 +32,15 @@ pub struct OnlineDiarizerConfig {
 
 /// The `(extractor, clusterer)` pair guarded by the diarizer's `Mutex`.
 ///
-/// One mutex guards both because `compute_speaker_embedding` takes `&mut self`
+/// One mutex guards both because `EmbeddingModel::embed` takes `&mut self`
 /// AND `OnlineClusterer::assign` takes `&mut self`, and the two run in lockstep
 /// per segment (extract then assign).
 struct OnlineInner {
-    extractor: EmbeddingExtractor,
+    extractor: EmbeddingModel,
     clusterer: OnlineClusterer,
 }
 
-/// Live, streaming-style speaker labeller. Wraps a sherpa `EmbeddingExtractor`
+/// Live, streaming-style speaker labeller. Wraps an [`EmbeddingModel`]
 /// (CAM++ embedding model) behind a `Mutex` and delegates clustering to a pure
 /// [`OnlineClusterer`]. Produces sticky first-seen labels ("A", "B", …); NEVER
 /// retroactively relabels. The on-stop `SherpaDiarizer` pass remains
@@ -50,8 +50,8 @@ pub struct OnlineDiarizer {
     embedding_path: PathBuf,
     #[allow(dead_code)] // retained for symmetry with SherpaDiarizer and Phase-B introspection
     config: OnlineDiarizerConfig,
-    // Mutex because `EmbeddingExtractor::compute_speaker_embedding` takes
-    // `&mut self` and the public `assign_segment` takes `&self` (matches the
+    // Mutex because `EmbeddingModel::embed` takes `&mut self` and the public
+    // `assign_segment` takes `&self` (matches the
     // `SherpaDiarizer` `Mutex<Diarize>` pattern). `OnlineClusterer` is also
     // `&mut`, so one Mutex guards the (extractor, clusterer) pair together.
     inner: Mutex<OnlineInner>,
@@ -60,32 +60,14 @@ pub struct OnlineDiarizer {
 impl OnlineDiarizer {
     /// Open over the speaker-embedding ONNX model.
     ///
-    /// Mirrors [`crate::SherpaDiarizer::open`]'s loading + error mapping: builds
-    /// `ExtractorConfig { model: <path string>, provider: None, num_threads:
-    /// None, debug: false }`, calls `EmbeddingExtractor::new(cfg)`, and maps the
-    /// sherpa `eyre` error to `Error::ModelLoad`.
-    ///
-    /// NOTE: takes ONLY the embedding model path — the online path needs no
+    /// Takes ONLY the embedding model path: the online path needs no
     /// segmentation model (VAD upstream already supplies segment boundaries).
-    ///
-    /// Pre-flight validated ([`require_model_file`]) before the sherpa FFI call.
     pub fn open(embedding_path: &Path, config: OnlineDiarizerConfig) -> AppResult<Self> {
-        require_model_file(embedding_path)?;
-
-        let extractor_config = ExtractorConfig {
-            model: embedding_path.display().to_string(),
-            provider: None,
-            num_threads: None,
-            debug: false,
-        };
-        let extractor = EmbeddingExtractor::new(extractor_config).map_err(|e| Error::ModelLoad {
-            path: embedding_path.display().to_string(),
-            context: format!("{e:?}"),
-        })?;
+        let extractor = EmbeddingModel::open(embedding_path)?;
 
         tracing::debug!(
             target: "diarizer",
-            embedding_size = extractor.embedding_size,
+            embedding_size = extractor.dim(),
             path = %embedding_path.display(),
             "opened online diarizer"
         );
@@ -111,7 +93,7 @@ impl OnlineDiarizer {
     ///    bug — unlike the offline whole-recording path there is no meaningful
     ///    "0 speakers" answer for one segment);
     /// 3. lock the mutex (poison => `Inference`);
-    /// 4. extract the speaker embedding (sherpa `eyre` err => `Inference`);
+    /// 4. extract the speaker embedding;
     /// 5. cluster-assign;
     /// 6. map the sticky index to its label.
     pub fn assign_segment(&self, samples: &[f32], sample_rate: u32) -> AppResult<String> {
@@ -129,14 +111,7 @@ impl OnlineDiarizer {
             .lock()
             .map_err(|_| Error::Inference("online diarizer mutex poisoned".to_string()))?;
 
-        // sherpa takes ownership of the sample buffer; clone the borrowed slice
-        // into an owned Vec for the FFI call.
-        let embedding = inner
-            .extractor
-            .compute_speaker_embedding(samples.to_vec(), REQUIRED_SAMPLE_RATE)
-            .map_err(|e| {
-                Error::Inference(format!("sherpa compute_speaker_embedding failed: {e:?}"))
-            })?;
+        let embedding = inner.extractor.embed(samples)?;
 
         let assignment = inner.clusterer.assign(&embedding)?;
         Ok(alpha_label(assignment.index))
@@ -157,7 +132,7 @@ impl OnlineDiarizer {
     }
 }
 
-/// Stateless speaker-embedding extractor: wraps a sherpa `EmbeddingExtractor`
+/// Stateless speaker-embedding extractor: wraps an [`EmbeddingModel`]
 /// behind a `Mutex` and exposes a pure embedding + centroid surface for
 /// voiceprint enrolment.
 ///
@@ -169,40 +144,20 @@ impl OnlineDiarizer {
 /// entirely outside this type.
 ///
 /// Diarizer-public, deliberately NOT in `common` (mirrors [`crate::SpeakerTurn`]).
-/// `open` mirrors [`OnlineDiarizer::open`] exactly: same `ExtractorConfig` build,
-/// same `EmbeddingExtractor::new`, same `Error::ModelLoad` mapping.
+/// Shares its embedding model code with [`OnlineDiarizer`].
 pub struct VoiceprintExtractor {
     embedding_path: PathBuf,
-    extractor: Mutex<EmbeddingExtractor>,
+    extractor: Mutex<EmbeddingModel>,
 }
 
 impl VoiceprintExtractor {
     /// Open over the speaker-embedding ONNX model.
-    ///
-    /// Mirrors [`OnlineDiarizer::open`]'s loading + error mapping: builds
-    /// `ExtractorConfig { model: <path string>, provider: None, num_threads:
-    /// None, debug: false }`, calls `EmbeddingExtractor::new(cfg)`, and maps the
-    /// sherpa `eyre` error to `Error::ModelLoad`.
-    ///
-    /// Pre-flight validated ([`require_model_file`]) before the sherpa FFI call.
     pub fn open(embedding_path: &Path) -> AppResult<Self> {
-        require_model_file(embedding_path)?;
-
-        let extractor_config = ExtractorConfig {
-            model: embedding_path.display().to_string(),
-            provider: None,
-            num_threads: None,
-            debug: false,
-        };
-        let extractor =
-            EmbeddingExtractor::new(extractor_config).map_err(|e| Error::ModelLoad {
-                path: embedding_path.display().to_string(),
-                context: format!("{e:?}"),
-            })?;
+        let extractor = EmbeddingModel::open(embedding_path)?;
 
         tracing::debug!(
             target: "diarizer",
-            embedding_size = extractor.embedding_size,
+            embedding_size = extractor.dim(),
             path = %embedding_path.display(),
             "opened voiceprint extractor"
         );
@@ -224,9 +179,7 @@ impl VoiceprintExtractor {
     /// `InvalidInput`, matching [`crate::online::OnlineDiarizer::assign_segment`]).
     /// Returns the raw 192-D embedding vector as produced by the CAM++ model;
     /// the caller is responsible for normalising when building a centroid.
-    ///
-    /// sherpa takes ownership of the sample buffer; the borrowed slice is cloned
-    /// into an owned `Vec` for the FFI call (same pattern as `assign_segment`).
+    /// A window shorter than one 25 ms frame is `InvalidInput`.
     pub fn embed(&self, samples: &[f32], sr: u32) -> AppResult<Vec<f32>> {
         require_supported_sample_rate(sr)?;
 
@@ -242,12 +195,7 @@ impl VoiceprintExtractor {
             .lock()
             .map_err(|_| Error::Inference("voiceprint extractor mutex poisoned".to_string()))?;
 
-        extractor
-            .compute_speaker_embedding(samples.to_vec(), REQUIRED_SAMPLE_RATE)
-            .map_err(|e| {
-                Error::Inference(format!("sherpa compute_speaker_embedding failed: {e:?}"))
-            })
-            .map_err(Into::into)
+        extractor.embed(samples).map_err(Into::into)
     }
 
     /// Build a [`crate::Voiceprint`] centroid from one or more audio windows.

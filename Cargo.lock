@@ -1956,7 +1956,9 @@ version = "1.9.3"
 dependencies = [
  "hound",
  "minutist-common",
+ "ort",
  "persistence",
+ "realfft",
  "sherpa-rs",
  "tempfile",
  "thiserror 1.0.69",

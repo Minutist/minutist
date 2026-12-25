@@ -115,11 +115,11 @@ retroactively relabels — live labels are provisional and may disagree
 with the authoritative on-stop pass. Like the offline diarizer it is
 driven from `spawn_blocking`; its public `&self` methods
 (`assign_segment`, `speaker_count`) hold a single `Mutex` over the
-`(EmbeddingExtractor, OnlineClusterer)` pair because sherpa's
-`compute_speaker_embedding` is `&mut self` (the same `&self`-trait-over-
+`(EmbeddingModel, OnlineClusterer)` pair because
+`EmbeddingModel::embed` is `&mut self` (the same `&self`-trait-over-
 `&mut`-engine pattern the offline `Mutex<Diarize>` uses). The clustering
 itself is a pure, FFI-free running-mean-centroid clusterer; only the
-embedding extraction crosses into sherpa. Its cosine-SIMILARITY threshold
+embedding extraction crosses into ONNX Runtime. Its cosine-SIMILARITY threshold
 (`OnlineClustererConfig::default` = 0.25) is the OPPOSITE orientation to the
 offline distance `cluster_threshold` (0.75) and was tuned by a separate sweep
 (2026-06-05) on the same real recording + fixtures: 0.25 is the lowest value

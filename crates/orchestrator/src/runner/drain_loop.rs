@@ -26,7 +26,7 @@ pub(super) fn live_segment_label(
     let diarizer = online_diarizer?;
     // Live diarization is strictly additive and runs INLINE on the runner's
     // drain-loop thread (the one that also drains the sample channel and writes
-    // audio.opus). A panic in the sherpa FFI (or any unwinding panic in
+    // audio.opus). A panic in model inference (or any unwinding panic in
     // `assign_segment`) must therefore NOT escape this function and abort the
     // drain loop — that would stop recording + transcription. `catch_unwind`
     // contains it; the `Mutex` inside `OnlineDiarizer` poisons on a

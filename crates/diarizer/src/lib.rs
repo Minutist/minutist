@@ -69,7 +69,7 @@
 //!
 //! ## Dependency boundary: `common` only
 //!
-//! This crate depends on `minutist-common` and `sherpa-rs` — nothing else. It
+//! `minutist-common` is the only workspace crate this one depends on. It
 //! takes RESOLVED model paths (`&Path`) into [`SherpaDiarizer::open`] /
 //! [`online::OnlineDiarizer::open`] / [`VoiceprintExtractor::open`]; it never
 //! resolves a model id itself. All `model-registry` resolution (locating and
@@ -119,6 +119,8 @@ use std::sync::Mutex;
 use minutist_common::{AppResult, Segment};
 use sherpa_rs::diarize::{Diarize, DiarizeConfig};
 
+#[doc(hidden)] // public only for tests/embedding_parity.rs
+pub mod embedding;
 mod error;
 pub use error::Error;
 

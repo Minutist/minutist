@@ -21,6 +21,11 @@ tracing = { workspace = true }
 # sherpa-onnx offline speaker diarization (segmentation + embedding + clustering).
 # Workspace-pinned =0.6.8 with `download-binaries`; see workspace Cargo.toml.
 sherpa-rs = { workspace = true }
+# Speaker-embedding inference on the ONNX Runtime that vad-rs links: the version
+# and default features must stay identical to vad-rs so only one is built.
+ort = "=2.0.0-rc.12"
+# Pure-Rust real FFT for the embedding's filterbank front end.
+realfft = "3.5"
 
 [dev-dependencies]
 # WAV decoding for the env-var-gated fixtures (`tests/accuracy.rs`,

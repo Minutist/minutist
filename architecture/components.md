@@ -241,7 +241,10 @@ See `crates/asr-transcribe-cpp/src/lib.rs` for implementation detail.
 `SherpaDiarizer` embedding + clustering pipeline that assigns `speaker_id`
 to ASR segments, the additive live `OnlineDiarizer` hint, and the
 voiceprint centroid maths (`Voiceprint`/`VoiceprintExtractor`) built on
-`common::voiceprint_math`.
+`common::voiceprint_math`. Live labels and voiceprints run the CAM++ model on
+ONNX Runtime through `ort`, the same runtime `vad-chunker` uses, not through
+sherpa-onnx. The audio front end reproduces sherpa-onnx's, so voiceprints from
+either are interchangeable (`tests/embedding_parity.rs`).
 
 **Inputs:** the full buffered audio + the segment array from ASR, plus
 resolved model paths. **Outputs:** mutates segments in place, setting

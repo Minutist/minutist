@@ -184,10 +184,11 @@ http = "1"
 # transport is a separate `connected`-gated crate), so it is embedded in BOTH
 # build variants (D-O2.2). Durable whole-state blobs use the lib0 v2 encoding
 # (`encode_state_as_update_v2`), the size-optimised whole-document form (OQ-C /
-# D-O2.4). Pinned to the 0.26 line: 0.27+ uses `if let` guards, which are not
-# stable on the current `stable` toolchain (rust-toolchain.toml tracks floating
-# `stable`), so 0.26 is the latest release that builds here. Revisit when the
-# toolchain has advanced enough to compile 0.27+.
+# D-O2.4). Pinned to the 0.26 line: 0.28 writes integers in a form that a 0.26
+# reader sees as a float, and v1.9.3 and earlier ignore a duration or speaker
+# count written that way. `meta_crdt::get_bigint` accepts both forms, so move to
+# 0.28 (which also rejects malformed updates without panicking) once no linked
+# device runs v1.9.3 or earlier.
 yrs = "0.26"
 
 # WS4-A S3b additions — the app-side tunnel-client (connected tier).

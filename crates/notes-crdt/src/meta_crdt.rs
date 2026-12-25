@@ -473,6 +473,8 @@ fn get_str<T: ReadTxn>(map: &MapRef, txn: &T, key: &str) -> Option<String> {
 fn get_bigint<T: ReadTxn>(map: &MapRef, txn: &T, key: &str) -> Option<i64> {
     match map.get(txn, key) {
         Some(Out::Any(Any::BigInt(i))) => Some(i),
+        // The integer form written by yrs 0.28 and by JavaScript.
+        Some(Out::Any(Any::Number(n))) if n.fract() == 0.0 => Some(n as i64),
         _ => None,
     }
 }
@@ -522,6 +524,22 @@ mod tests {
             }]),
             app_version: "0.1.0".to_string(),
         }
+    }
+
+    #[test]
+    fn integers_are_read_in_either_wire_form() {
+        let doc = Doc::new();
+        let map = doc.get_or_insert_map(META_MAP);
+        {
+            let mut txn = doc.transact_mut();
+            map.insert(&mut txn, K_DURATION_MS, Any::Number(3_600_000.0));
+            map.insert(&mut txn, K_SPEAKER_COUNT, Any::BigInt(3));
+            map.insert(&mut txn, K_TITLE, Any::Number(1.5));
+        }
+        let txn = doc.transact();
+        assert_eq!(get_bigint(&map, &txn, K_DURATION_MS), Some(3_600_000));
+        assert_eq!(get_bigint(&map, &txn, K_SPEAKER_COUNT), Some(3));
+        assert_eq!(get_bigint(&map, &txn, K_TITLE), None);
     }
 
     /// A placeholder like `MeetingFolder::ensure` writes: wrong started_at, zero

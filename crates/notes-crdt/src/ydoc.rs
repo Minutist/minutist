@@ -129,21 +129,36 @@ pub fn encode_ydoc(doc: &Doc) -> Vec<u8> {
         .encode_state_as_update_v2(&StateVector::default())
 }
 
+/// Run a `yrs` operation on bytes from disk or a peer, turning a panic into an
+/// error.
+///
+/// `yrs` can panic on malformed input. A panic would poison the meeting's notes
+/// lock or stop the sync task that handles the peer. Strings that are not UTF-8
+/// are not detected: `yrs` 0.26 does not check them.
+pub fn catch_malformed<T>(
+    what: &str,
+    op: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    // The caller discards anything `op` changed when this returns an error.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(op))
+        .unwrap_or_else(|_| Err(format!("{what}: malformed data")))
+}
+
 /// Decode a `notes.ydoc` lib0 v2 blob into a Yjs [`Doc`].
 ///
 /// Returns an error string when the blob is not a valid lib0 v2 update; the
 /// caller maps it into the crate error type.
 pub fn decode_ydoc(bytes: &[u8]) -> Result<Doc, String> {
-    let doc = Doc::new();
-    // Touch the fragment so it exists even for an empty/edge-case blob.
-    let _ = doc.get_or_insert_xml_fragment(PROSEMIRROR_FRAGMENT);
-    let update = Update::decode_v2(bytes).map_err(|e| format!("decode notes.ydoc v2: {e}"))?;
-    {
-        let mut txn = doc.transact_mut();
-        txn.apply_update(update)
+    catch_malformed("decode notes.ydoc v2", || {
+        let doc = Doc::new();
+        // Touch the fragment so it exists even for an empty/edge-case blob.
+        let _ = doc.get_or_insert_xml_fragment(PROSEMIRROR_FRAGMENT);
+        let update = Update::decode_v2(bytes).map_err(|e| format!("decode notes.ydoc v2: {e}"))?;
+        doc.transact_mut()
+            .apply_update(update)
             .map_err(|e| format!("apply notes.ydoc update: {e}"))?;
-    }
-    Ok(doc)
+        Ok(doc)
+    })
 }
 
 /// Encode a Yjs [`Doc`]'s whole state as a lib0 **v1** update — the byte form
@@ -163,12 +178,16 @@ pub fn encode_state_v1(doc: &Doc) -> Vec<u8> {
 ///
 /// yrs merge is commutative and idempotent, so applying the same or
 /// out-of-order updates converges. Returns an error string when the bytes are
-/// not a valid lib0 v1 update; the caller maps it into the crate error type.
+/// not a valid lib0 v1 update; the caller maps it into the crate error type and
+/// discards `doc`, which may hold part of the update.
 pub fn apply_update_v1(doc: &Doc, update: &[u8]) -> Result<(), String> {
-    let update = Update::decode_v1(update).map_err(|e| format!("decode editor update v1: {e}"))?;
-    let mut txn = doc.transact_mut();
-    txn.apply_update(update)
-        .map_err(|e| format!("apply editor update: {e}"))
+    catch_malformed("apply editor update v1", || {
+        let update =
+            Update::decode_v1(update).map_err(|e| format!("decode editor update v1: {e}"))?;
+        doc.transact_mut()
+            .apply_update(update)
+            .map_err(|e| format!("apply editor update: {e}"))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -635,6 +654,52 @@ mod tests {
         assert!(decode_ydoc(&[0xff, 0x00, 0x13, 0x37]).is_err());
     }
 
+    /// The full-schema document written by a fixed client, so its encodings are
+    /// the same on every run.
+    fn fixed_client_doc() -> Doc {
+        let doc = Doc::with_client_id(1);
+        let fragment = doc.get_or_insert_xml_fragment(PROSEMIRROR_FRAGMENT);
+        let json = full_schema_doc();
+        let mut txn = doc.transact_mut();
+        for (i, node) in json["content"].as_array().unwrap().iter().enumerate() {
+            write_node_into_fragment(&mut txn, &fragment, i as u32, node);
+        }
+        drop(txn);
+        doc
+    }
+
+    #[test]
+    fn a_panic_on_malformed_data_is_an_error() {
+        let result: Result<(), String> = catch_malformed("decode", || panic!("overflow"));
+        assert_eq!(result, Err("decode: malformed data".to_string()));
+    }
+
+    /// Damaged bytes from a peer or a damaged file never unwind into the caller.
+    /// The damage keeps strings valid UTF-8 (see [`catch_malformed`]).
+    #[test]
+    fn damaged_encodings_never_panic() {
+        let doc = fixed_client_doc();
+        let v1 = encode_state_v1(&doc);
+        let v2 = encode_ydoc(&doc);
+        for (bytes, is_v2) in [(&v1, false), (&v2, true)] {
+            let check = |damaged: &[u8]| {
+                if is_v2 {
+                    let _ = decode_ydoc(damaged);
+                } else {
+                    let _ = apply_update_v1(&new_ydoc(), damaged);
+                }
+            };
+            for i in 0..bytes.len() {
+                check(&bytes[..i]);
+                for value in [0x00, 0x7f, bytes[i] ^ 0x01] {
+                    let mut damaged = bytes.clone();
+                    damaged[i] = value;
+                    check(&damaged);
+                }
+            }
+        }
+    }
+
     /// A v1 incremental update produced from one doc applies onto another and
     /// re-derives the merged JSON. This is the Rust side of the editor
     /// interchange contract: the editor produces v1 updates (`Y.encodeStateAsUpdate`
@@ -666,7 +731,7 @@ mod tests {
     /// are distinct and not interchangeable (the silent-corruption guard).
     #[test]
     fn v1_and_v2_encodings_are_distinct() {
-        let doc = json_to_ydoc(&full_schema_doc());
+        let doc = fixed_client_doc();
         let v1 = encode_state_v1(&doc);
         let v2 = encode_ydoc(&doc);
 

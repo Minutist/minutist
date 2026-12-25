@@ -63,6 +63,7 @@ use std::path::Path;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use minutist_common::MeetingId;
+use notes_crdt::ydoc::catch_malformed;
 use notes_crdt::NotesStore;
 use uuid::Uuid;
 use yrs::updates::decoder::Decode;
@@ -195,16 +196,20 @@ fn state_vector_of(v1_state: &[u8]) -> Result<Vec<u8>> {
 /// The minimal lib0-v1 update carrying everything in `v1_state` that the peer
 /// (described by `peer_sv`) has not yet observed.
 fn diff_against(v1_state: &[u8], peer_sv: &[u8]) -> Result<Vec<u8>> {
-    yrs::diff_updates_v1(v1_state, peer_sv)
-        .map_err(|e| Error::Protocol(format!("computing minimal diff: {e}")))
+    catch_malformed("computing minimal diff", || {
+        yrs::diff_updates_v1(v1_state, peer_sv).map_err(|e| format!("computing minimal diff: {e}"))
+    })
+    .map_err(Error::Protocol)
 }
 
 /// Whether a lib0-v1 update carries no changes: no inserted blocks and no
 /// deletions. Such a diff is the peer saying it is already up to date, so
 /// applying it would be a pure no-op merge.
 fn is_noop_update(diff: &[u8]) -> Result<bool> {
-    let update =
-        Update::decode_v1(diff).map_err(|e| Error::Protocol(format!("decoding diff: {e}")))?;
+    let update = catch_malformed("decoding diff", || {
+        Update::decode_v1(diff).map_err(|e| format!("decoding diff: {e}"))
+    })
+    .map_err(Error::Protocol)?;
     Ok(update.is_empty() && update.delete_set().is_empty())
 }
 

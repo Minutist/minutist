@@ -95,7 +95,6 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
 
                 vadChunker = component "vad-chunker" "Silero VAD via vad-rs, plus the smoothing wrapper. Converts a frame stream into silence-bounded AudioChunks with start_ms / end_ms." "Rust crate: crates/vad-chunker"
                 asrTranscribeCpp = component "asr-transcribe-cpp" "Parakeet TDT v3/Ultra, Cohere Transcribe 2 (default), and VoxLingua107 language ID. Owns local sessions, optional routed Auto language switching (Cohere ↔ Ultra) and transcript provenance." "Rust crate: crates/asr-transcribe-cpp"
-                asrParakeet = component "asr-parakeet" "Legacy sherpa-onnx Parakeet implementation. No production orchestrator dependency." "Rust crate: crates/asr-parakeet"
 
                 diarizer = component "diarizer" "sherpa-onnx integration. Offline SherpaDiarizer (implements Diarizer) is the authoritative post-hoc pass on buffered audio after stop. Additive live OnlineDiarizer labels VAD segments during recording via embedding + a pure online clusterer (orchestrator-wired in Phase B, best-effort, overwritten by the on-stop pass)." "Rust crate: crates/diarizer"
 

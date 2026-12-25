@@ -83,7 +83,7 @@
 //! Cargo feature, this crate's workspace membership and its edges to `sync` /
 //! `tunnel-client` / `account-directory` are unconditional, not feature-gated.
 //! A post-launch GPU processing-node role adds `orchestrator` and the
-//! ML-runtime crates (`asr-runtime`, `asr-parakeet`, `diarizer`, `summariser`,
+//! ML-runtime crates (`asr-transcribe-cpp`, `diarizer`, `summariser`,
 //! `model-registry`).
 
 use std::collections::HashMap;

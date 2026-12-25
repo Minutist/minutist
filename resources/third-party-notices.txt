@@ -14,11 +14,6 @@ Models
 These models are not part of the app package. Minutist downloads them
 separately, from the repositories listed here, each under its own licence.
 
-Parakeet TDT 0.6B v3 (int8)
-  Licence: cc-by-4.0 (https://creativecommons.org/licenses/by/4.0/)
-  Repository: https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
-  Attribution: Parakeet TDT 0.6B v3 by NVIDIA (https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changes: converted to ONNX and quantised to int8 for sherpa-onnx.
-
 Parakeet TDT 0.6B v3 (Q8_0)
   Licence: cc-by-4.0 (https://creativecommons.org/licenses/by/4.0/)
   Repository: https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf

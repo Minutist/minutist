@@ -8,7 +8,6 @@ members = [
     "crates/notes-crdt",
     "crates/persistence",
     "crates/model-registry",
-    "crates/asr-parakeet",
     "crates/asr-transcribe-cpp",
     "crates/summariser",
     "crates/diarizer",

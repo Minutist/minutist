@@ -711,82 +711,6 @@ async fn bundled_parakeet_gguf_hash_matches_pinned_manifest() {
     );
 }
 
-// -----------------------------------------------------------------------
-// Test 10: the one-time legacy Parakeet cleanup is explicit and scoped.
-// -----------------------------------------------------------------------
-
-#[tokio::test]
-async fn legacy_parakeet_cleanup_is_inert_while_manifest_entry_is_active() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let legacy_dir = dir.path().join("asr").join("parakeet-tdt-0.6b-v3-int8");
-    tokio::fs::create_dir_all(&legacy_dir)
-        .await
-        .expect("create legacy cache");
-    let sentinel = legacy_dir.join("encoder.int8.onnx");
-    tokio::fs::write(&sentinel, b"legacy model")
-        .await
-        .expect("seed legacy cache");
-
-    let registry = registry_with_entry(
-        dir.path().to_path_buf(),
-        make_entry(
-            "parakeet-tdt-0.6b-v3-int8",
-            "encoder.int8.onnx",
-            "http://example.com/encoder.int8.onnx",
-            b"legacy model",
-        ),
-    );
-
-    assert!(!registry
-        .remove_superseded_parakeet_int8_cache()
-        .await
-        .expect("active legacy entry keeps its cache"));
-    assert!(
-        sentinel.exists(),
-        "active model cache must remain untouched"
-    );
-}
-
-#[tokio::test]
-async fn legacy_parakeet_cleanup_removes_only_the_superseded_cache() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let legacy_dir = dir.path().join("asr").join("parakeet-tdt-0.6b-v3-int8");
-    let retained_dir = dir.path().join("asr").join("other-asr-model");
-    tokio::fs::create_dir_all(&legacy_dir)
-        .await
-        .expect("create legacy cache");
-    tokio::fs::create_dir_all(&retained_dir)
-        .await
-        .expect("create retained cache");
-    tokio::fs::write(legacy_dir.join("encoder.int8.onnx"), b"legacy model")
-        .await
-        .expect("seed legacy cache");
-    let retained_file = retained_dir.join("model.gguf");
-    tokio::fs::write(&retained_file, b"current model")
-        .await
-        .expect("seed retained cache");
-
-    let registry = registry_with_entry(
-        dir.path().to_path_buf(),
-        make_entry(
-            "other-asr-model",
-            "model.gguf",
-            "http://example.com/model.gguf",
-            b"current model",
-        ),
-    );
-
-    assert!(registry
-        .remove_superseded_parakeet_int8_cache()
-        .await
-        .expect("inactive legacy cache removal succeeds"));
-    assert!(!legacy_dir.exists(), "only the legacy cache is removed");
-    assert!(
-        retained_file.exists(),
-        "an unrelated model cache must remain untouched"
-    );
-}
-
 #[tokio::test]
 async fn retired_asr_models_refuse_new_downloads_but_keep_local_installs() {
     let mock_server = MockServer::start().await;
@@ -799,28 +723,18 @@ async fn retired_asr_models_refuse_new_downloads_but_keep_local_installs() {
         .await;
     let url = format!("{}/model.bin", mock_server.uri());
 
-    for (id, purpose) in [
-        (
-            "parakeet-tdt-0.6b-v3-q8_0",
-            Some(ModelPurpose::ParakeetTdtV3),
-        ),
-        // The superseded sherpa-onnx build carries no purpose — matched by id.
-        ("parakeet-tdt-0.6b-v3-int8", None),
-    ] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut entry = make_entry(id, "model.bin", &url, &content);
-        entry.purpose = purpose;
-        let registry = registry_with_entry(dir.path().to_path_buf(), entry);
-
-        let err = registry
-            .ensure(&ModelId::from(id))
-            .await
-            .expect_err("a retired ASR model must never download");
-        assert!(
-            matches!(err, AppError::Unsupported { .. }),
-            "{id}: expected an Unsupported refusal, got {err:?}"
-        );
-    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut entry = make_entry("parakeet-tdt-0.6b-v3-q8_0", "model.bin", &url, &content);
+    entry.purpose = Some(ModelPurpose::ParakeetTdtV3);
+    let registry = registry_with_entry(dir.path().to_path_buf(), entry);
+    let err = registry
+        .ensure(&ModelId::from("parakeet-tdt-0.6b-v3-q8_0"))
+        .await
+        .expect_err("a retired ASR model must never download");
+    assert!(
+        matches!(err, AppError::Unsupported { .. }),
+        "expected an Unsupported refusal, got {err:?}"
+    );
 
     // An already-installed legacy model keeps resolving from the cache.
     let dir = tempfile::tempdir().expect("tempdir");

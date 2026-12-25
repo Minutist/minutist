@@ -19,20 +19,8 @@ use crate::error::Error;
 /// Minimum interval between `ModelDownloadProgress` events — enforces 10 Hz cap.
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Cache directory left by the sherpa-onnx Parakeet backend after the
-/// transcribe.cpp migration. This identifier is intentionally specific: this
-/// crate does not implement generic downloaded-model garbage collection.
-const SUPERSEDED_PARAKEET_INT8_MODEL_ID: &str = "parakeet-tdt-0.6b-v3-int8";
-
 fn is_retired_asr(entry: &ModelManifestEntry) -> bool {
-    if entry.kind != ModelKind::Asr {
-        return false;
-    }
-    if entry.purpose == Some(ModelPurpose::ParakeetTdtV3) {
-        return true;
-    }
-    // The superseded sherpa-onnx int8 build predates purposes.
-    entry.id.0 == SUPERSEDED_PARAKEET_INT8_MODEL_ID
+    entry.kind == ModelKind::Asr && entry.purpose == Some(ModelPurpose::ParakeetTdtV3)
 }
 
 /// Outcome of an in-flight download, published by the owning task to all
@@ -80,32 +68,6 @@ impl ModelRegistry {
     /// pre-downloaded models in dev / CI.
     pub fn cache_root(&self) -> &Path {
         &self.cache_root
-    }
-
-    /// Remove the legacy sherpa-onnx Parakeet cache after an explicit
-    /// user-confirmed migration cleanup.
-    ///
-    /// This remains inert while the legacy model is present in the active
-    /// manifest. A5 removes that entry and wires this method to the UI's
-    /// confirmation flow; nothing invokes it during A3.
-    pub async fn remove_superseded_parakeet_int8_cache(&self) -> AppResult<bool> {
-        if self
-            .manifest
-            .iter()
-            .any(|entry| entry.id.0 == SUPERSEDED_PARAKEET_INT8_MODEL_ID)
-        {
-            return Ok(false);
-        }
-
-        let legacy_dir = self
-            .cache_root
-            .join("asr")
-            .join(SUPERSEDED_PARAKEET_INT8_MODEL_ID);
-        match tokio::fs::remove_dir_all(legacy_dir).await {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(Error::Io(error).into()),
-        }
     }
 
     /// Snapshot status of all known models.

@@ -78,12 +78,6 @@ MODEL_LICENCE_URLS = {
 }
 # Attribution for CC BY models. Parakeet Ultra's comes from README.md.
 MODEL_ATTRIBUTION = {
-    "parakeet-tdt-0.6b-v3-int8": (
-        "Parakeet TDT 0.6B v3 by NVIDIA "
-        "(https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), licensed under "
-        "CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). Changes: "
-        "converted to ONNX and quantised to int8 for sherpa-onnx."
-    ),
     "parakeet-tdt-0.6b-v3-q8_0": (
         "Parakeet TDT 0.6B v3 by NVIDIA "
         "(https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), licensed under "

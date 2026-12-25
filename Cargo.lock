@@ -321,17 +321,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "asr-parakeet"
-version = "1.9.3"
-dependencies = [
- "minutist-common",
- "sherpa-rs",
- "tempfile",
- "thiserror 1.0.69",
- "tracing",
-]
-
-[[package]]
 name = "asr-transcribe-cpp"
 version = "1.9.3"
 dependencies = [

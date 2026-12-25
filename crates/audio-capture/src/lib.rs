@@ -13,8 +13,7 @@
 //! # Sample rate
 //!
 //! All output is 16 kHz mono, the ASR pipeline's standard rate, so downstream
-//! consumers (`vad-chunker`, `asr-transcribe-cpp`, `asr-parakeet`) never
-//! resample.
+//! consumers (`vad-chunker`, `asr-transcribe-cpp`) never resample.
 //!
 //! # Back-pressure
 //!

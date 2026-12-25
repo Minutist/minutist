@@ -414,8 +414,6 @@ Three ASR model families sit behind `common::AsrBackend`. `asr-transcribe-cpp` r
 - **Parakeet Ultra** (the current Parakeet route): the same 25 European languages and native word timestamps as v3, with one behavioural difference — Ultra never receives a recogniser language hint (it fails natively with status 10 on any hint, including `"auto"`), so the user's choice reaches provenance only. v3 and Ultra share one catalogue language list (`parakeet_ultra_supports`).
 - **Cohere Transcribe 2 Nano** (default) and **Full** (optional): `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`, `vi`, `ar`. Verbatim output with native word timing.
 
-`asr-parakeet` is the legacy sherpa-onnx int8 Parakeet crate, pending A5 deletion. It is not selectable; the selectable `parakeet_tdt_v3` route runs on transcribe.cpp's v3 GGUF, not on the legacy crate.
-
 VoxLingua107 ECAPA (`lang-id-voxlingua107-ecapa-q8_0`) is a language-identification model, not a recogniser. Its output is a routing estimate only and is never reported as a detected language.
 
 `settings.asr_model_selection: AsrModelSelection` is the persistent model contract. Its variants are Auto, Parakeet TDT v3, Parakeet Ultra, Cohere Nano, Cohere Full, Routed Nano, and Routed Full. A settings file holding `qwen_06b` or `qwen_17b` loads as Auto with its other settings kept. The selection is resolved once at recording start and for every offline ASR entry point by `runner::resolve_asr_config`; its pure route is `common::asr_engine_for_selection(language, selection)`:
@@ -431,26 +429,6 @@ Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet (v3 
 The UI checks local availability before enabling Start. Auto's only installed fallback is Parakeet v3, for the languages it covers. Forced choices require the selected model. Routed auto-detection needs the chosen Cohere size, Ultra and VoxLingua107. A manual language bypasses identification and requires only the matching engine. The UI offers downloads only for current models. If all permitted models disappear after recording starts, the worker reports the error once and retries on later flushes.
 
 Once the permitted models are cached, recognition runs on-device without network access. No recognition of every language is guaranteed: each engine has its own language list, and audio outside all of them is not guaranteed to be recognised.
-
-## FFI null-safety at C-API boundaries
-
-`asr-parakeet` calls into sherpa-onnx's C API directly (`sherpa-rs`'s `sys`
-feature, `sherpa_rs_sys`, `unsafe extern "C"` functions) rather than through
-the safe Rust wrapper, because the wrapper drops per-token timestamps (see
-`components.md` — `asr-parakeet` "Timestamps"). `diarizer` depends on
-`sherpa-rs` without the `sys` feature and uses only the safe wrapper
-(`EmbeddingExtractor`, `Diarize`); it has no raw C-API call sites, so this
-section does not apply to it. None of `SherpaOnnxCreateOfflineStream`,
-`SherpaOnnxGetOfflineStreamResult`, or the `SherpaOnnxOfflineRecognizerResult`
-fields it returns (`text`, `tokens`, `timestamps`) are documented as
-infallible. Every pointer such a call returns MUST be null-checked before it is
-read or passed to `CStr::from_ptr` / `slice::from_raw_parts`; a null read
-segfaults the whole process instead of surfacing a recoverable error. A null
-result maps to `AppError::Inference` (crate-specific caller-facing error,
-naming the failing C API call) rather than propagating a fabricated model
-output. This binds any future direct C-API call added to `asr-parakeet`. If
-`diarizer` ever gains a raw C-API call site, it falls under this same rule and
-this section must be updated to cover it.
 
 ## Notes paragraph-anchor clock
 

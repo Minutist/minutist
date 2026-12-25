@@ -13,18 +13,14 @@
 //! [`transcribe_cpp::Session::run`] repeatedly: this is the crate's own
 //! documented usage pattern (its quickstart example shows exactly this), not a
 //! per-call reconstruction. `run` is a one-shot offline decode; nothing about
-//! it requires a fresh session per call the way sherpa-onnx's stream object
-//! did.
+//! it requires a fresh session per call.
 //!
-//! # Segment boundaries are tighter than the old sherpa-onnx path
+//! # Segment boundaries
 //!
-//! `asr-parakeet` always claimed the whole chunk as one untrimmed segment
-//! (sherpa's `transcribe()` had no segment-level timing, only per-token).
 //! transcribe.cpp's own segmentation trims leading/trailing silence within
 //! the buffer (verified directly: a chunk with ~240ms of leading silence
-//! yields a segment starting at ~240ms, not 0). Callers that assumed a
-//! Parakeet segment always spans the full requested chunk (there were none
-//! inside this crate) should not carry that assumption forward.
+//! yields a segment starting at ~240ms, not 0), so a segment does not
+//! necessarily span the full requested chunk.
 //!
 //! # Output guard
 //!
@@ -154,9 +150,8 @@ fn map_run_error(backend: &str, err: transcribe_cpp::Error) -> AppError {
 /// degenerate-repetition guard at both the whole-transcript level and to each
 /// segment's text independently.
 ///
-/// The whole-transcript check matters because `asr-parakeet` (this guard's
-/// origin) always emitted one segment per chunk, so a chunk-wide check WAS a
-/// per-segment check there. transcribe.cpp does its own segmentation:
+/// The whole-transcript check matters because transcribe.cpp does its own
+/// segmentation:
 /// starved/discontinuous audio can decode as several short segments, each
 /// individually under `REPEAT_MIN_WORDS`/`PHRASE_MIN_WORDS`, that are
 /// collectively a repetition runaway. Checking `transcript.text` first
@@ -384,8 +379,8 @@ fn run_chunk(
 }
 
 // ---------------------------------------------------------------------------
-// Degenerate-repetition guard (shared by both engines; ported unchanged from
-// asr-parakeet; the logic is text-only and engine-agnostic)
+// Degenerate-repetition guard (shared by both engines; the logic is text-only
+// and engine-agnostic)
 // ---------------------------------------------------------------------------
 
 /// Minimum word count before the single-word-runaway branch fires: short
@@ -473,11 +468,8 @@ pub struct ParakeetConfig {
 impl ParakeetConfig {
     /// Derives `n_threads` from the host CPU core count, capped at 6, rather
     /// than defaulting to `0` (library default, effectively "all cores").
-    /// Ported from the old `asr-parakeet` crate's `ParakeetConfig::new`: a
-    /// fixed 4 left the 0.6B model riding the real-time edge on the target
-    /// APU, and the cap leaves cores for VAD, diarization, the UI, and the
-    /// OS. The rationale is model-and-host-specific, not tied to the old
-    /// sherpa-onnx runtime, so it survives the swap to transcribe.cpp.
+    /// A fixed 4 leaves the 0.6B model riding the real-time edge on the target
+    /// APU, and the cap leaves cores for VAD, diarization, the UI, and the OS.
     pub fn new(model_path: impl Into<PathBuf>) -> Self {
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get())

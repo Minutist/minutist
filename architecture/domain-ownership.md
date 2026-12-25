@@ -17,7 +17,6 @@ role when work is parallel.
 | `common` | architecture-owner | `crates/common/**` | This file too. Adding a type / trait is an architectural change. | Nothing — it's the leaf. |
 | `audio-capture` | audio-engineer | `crates/audio-capture/**` | This file too if changing the capture contract. | `common` |
 | `vad-chunker` | audio-engineer | `crates/vad-chunker/**` | Same | `common` |
-| `asr-parakeet` | ml-runtime-engineer | `crates/asr-parakeet/**` | Same | `common` |
 | `asr-transcribe-cpp` | ml-runtime-engineer | `crates/asr-transcribe-cpp/**` | Same | `common` |
 | `diarizer` | ml-runtime-engineer | `crates/diarizer/**` | Same | `common` |
 | `summariser` | ml-runtime-engineer | `crates/summariser/**` | Same | `common` |
@@ -111,11 +110,10 @@ back-pressure model for the live pipeline.
 ### `ml-runtime-engineer`
 
 Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp` for Parakeet,
-Cohere and VoxLingua107 language ID), the legacy A5 deletion target
-(`asr-parakeet`), diarization
-(`diarizer`), summarisation (`summariser`), model registry, RAG retrieval
-(`rag-retrieval`, `embedder`), and the chat-agent turn engine (`chat-agent`) —
-see the domain table above for the authoritative list.
+Cohere and VoxLingua107 language ID), diarization (`diarizer`), summarisation
+(`summariser`), model registry, RAG retrieval (`rag-retrieval`, `embedder`), and
+the chat-agent turn engine (`chat-agent`) — see the domain table above for the
+authoritative list.
 Knowledge expected: `transcribe-cpp`, `llama-cpp-2` text and vision APIs,
 `sherpa-onnx`, model file formats, and ONNX vs GGUF tradeoffs.
 

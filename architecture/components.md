@@ -24,7 +24,6 @@ appears in:
 | `common` | 1 | (nothing in this workspace) |
 | `audio-capture` | 1 | `common` |
 | `vad-chunker` | 2 | `common` |
-| `asr-parakeet` | 8 | `common` |
 | `asr-transcribe-cpp` | 2 | `common` |
 | `diarizer` | 6 | `common` |
 | `summariser` | 5 | `common` |
@@ -198,16 +197,6 @@ not a `model-registry` download.
 **Dependency shape:** `common`-only leaf.
 
 See `crates/vad-chunker/src/lib.rs` for implementation detail.
-
-### `asr-parakeet`
-**Crate:** `crates/asr-parakeet`
-
-Legacy sherpa-onnx Parakeet TDT v3 implementation. It remains in the workspace
-only until A5 deletes it; production orchestrator code no longer depends on it.
-The selectable `parakeet_tdt_v3` route runs on transcribe.cpp's v3 GGUF,
-not on this crate.
-
-**Dependency shape:** `common`-only leaf.
 
 ### `asr-transcribe-cpp`
 **Crate:** `crates/asr-transcribe-cpp`

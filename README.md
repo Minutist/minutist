@@ -72,7 +72,6 @@ crates/
   audio-capture/  cpal capture + device enumeration
   vad-chunker/    Silero VAD + batched-VAD chunking
   asr-transcribe-cpp/  Cohere Transcribe 2, Parakeet Ultra, VoxLingua107 and legacy Parakeet v3
-  asr-parakeet/   legacy sherpa-onnx Parakeet TDT, pending deletion
   diarizer/       sherpa-onnx speaker diarization (opt-in, on by default)
   summariser/     llama-cpp-2 text-LLM summarisation
   notes-crdt/     Yjs (yrs) notes CRDT + meeting-folder layout (the mobile-cross-compilable leaf)

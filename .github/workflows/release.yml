@@ -79,7 +79,8 @@ jobs:
       matrix:
         include:
           - platform: linux
-            os: ubuntu-latest
+            # The AppImage needs at least the glibc of the image that builds it.
+            os: ubuntu-24.04
             features: vulkan
           - platform: macos
             os: macos-latest
@@ -130,7 +131,8 @@ jobs:
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-rust
+          # Objects built against a newer glibc do not link on an older image.
+          prefix-key: v1-rust-${{ matrix.os }}
           save-if: false
           cache-directories: |
             ~/.cache/ort.pyke.io

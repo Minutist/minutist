@@ -28,6 +28,8 @@ notes-crdt = { path = "../notes-crdt" }
 chrono = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
+# tokio_util::sync::CancellationToken, the election loop's stop signal.
+tokio-util = "0.7"
 tracing = { workspace = true }
 
 [dev-dependencies]

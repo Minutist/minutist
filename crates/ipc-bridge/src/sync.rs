@@ -99,12 +99,9 @@ pub trait SyncControl: Send + Sync {
     ///
     /// `true` starts the engine if it is not already running or starting
     /// (idempotent — a re-enable, or a race between two calls, never
-    /// double-spawns it). `false` persists the disabled setting via
-    /// `settings.connector_enabled`; an implementation MAY leave an
-    /// already-started engine running (there is no requirement here to tear
-    /// one down — see [`DisabledSync`] and the connected implementation's doc
-    /// for what each actually does). Never errors: a start failure is logged
-    /// and reflected in [`Self::status`].
+    /// double-spawns it). `false` stops a running engine and returns once it is
+    /// down; a later `true` starts a new one. Never errors: a start or stop
+    /// failure is logged, and a start failure is reflected in [`Self::status`].
     async fn set_enabled(&self, enabled: bool) -> AppResult<()>;
 
     /// The device-confirmation snapshot for the Settings → Sync pane (0054

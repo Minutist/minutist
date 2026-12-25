@@ -1898,8 +1898,12 @@ impl SyncEngine {
     }
 
     /// Shut the router (and its endpoint) down gracefully, draining in-flight
-    /// connections. Idempotent at the iroh layer.
-    pub async fn shutdown(self) -> Result<()> {
+    /// connections. The router shuts down each protocol handler, and the blobs
+    /// one closes the blob store and releases its on-disk database, so another
+    /// engine can then open the same meetings root. Store and dial calls made
+    /// through other references to this engine fail afterwards. Calling it
+    /// again is a no-op.
+    pub async fn shutdown(&self) -> Result<()> {
         self.router
             .shutdown()
             .await
@@ -1916,11 +1920,10 @@ impl SyncEngine {
 /// reachability.
 ///
 /// Ownership contract: this sink and the account-refresh loop future both hold a
-/// strong [`Arc<SyncEngine>`]. A consumer reclaiming sole ownership at shutdown for
-/// a graceful drain (`Arc::into_inner` into an owning `shutdown(self)`) must await
-/// the loop future's exit first; a signal-only cancel leaves a second strong ref
-/// and the reclaim silently skips the graceful path. No `RefreshSink` method may
-/// move this `Arc` into a task outliving the loop future.
+/// strong [`Arc<SyncEngine>`]. [`SyncEngine::shutdown`] works while they exist; a
+/// consumer stops the loop first so that no poll runs against a shut-down engine.
+/// No `RefreshSink` method may move this `Arc` into a task outliving the loop
+/// future.
 pub struct SyncEngineRefreshSink {
     engine: Arc<SyncEngine>,
 }

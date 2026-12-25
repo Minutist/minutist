@@ -149,18 +149,16 @@ pub async fn run_lifecycle_subscriber(
 /// (not `tokio::spawn`): it is started from app-main's engine-startup task, and
 /// Tauri's async runtime is tokio-backed.
 ///
-/// The task holds no `JoinHandle` or cancellation token — it exits when the
-/// engine's broadcast sender drops (`Closed`). This assumes engine startup is
-/// once per process (app-main's `ConnectedSync` binds once); a future
-/// engine-restart path MUST cancel or join this task before dropping the old
-/// engine, or it would orphan a subscriber.
+/// The task exits when the engine's broadcast sender drops (`Closed`). Other
+/// references can keep an engine alive after it is shut down, so a caller that
+/// stops an engine aborts the returned handle.
 pub fn spawn_lifecycle_subscriber(
     rx: broadcast::Receiver<(MeetingId, ProcessingLifecycle, DeletionState)>,
     meetings_dir: PathBuf,
     index: Arc<MeetingIndex>,
     event_tx: broadcast::Sender<AppEvent>,
-) {
-    tauri::async_runtime::spawn(run_lifecycle_subscriber(rx, meetings_dir, index, event_tx));
+) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(run_lifecycle_subscriber(rx, meetings_dir, index, event_tx))
 }
 
 #[cfg(test)]

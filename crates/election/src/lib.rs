@@ -67,6 +67,7 @@ use minutist_common::{
 };
 use persistence::meeting_ops::{apply_own_processing_if_not_superseded, update_metadata_if, MetaUpdate};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// Tuning for the election loop. Durations are read from `MINUTIST_ELECTION_*`
 /// (milliseconds) by [`ElectionConfig::from_env`], else the §10/§7 defaults.
@@ -264,8 +265,11 @@ fn scan_candidates(meetings_root: &Path, now: DateTime<Utc>) -> Vec<MeetingId> {
 // The loop
 // ---------------------------------------------------------------------------
 
-/// Run the election loop until cancelled (the task is dropped). On a
-/// [`Capability::ParkSyncOnly`] host it parks forever and never claims.
+/// Run the election loop until `cancel` is cancelled. On a
+/// [`Capability::ParkSyncOnly`] host it parks and never claims.
+///
+/// A cancel never interrupts a claimed meeting: the running `process()` and its
+/// follow-up writes complete, and the loop returns before the next candidate.
 ///
 /// Each poll: scan the meetings on disk, and for every claimable one attempt a
 /// claim → process → `Processed`. A per-meeting failure is logged and skipped so
@@ -275,15 +279,16 @@ pub async fn run_election_loop(
     driver: Arc<dyn ElectionDriver>,
     meetings_root: PathBuf,
     capability: Capability,
+    cancel: CancellationToken,
 ) {
     if capability == Capability::ParkSyncOnly {
         tracing::info!(target: "election", "sync-only host: parking (never claims)");
-        std::future::pending::<()>().await;
+        cancel.cancelled().await;
         return;
     }
     let host = driver.host_ref();
     tracing::info!(target: "election", host = %host.0, "election loop started");
-    loop {
+    while !cancel.is_cancelled() {
         // Scan THEN sleep, so a freshly-eligible host claims an already-pending
         // meeting on startup rather than waiting a full poll interval first. The
         // scan is blocking `std::fs` work (a directory listing plus a
@@ -300,6 +305,9 @@ pub async fn run_election_loop(
             Vec::new()
         });
         for id in candidates {
+            if cancel.is_cancelled() {
+                return;
+            }
             if let Err(e) =
                 try_elect_and_process(Arc::clone(&driver), &host, &meetings_root, id, &config)
                     .await
@@ -307,7 +315,9 @@ pub async fn run_election_loop(
                 tracing::warn!(target: "election", meeting_id = %id.0, error = %e, "election attempt failed");
             }
         }
-        tokio::time::sleep(config.poll).await;
+        cancel
+            .run_until_cancelled(tokio::time::sleep(config.poll))
+            .await;
     }
 }
 
@@ -1069,6 +1079,7 @@ mod tests {
             driver,
             root.to_path_buf(),
             Capability::Eligible,
+            CancellationToken::new(),
         ));
 
         // Wait (bounded) for the adopted meeting to reach `Processed`. The loop
@@ -1101,6 +1112,59 @@ mod tests {
             Some(ProcessingLifecycle::PendingProcessing),
             "a candidate whose audio has not synced in must stay PendingProcessing"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_process_finishes_that_meeting_and_takes_no_other() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let root = tmp.path();
+        let ids = [MeetingId::new(), MeetingId::new()];
+        for id in ids {
+            seed(root, id, ProcessingLifecycle::PendingProcessing).await;
+            std::fs::write(root.join(id.0.to_string()).join("audio.opus"), b"opus")
+                .expect("write audio.opus");
+        }
+
+        let mock = Arc::new(MockDriver {
+            host: "m".into(),
+            process_delay: Duration::from_millis(100),
+            ..Default::default()
+        });
+        let driver: Arc<dyn ElectionDriver> = mock.clone();
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn(run_election_loop(
+            cfg(),
+            driver,
+            root.to_path_buf(),
+            Capability::Eligible,
+            cancel.clone(),
+        ));
+
+        // The claim-time advertise marks the first meeting as taken.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mock.advertises.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("a meeting must be claimed");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("the loop must return after a cancel")
+            .expect("loop task joins");
+
+        assert_eq!(mock.processes.load(Ordering::SeqCst), 1);
+        let states = ids.map(|id| read_processing(root, id));
+        let processed = states
+            .iter()
+            .filter(|s| matches!(s, Some(ProcessingLifecycle::Processed { .. })))
+            .count();
+        let pending = states
+            .iter()
+            .filter(|s| matches!(s, Some(ProcessingLifecycle::PendingProcessing)))
+            .count();
+        assert_eq!((processed, pending), (1, 1));
     }
 
     #[tokio::test]

@@ -13,12 +13,18 @@
 //! runtime to block on) when `settings.connector_enabled` is already set at
 //! construction time (a device that was signed in on a previous run). A
 //! signed-out launch leaves the engine unbuilt and the status
-//! [`SyncStatus::Disabled`] until [`SyncControl::set_enabled`] is called (F5) —
-//! from [`crate::account::ConnectedAccount::poll_pairing`] on a successful
-//! sign-in, or from `sign_out` to turn it back off. Both paths converge
-//! on the same idempotent [`ConnectedSync::request_start`]: a start is
-//! requested at most once (guarded by an atomic flag), so construction-time
-//! auto-start and a later sign-in can never double-spawn the engine.
+//! [`SyncStatus::Disabled`] until [`SyncControl::set_enabled`] is called (F5):
+//! `true` on a successful sign-in, `false` on `sign_out`. Construction-time
+//! auto-start and sign-in converge on [`ConnectedSync::request_start`], which
+//! starts at most one engine until it is stopped.
+//!
+//! `set_enabled(false)` cancels the bind's background loops, shuts the engine
+//! down and returns the status to `Disabled`; a later `set_enabled(true)` binds
+//! a new engine. An election pass that is processing a meeting is left to
+//! finish on its own, and its later sync calls fail. Start and stop are
+//! serialised, so a stop during a bind waits for the bind and then tears it
+//! down.
+//!
 //! Startup:
 //!
 //! 1. loads (or generates) the device [`DeviceIdentity`] under the app-data BASE
@@ -45,7 +51,7 @@
 //! blobs) — and emits these as it runs.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use async_trait::async_trait;
@@ -59,6 +65,7 @@ use sync::{
 };
 use tokio::sync::broadcast;
 use tokio::sync::Mutex;
+use tauri::async_runtime::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// The environment variable carrying the self-hosted relay's access token. Takes
@@ -71,6 +78,13 @@ const RELAY_TOKEN_ENV: &str = "MINUTIST_SYNC_TOKEN";
 /// directory to discover newly-registered peers.
 const ACCOUNT_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long a stop waits for the cancelled account-refresh loop to exit before
+/// aborting it.
+const ACCOUNT_LOOP_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a stop waits for the engine to drain its connections and close.
+const ENGINE_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// The mutable runtime state, guarded by one async mutex held only briefly. A
 /// `sync_now` clones the engine `Arc` out under the lock and runs the per-peer
 /// notes + media reconciliation without holding it, re-locking only to flip the
@@ -81,20 +95,12 @@ struct Runtime {
     /// connector is disabled or before the background bind completes.
     engine: Option<Arc<SyncEngine>>,
     status: SyncStatus,
-    /// The cancellation token for the current bind's account-refresh loop v2,
-    /// which `select!`s on `cancelled()`. It is the single shared token that
-    /// closes issue 0029 item 1's shared-cancel on the desktop, and being
-    /// latching, a cancel fired mid-loop-body (between `select!` iterations)
-    /// is not missed.
-    ///
-    /// The `replace()` below `cancel()`s a prior token before adopting the new
-    /// one, but that path is NOT reachable today: `start_requested` is a one-shot
-    /// latch, so the engine binds exactly once and `replace()` always sees `None`
-    /// — `prev.cancel()` never fires on a live loop. `cancel()` is the correct
-    /// primitive for WHEN the deferred `set_enabled(false)` re-bind/teardown path
-    /// lands (which also needs to AWAIT both tasks' exit — see that follow-up);
-    /// today only shutdown (dropping the tasks) stops the loops.
+    /// Cancels the current bind's account-refresh loop and election loop.
     stop: Option<CancellationToken>,
+    /// The current bind's account-refresh loop, present when signed in.
+    account_loop: Option<JoinHandle<()>>,
+    /// The current bind's lifecycle subscriber.
+    subscriber: Option<JoinHandle<()>>,
 }
 
 /// The collaborators the producer-gate election loop needs, passed in from
@@ -126,12 +132,16 @@ pub struct ConnectedSync {
     /// keeps `index.db`'s `deleted_at` mirror in step, exactly like the rest
     /// of the app's writers.
     index: Arc<ipc_bridge::MeetingIndex>,
-    /// Guards [`Self::request_start`] so the engine is started at most once:
-    /// construction with the connector already enabled, and a later runtime
-    /// [`SyncControl::set_enabled`] (F5), both funnel through it — whichever
-    /// wins the atomic swap spawns the bind; the other (or a racing duplicate
-    /// call) is a no-op.
+    /// Set while an engine is requested, binding or running, so
+    /// [`Self::request_start`] spawns at most one bind. Cleared by a failed
+    /// bind and by [`Self::stop_engine`].
     start_requested: AtomicBool,
+    /// Held across a whole bind and a whole teardown. Separate from `runtime`,
+    /// which `status()` locks briefly.
+    lifecycle: Mutex<()>,
+    /// Counts stops. A start captures it when requested and does nothing if a
+    /// stop has been requested since.
+    stop_generation: AtomicU64,
     /// Set once, immediately after construction, so [`Self::request_start`] (an
     /// `&self` method — trait methods never see the owning `Arc`) can obtain an
     /// owned `Arc<Self>` to move into the spawned bind task.
@@ -180,6 +190,8 @@ impl ConnectedSync {
                 engine: None,
                 status: SyncStatus::Disabled,
                 stop: None,
+                account_loop: None,
+                subscriber: None,
             })),
             election,
             settings,
@@ -187,6 +199,8 @@ impl ConnectedSync {
             meetings_dir,
             index,
             start_requested: AtomicBool::new(false),
+            lifecycle: Mutex::new(()),
+            stop_generation: AtomicU64::new(0),
             self_ref: OnceLock::new(),
         });
         let _ = this.self_ref.set(Arc::downgrade(&this));
@@ -194,7 +208,7 @@ impl ConnectedSync {
         if enabled {
             let starter = Arc::clone(&this);
             tauri::async_runtime::spawn(async move {
-                starter.request_start().await;
+                starter.request_start(0).await;
             });
         }
         if signed_in && !persisted_enabled {
@@ -207,17 +221,16 @@ impl ConnectedSync {
         this
     }
 
-    /// Request the engine start, at most once (F5). The first caller — either
-    /// construction with the connector already enabled, or a later
-    /// [`SyncControl::set_enabled(true)`](SyncControl::set_enabled) — wins the
-    /// atomic flag, marks the status [`SyncStatus::Connecting`] synchronously
-    /// (so an immediate `status()` read reflects the request rather than a stale
-    /// `Disabled`), and spawns [`Self::start_engine`] in the background. A
-    /// second call — the engine already running or its bind already in flight —
-    /// is a no-op, so re-enabling an already-started connector can never
-    /// double-spawn the engine or its election loop.
-    async fn request_start(&self) {
-        if self.start_requested.swap(true, Ordering::SeqCst) {
+    /// Request the engine start (F5). Marks the status
+    /// [`SyncStatus::Connecting`] before returning and spawns
+    /// [`Self::start_engine`] in the background. A no-op while an engine is
+    /// already requested, binding or running, or when a stop has been requested
+    /// since `generation` was read from `stop_generation`.
+    async fn request_start(&self, generation: u64) {
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.stop_generation.load(Ordering::SeqCst) != generation
+            || self.start_requested.swap(true, Ordering::SeqCst)
+        {
             return;
         }
         {
@@ -233,29 +246,28 @@ impl ConnectedSync {
             tracing::error!(target: "app-main", "sync: request_start could not upgrade self_ref");
             return;
         };
-        let app_data_base = self.app_data_base.clone();
-        let relay_token = resolve_relay_token(&app_data_base, &self.settings);
-        let meetings_dir = self.meetings_dir.clone();
         tauri::async_runtime::spawn(async move {
-            this.start_engine(app_data_base, meetings_dir, relay_token)
-                .await;
+            let _lifecycle = this.lifecycle.lock().await;
+            if this.stop_generation.load(Ordering::SeqCst) == generation {
+                this.start_engine().await;
+            }
         });
     }
 
-    /// Bind the engine in the background, recording the result on the runtime.
-    /// A failure sets [`SyncStatus::Error`] and emits [`AppEvent::SyncError`];
-    /// it never panics the spawned task.
+    /// Bind the engine, recording the result on the runtime. The caller holds
+    /// `lifecycle`. A failure sets [`SyncStatus::Error`] and emits
+    /// [`AppEvent::SyncError`]; it never panics the spawned task.
     ///
     /// The device identity loads from `app_data_base` (the key lives at the
     /// app-data base, never under `meetings/`); the engine config is built over
     /// `meetings_dir` so the notes protocol resolves
-    /// `{meetings_dir}/{uuid}/notes.ydoc`.
-    async fn start_engine(
-        &self,
-        app_data_base: PathBuf,
-        meetings_dir: PathBuf,
-        relay_token: Option<String>,
-    ) {
+    /// `{meetings_dir}/{uuid}/notes.ydoc`. The relay token and device
+    /// credential are read here, so each bind uses the current sign-in.
+    async fn start_engine(&self) {
+        let app_data_base = self.app_data_base.clone();
+        let meetings_dir = self.meetings_dir.clone();
+        let relay_token = resolve_relay_token(&app_data_base, &self.settings);
+
         let identity = match DeviceIdentity::load_or_generate(&app_data_base) {
             Ok(id) => id,
             Err(e) => {
@@ -322,12 +334,10 @@ impl ConnectedSync {
                     );
                 });
 
-                // One cancellation token shared by this bind's background loops
-                // (the account-refresh loop v2, when account-paired). Stored in
-                // `Runtime` below; a prior bind's token is `cancel()`-led before we
-                // replace it. The single shared token that closes issue 0029 item 1
-                // on the desktop; latching, so a mid-loop cancel is never missed.
+                // One cancellation token shared by this bind's account-refresh and
+                // election loops. Latching, so a mid-iteration cancel is not missed.
                 let stop = CancellationToken::new();
+                let mut account_loop = None;
 
                 // Account-mediated peer discovery (B4) is the desktop's ONLY
                 // peer-discovery mechanism now: when the device is signed in,
@@ -365,14 +375,14 @@ impl ConnectedSync {
                             // on_new_peer first-contact-dials a genuinely-new peer.
                             let sink: Arc<dyn RefreshSink> =
                                 Arc::new(SyncEngineRefreshSink::new(Arc::clone(&engine)));
-                            let stop = stop.clone();
-                            tauri::async_runtime::spawn(run_account_refresh_loop_v2(
-                                source,
-                                self_endpoint,
-                                ACCOUNT_REFRESH_INTERVAL,
-                                stop,
-                                sink,
-                            ));
+                            account_loop =
+                                Some(tauri::async_runtime::spawn(run_account_refresh_loop_v2(
+                                    source,
+                                    self_endpoint,
+                                    ACCOUNT_REFRESH_INTERVAL,
+                                    stop.clone(),
+                                    sink,
+                                )));
                             tracing::info!(target: "app-main", "sync: account-refresh loop started");
                         }
                         Err(e) => tracing::warn!(
@@ -387,7 +397,7 @@ impl ConnectedSync {
                 // discovery. The subscriber loop lives in `ipc-bridge` (which owns
                 // the `persistence` edge); here we only hand it the engine's
                 // receiver, so this module keeps no direct `persistence` use.
-                ipc_bridge::spawn_lifecycle_subscriber(
+                let subscriber = ipc_bridge::spawn_lifecycle_subscriber(
                     engine.subscribe_lifecycle_events(),
                     subscriber_meetings_dir,
                     Arc::clone(&self.index),
@@ -406,6 +416,7 @@ impl ConnectedSync {
                         chat_handles: deps.chat_handles.clone(),
                         host: HostRef(engine.endpoint_id().to_string()),
                     });
+                    let cancel = stop.clone();
                     tauri::async_runtime::spawn(async move {
                         // Probe the GPU capability ONCE, off the async executor (the
                         // probe self-inits the ggml backend and can block).
@@ -426,17 +437,16 @@ impl ConnectedSync {
                             driver,
                             election_meetings_dir,
                             capability,
+                            cancel,
                         )
                         .await;
                     });
                 }
 
                 let mut rt = self.runtime.lock().await;
-                // Stop a prior bind's loops before adopting this bind's token, so
-                // a re-bind never leaves the old peers-poll / account loop running.
-                if let Some(prev) = rt.stop.replace(stop) {
-                    prev.cancel();
-                }
+                rt.stop = Some(stop);
+                rt.account_loop = account_loop;
+                rt.subscriber = Some(subscriber);
                 rt.engine = Some(engine);
                 rt.status = SyncStatus::Idle;
                 tracing::info!(target: "app-main", "sync engine started");
@@ -447,27 +457,62 @@ impl ConnectedSync {
         }
     }
 
-    /// Set the runtime status. Used to mark the engine `Syncing` for the span of
-    /// a `sync_now` and restore it to `Idle` afterwards.
-    async fn set_status(&self, status: SyncStatus) {
-        self.runtime.lock().await.status = status;
+    /// Set the runtime status, if `engine` is still the bound one. Used to mark
+    /// it `Syncing` for the span of a `sync_now` and restore it to `Idle`
+    /// afterwards.
+    async fn set_status(&self, engine: &Arc<SyncEngine>, status: SyncStatus) {
+        let mut rt = self.runtime.lock().await;
+        if rt.engine.as_ref().is_some_and(|e| Arc::ptr_eq(e, engine)) {
+            rt.status = status;
+        }
     }
 
-    /// Record an error status, emit [`AppEvent::SyncError`], and re-arm
-    /// [`Self::start_requested`] so a later [`SyncControl::set_enabled(true)`]
-    /// can retry the bind. Called only from [`Self::start_engine`]'s two
-    /// failure arms (identity load, engine bind) — never from the success
-    /// path or from [`Self::request_start`] itself — so the reset targets
-    /// exactly "the bind failed" and never re-arms a request that is still in
-    /// flight or that already succeeded (either of which would let a second
-    /// caller double-spawn the engine).
-    ///
-    /// The status write happens BEFORE the flag reset, not after: this
-    /// terminal write is the last thing this spawned task ever does to
-    /// `runtime`, so once the flag is cleared a fresh [`Self::request_start`]
-    /// racing in immediately after can safely move the status on to
-    /// `Connecting` without risk of this call's `Error` write landing after
-    /// it and clobbering it.
+    /// Stop the engine and its background tasks, leaving the status
+    /// [`SyncStatus::Disabled`]. Waits for a bind in progress and then tears it
+    /// down. Does not wait for an election pass that is processing a meeting:
+    /// it holds its own engine `Arc`.
+    async fn stop_engine(&self) {
+        // Ahead of the lock, so a start still waiting for it does nothing.
+        self.stop_generation.fetch_add(1, Ordering::SeqCst);
+        let _lifecycle = self.lifecycle.lock().await;
+        let (engine, stop, account_loop, subscriber) = {
+            let mut rt = self.runtime.lock().await;
+            rt.status = SyncStatus::Disabled;
+            (
+                rt.engine.take(),
+                rt.stop.take(),
+                rt.account_loop.take(),
+                rt.subscriber.take(),
+            )
+        };
+        if let Some(stop) = stop {
+            stop.cancel();
+        }
+        if let Some(mut account_loop) = account_loop {
+            if tokio::time::timeout(ACCOUNT_LOOP_STOP_TIMEOUT, &mut account_loop)
+                .await
+                .is_err()
+            {
+                account_loop.abort();
+            }
+        }
+        if let Some(subscriber) = subscriber {
+            subscriber.abort();
+        }
+        if let Some(engine) = engine {
+            match tokio::time::timeout(ENGINE_SHUTDOWN_TIMEOUT, engine.shutdown()).await {
+                Ok(Ok(())) => tracing::info!(target: "app-main", "sync engine stopped"),
+                Ok(Err(e)) => tracing::warn!(target: "app-main", error = %e, "sync: engine shutdown failed"),
+                Err(_) => tracing::warn!(target: "app-main", "sync: engine shutdown timed out"),
+            }
+        }
+        self.start_requested.store(false, Ordering::SeqCst);
+    }
+
+    /// Record an error status, emit [`AppEvent::SyncError`], and clear
+    /// `start_requested` so a later [`SyncControl::set_enabled(true)`] can retry
+    /// the bind. Called only from [`Self::start_engine`]'s failure arms, under
+    /// `lifecycle`.
     async fn fail(&self, message: String) {
         tracing::error!(target: "app-main", "sync: {message}");
         self.runtime.lock().await.status = SyncStatus::Error {
@@ -534,7 +579,7 @@ impl SyncControl for ConnectedSync {
         // `SyncProgress` events the UI drives its indicator from. Restored to
         // `Idle` once the loop finishes (a transfer leaves the engine idle, with
         // any failure surfaced via `SyncError`, not a sticky status).
-        self.set_status(SyncStatus::Syncing).await;
+        self.set_status(&engine, SyncStatus::Syncing).await;
         let _ = self.event_tx.send(AppEvent::SyncProgress {
             meeting_id,
             label: "Syncing notes…".to_string(),
@@ -585,7 +630,7 @@ impl SyncControl for ConnectedSync {
             }
         }
 
-        self.set_status(SyncStatus::Idle).await;
+        self.set_status(&engine, SyncStatus::Idle).await;
         match last_err {
             None => {
                 let _ = self.event_tx.send(AppEvent::SyncReady { meeting_id });
@@ -624,28 +669,17 @@ impl SyncControl for ConnectedSync {
     }
 
     async fn set_enabled(&self, enabled: bool) -> AppResult<()> {
-        // F5: request the engine start. The only caller is a successful
-        // sign-in (`account_poll_pairing`) — persisting the setting here, not
-        // just in the account path, means it survives a restart regardless of
-        // which sign-in path called it. `request_start` is idempotent
-        // (an atomic-guarded one-shot), so this is safe whether the engine is
-        // already running, already starting, or has never been requested.
-        //
-        // `enabled = false` (only ever called from `sign_out`, alongside
-        // `AccountControl::sign_out` persisting
-        // `settings.connector_enabled = false` itself) does NOT tear down an
-        // already-started engine: `SyncEngine` offers only an owning
-        // `shutdown(self)`, and the engine `Arc` here is shared with the
-        // spawned election loop and the lifecycle subscriber, so a clean stop
-        // would need a cancellation path threaded through both — a known
-        // follow-up, not a behaviour this call regresses (the app is about to
-        // erase the local credential regardless; a lingering engine has
-        // nothing account-scoped left to do until the next launch). So this
-        // method only ever persists on the `true` branch; the `false` caller
-        // already persisted its own reason for disabling.
         if enabled {
+            // Read before the first await, so a stop requested after this call
+            // cancels the start.
+            let generation = self.stop_generation.load(Ordering::SeqCst);
+            // Persisted here so it survives a restart whichever sign-in path
+            // made the call.
             let _ = self.settings.update(|s| s.connector_enabled = true).await;
-            self.request_start().await;
+            self.request_start(generation).await;
+        } else {
+            // The caller (`sign_out`) persists `connector_enabled = false`.
+            self.stop_engine().await;
         }
         Ok(())
     }
@@ -1164,6 +1198,19 @@ mod tests {
             index,
         );
 
+        wait_for_idle(&sync).await;
+
+        Device {
+            sync,
+            events,
+            _app_data: app_data,
+            meetings,
+        }
+    }
+
+    /// Poll `status()` until the background bind reaches `Idle`, failing on
+    /// `Error` or after [`BIND_TIMEOUT`].
+    async fn wait_for_idle(sync: &ConnectedSync) {
         let deadline = tokio::time::Instant::now() + BIND_TIMEOUT;
         loop {
             match sync.status().await {
@@ -1177,13 +1224,63 @@ mod tests {
                 }
             }
         }
+    }
 
-        Device {
-            sync,
-            events,
-            _app_data: app_data,
-            meetings,
-        }
+    /// `set_enabled(false)` stops a running engine, and `set_enabled(true)`
+    /// binds a new one over the same directories in the same process. Binding
+    /// does not wait for the relay, so this is not network-gated.
+    #[tokio::test]
+    async fn set_enabled_false_stops_the_engine_and_true_starts_it_again() {
+        let device = bound_device().await;
+
+        device.sync.set_enabled(false).await.expect("disable");
+
+        assert_eq!(device.sync.status().await, SyncStatus::Disabled);
+        assert!(matches!(
+            device.sync.sync_now(MeetingId::new()).await,
+            Err(AppError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            device.sync.confirm_enrolment("some-peer".to_string()).await,
+            Err(AppError::Unsupported { .. })
+        ));
+
+        device.sync.set_enabled(true).await.expect("enable again");
+        wait_for_idle(&device.sync).await;
+
+        device.sync.set_enabled(false).await.expect("disable again");
+    }
+
+    /// A stop requested straight after a start leaves no engine behind.
+    #[tokio::test]
+    async fn set_enabled_false_immediately_after_true_stays_disabled() {
+        let app_data = tempfile::TempDir::new().expect("app-data tempdir");
+        let meetings = tempfile::TempDir::new().expect("meetings tempdir");
+        let store = JsonFileStore::new(app_data.path().join("settings.store"));
+        let settings = SettingsHandle::new(store).expect("build settings handle");
+        let (event_tx, _events) = broadcast::channel(256);
+        let index = Arc::new(
+            ipc_bridge::MeetingIndex::open(":memory:")
+                .await
+                .expect("open in-memory index"),
+        );
+        let sync = ConnectedSync::new(
+            settings,
+            event_tx,
+            app_data.path().to_path_buf(),
+            meetings.path().to_path_buf(),
+            None,
+            index,
+        );
+
+        sync.set_enabled(true).await.expect("enable");
+        sync.set_enabled(false).await.expect("disable");
+        assert_eq!(sync.status().await, SyncStatus::Disabled);
+
+        // Give the spawned bind task time to run.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(sync.status().await, SyncStatus::Disabled);
+        assert!(sync.runtime.lock().await.engine.is_none());
     }
 
     /// The seed note's ProseMirror doc and its marker text.
@@ -1692,6 +1789,7 @@ mod tests {
             std::sync::Arc::clone(&driver),
             meetings_dir.clone(),
             election::Capability::Eligible,
+            tokio_util::sync::CancellationToken::new(),
         ));
 
         // Wait (bounded) for the meeting to reach `Processed` by this host. Real

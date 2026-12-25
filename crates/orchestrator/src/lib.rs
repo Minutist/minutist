@@ -2482,10 +2482,11 @@ impl Orchestrator {
     /// T_ACCEPT`), emits `AppEvent::VoiceprintSuggestions` so the UI can present
     /// the "is this \<Name\>?" affordance.
     ///
-    /// Called by ipc-bridge after `reprocess`
-    /// completes, gated on `voiceprint_enrolment_enabled`. Best-effort: errors
-    /// are logged and the meeting is left with cleared names rather than
-    /// propagated.
+    /// Called by ipc-bridge after `reprocess` completes. Does nothing while
+    /// `voiceprint_enrolment_enabled` is off: the setting is read here, at the
+    /// time of matching, because a pass can run minutes after it was requested.
+    /// Best-effort: errors are logged and the meeting is left with cleared names
+    /// rather than propagated.
     ///
     /// This is a second write to `metadata.json` (after `finalise_diarization`'s
     /// transcript + meta write). The offline claim is still held by the caller,
@@ -2512,6 +2513,9 @@ impl Orchestrator {
                     context: format!("apply_voiceprint_matches transcript read join failed: {e}"),
                 })??;
 
+        if !self.settings.current().voiceprint_enrolment_enabled {
+            return Ok(());
+        }
         let (matched_names, uncertain) = match self
             .compute_voiceprint_matches(meeting_id, &meeting_dir, &segments, store, &model_id)
             .await
@@ -2735,7 +2739,12 @@ impl Orchestrator {
                     // refine is idempotent per (identity, meeting), so re-running on a
                     // later reprocess replaces rather than double-counts. Best-effort:
                     // a refine failure must not block applying the name.
-                    if let Some((centroid, window_count)) = by_label.get(m.query_label.as_str()) {
+                    // Read the setting again: it may have been switched off while
+                    // the embeddings were computed, and this writes to the store.
+                    if let Some((centroid, window_count)) = by_label
+                        .get(m.query_label.as_str())
+                        .filter(|_| self.settings.current().voiceprint_enrolment_enabled)
+                    {
                         if let Err(e) = store
                             .refine(
                                 m.identity_id,
@@ -2793,7 +2802,7 @@ impl Orchestrator {
     ///    then runs `assign_identities` to find accept-band matches.
     /// 2. **Timeline coherence fallback**: computes Jaccard temporal overlap between
     ///    each fresh label's speech and each old label's speech, over the time both
-    ///    transcripts label. If the overlap reaches [`TIMELINE_JACCARD_THRESHOLD`],
+    ///    transcripts label. If the overlap exceeds [`TIMELINE_JACCARD_THRESHOLD`],
     ///    the name is restored.
     ///
     /// Centroid matching makes voice embeddings, so it runs only when
@@ -2802,7 +2811,7 @@ impl Orchestrator {
     ///
     /// Only accept-band centroid matches or timeline-coherent pairs produce a
     /// name transfer. Ambiguous pairs (two old labels with equal best overlap for
-    /// the same fresh label, or `< TIMELINE_JACCARD_THRESHOLD`) are skipped and
+    /// the same fresh label, or `<= TIMELINE_JACCARD_THRESHOLD`) are skipped and
     /// the fresh label stays unlabelled. This is **clear-then-restore-matched**,
     /// not blanket retention.
     ///
@@ -2848,7 +2857,8 @@ impl Orchestrator {
         // --- Strategy 2: timeline coherence fallback ---------------------------
         // For any fresh label not already covered by centroid matching, check
         // whether its speech overlaps an old label's speech clearly enough
-        // (Jaccard >= TIMELINE_JACCARD_THRESHOLD) to accept the name transfer.
+        // (Jaccard > TIMELINE_JACCARD_THRESHOLD, so that two halves of a
+        // split speaker cannot both take the name) to accept the name transfer.
 
         for new_label in &new_labels {
             if restored.contains_key(new_label.as_str()) {
@@ -2862,7 +2872,7 @@ impl Orchestrator {
             for (old_label, name) in &old_names {
                 let old_span_ms = total_speech_ms(&old_segments, old_label);
                 let jaccard = timeline_jaccard(new_segments, new_label, &old_segments, old_label);
-                if old_span_ms == 0 || jaccard < TIMELINE_JACCARD_THRESHOLD {
+                if old_span_ms == 0 || jaccard <= TIMELINE_JACCARD_THRESHOLD {
                     continue;
                 }
                 match best {

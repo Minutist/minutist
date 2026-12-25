@@ -1924,7 +1924,8 @@ contribution and recompute — refinement is reversible. `FOLD_GATE` and
      the name. Skipped gracefully when the embedding model is absent.
    - **Timeline-coherence** (model-free): computes the Jaccard temporal overlap
      between the fresh label's speech and each old named label's speech, counting
-     only time where both transcripts have a speaker label. If the overlap reaches
+     only time where both transcripts have a speaker label, and only when that is at
+     least half of the fresh label's speech. If the overlap exceeds
      `TIMELINE_JACCARD_THRESHOLD` (placeholder `0.50`, not yet calibrated) and the
      match is unambiguous (no tie), the name is restored.
 

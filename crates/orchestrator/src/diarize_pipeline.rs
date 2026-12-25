@@ -27,7 +27,7 @@ const MERGE_GAP_MS: u64 = 1500;
 /// Minimum Jaccard temporal overlap required between a fresh cluster's total
 /// speech span and an old named cluster's total speech span for the
 /// timeline-coherence fallback in `apply_ephemeral_remap` to accept the name
-/// transfer. A value of 0.50 means the intersection must cover at least half the
+/// transfer. A value of 0.50 means the intersection must cover more than half the
 /// union of the two spans.
 ///
 /// **Placeholder — WU6 calibrates** this alongside the cosine thresholds once a
@@ -55,7 +55,9 @@ pub(crate) fn total_speech_ms(segments: &[Segment], label: &str) -> u64 {
 /// transcript leaves without a speaker do not lower the score. Each label's
 /// `[start_ms, end_ms)` coverage is clipped to the labelled coverage of the
 /// other transcript, then the result is `intersection / union`. Returns `0.0`
-/// when either clipped set is empty.
+/// when either clipped set is empty, or when less than half of the new label's
+/// speech has an old label to compare with: a few labelled rows must not name a
+/// speaker for the whole meeting.
 pub(crate) fn timeline_jaccard(
     new_segs: &[Segment],
     new_label: &str,
@@ -109,15 +111,13 @@ pub(crate) fn timeline_jaccard(
         ivs.iter().map(|(a, b)| b - a).sum()
     }
 
-    let new_ivs = intersect(
-        &coverage(new_segs, |l| l == new_label),
-        &coverage(old_segs, |_| true),
-    );
+    let new_all = coverage(new_segs, |l| l == new_label);
+    let new_ivs = intersect(&new_all, &coverage(old_segs, |_| true));
     let old_ivs = intersect(
         &coverage(old_segs, |l| l == old_label),
         &coverage(new_segs, |_| true),
     );
-    if new_ivs.is_empty() || old_ivs.is_empty() {
+    if new_ivs.is_empty() || old_ivs.is_empty() || 2 * total(&new_ivs) < total(&new_all) {
         return 0.0;
     }
 
@@ -399,6 +399,14 @@ mod tests {
         let new = [0, 1000, 2000, 3000].map(|start| row(start, Some("B")));
 
         assert_eq!(timeline_jaccard(&new, "B", &old, "A"), 1.0);
+    }
+
+    #[test]
+    fn jaccard_needs_enough_old_labels_to_compare_with() {
+        let old = [row(0, Some("A")), row(1000, None), row(2000, None)];
+        let new = [0, 1000, 2000].map(|start| row(start, Some("A")));
+
+        assert_eq!(timeline_jaccard(&new, "A", &old, "A"), 0.0);
     }
 
     #[test]

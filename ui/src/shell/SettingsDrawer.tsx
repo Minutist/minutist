@@ -272,10 +272,12 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
             </label>
             <p id="settings-voiceprint-help" className="settings-drawer__hint">
               When you name a speaker, the app saves a voiceprint made from their
-              voice so it can suggest that name in later meetings. A voiceprint is
-              biometric data, so get each person&rsquo;s agreement first.
-              Voiceprints stay on this computer. Turning this off stops new ones
-              but keeps those already saved, which you can delete below.
+              voice. In later meetings it fills in the name when the voice is a
+              close match, suggests it when it is less sure, and updates the
+              voiceprint. A voiceprint is biometric data, so get each
+              person&rsquo;s agreement first. Voiceprints stay on this computer.
+              Turning this off stops all of this but keeps the voiceprints already
+              saved, which you can delete below.
             </p>
           </div>
           {/* TODO: a live "auto-result" indicator (what Auto actually resolved

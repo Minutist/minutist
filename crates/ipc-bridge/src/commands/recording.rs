@@ -267,7 +267,6 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
         let index = std::sync::Arc::clone(&state.index);
         let handles = state.chat_handles();
         let voiceprints = std::sync::Arc::clone(&state.voiceprints);
-        let vp_enrolment_enabled = state.settings.current().voiceprint_enrolment_enabled;
         let meeting_id = meta.uuid;
         // If an auto-summary is planned, tell the webview NOW — before the
         // background task even starts — so the just-opened summary pane shows a
@@ -306,21 +305,20 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
                                 orchestrator.label_speakers(&index, meeting_id).await?;
                             }
                             // Both passes diarize; on success, apply voiceprint
-                            // matches (best-effort — errors are logged, not
-                            // propagated).
-                            if vp_enrolment_enabled {
-                                if let Some(store) = voiceprints.as_ref().as_ref() {
-                                    if let Err(e) = orchestrator
-                                        .apply_voiceprint_matches(meeting_id, store)
-                                        .await
-                                    {
-                                        tracing::warn!(
-                                            target: "ipc-bridge",
-                                            meeting_id = %meeting_id.0,
-                                            error = %e,
-                                            "post-stop voiceprint matching failed (best-effort)"
-                                        );
-                                    }
+                            // matches (best-effort: errors are logged, not
+                            // propagated). The orchestrator checks the
+                            // enrolment setting when it matches.
+                            if let Some(store) = voiceprints.as_ref().as_ref() {
+                                if let Err(e) = orchestrator
+                                    .apply_voiceprint_matches(meeting_id, store)
+                                    .await
+                                {
+                                    tracing::warn!(
+                                        target: "ipc-bridge",
+                                        meeting_id = %meeting_id.0,
+                                        error = %e,
+                                        "post-stop voiceprint matching failed (best-effort)"
+                                    );
                                 }
                             }
                             Ok(())

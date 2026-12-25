@@ -244,6 +244,19 @@ async fn adopt_materialises_metadata_for_audio_only_meetings() {
     notes_crdt::write_metadata(&folder, &meta).expect("write metadata");
     std::fs::write(folder.join("audio.opus"), b"recorded-audio").expect("write audio");
 
+    // A meeting noted before metadata synced: notes.json, no notes.ydoc.
+    let noted = MeetingId(Uuid::new_v4());
+    let noted_folder = MeetingFolder::ensure(dir_a.path(), noted).expect("ensure");
+    meta.uuid = noted;
+    meta.title = "Old notes".to_string();
+    notes_crdt::write_metadata(&noted_folder, &meta).expect("write metadata");
+    std::fs::write(noted_folder.join("audio.opus"), b"noted-audio").expect("write audio");
+    std::fs::write(
+        noted_folder.join("notes.json"),
+        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"agenda"}]}]}"#,
+    )
+    .expect("write notes");
+
     // Audio with no metadata.json at all.
     let bare = MeetingId(Uuid::new_v4());
     let bare_folder = dir_a.path().join(bare.0.to_string());
@@ -258,13 +271,22 @@ async fn adopt_materialises_metadata_for_audio_only_meetings() {
     .await
     .expect("adopt timed out")
     .expect("adopt failed");
-    assert_eq!(adopted, 2);
+    assert_eq!(adopted, 3);
 
     let got = notes_crdt::read_metadata(&dir_b.path().join(recorded.0.to_string()))
         .expect("B has the recording's metadata");
     assert_eq!(got.title, "Audio only");
     assert_eq!(got.started_at, "2026-08-01T09:00:00Z");
     assert_eq!(got.duration_ms, 1_800_000);
+
+    let got = notes_crdt::read_metadata(&dir_b.path().join(noted.0.to_string()))
+        .expect("B has the noted meeting's metadata");
+    assert_eq!(got.title, "Old notes");
+    assert_eq!(got.started_at, "2026-08-01T09:00:00Z");
+    let notes = notes_crdt::NotesStore::load(dir_b.path(), noted)
+        .expect("load notes")
+        .expect("B has the notes");
+    assert!(notes.json.to_string().contains("agenda"));
 
     let placeholder = notes_crdt::read_metadata(&dir_b.path().join(bare.0.to_string()))
         .expect("B has a placeholder for the bare audio");

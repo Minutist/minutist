@@ -398,10 +398,14 @@ fn android_relay_resolver(relay_host: &str, relay_ips: &[String]) -> iroh::dns::
 /// not assumed `audio.opus`: a synced phone recording is `audio.m4a`) stands in for
 /// media completeness; a meeting genuinely without audio simply re-syncs each
 /// sweep, a cheap idempotent manifest exchange rather than a blob transfer.
+///
+/// `metadata.json` counts only once it says when the recording ended. An arrival
+/// placeholder does not, and one can stay behind when the source had no metadata
+/// to send at the time.
 fn meeting_is_materialised(meetings_root: &Path, meeting_id: MeetingId) -> bool {
     let dir = meetings_root.join(meeting_id.0.to_string());
     dir.join("notes.ydoc").is_file()
-        && dir.join("metadata.json").is_file()
+        && notes_crdt::read_metadata(&dir).is_ok_and(|meta| meta.ended_at.is_some())
         && minutist_common::resolve_audio_path(&dir).is_some()
 }
 
@@ -2412,7 +2416,12 @@ mod tests {
         assert!(!meeting_is_materialised(root.path(), a));
         fs::write(da.join("notes.ydoc"), b"x").expect("w"); // + notes, still no metadata
         assert!(!meeting_is_materialised(root.path(), a));
-        fs::write(da.join("metadata.json"), b"{}").expect("w"); // all three
+        // An arrival placeholder does not count as metadata.
+        notes_crdt::MeetingFolder::ensure(root.path(), a).expect("placeholder");
+        assert!(!meeting_is_materialised(root.path(), a));
+        let mut meta = notes_crdt::read_metadata(&da).expect("placeholder metadata");
+        meta.ended_at = Some("2026-08-01T10:00:00Z".to_string());
+        notes_crdt::write_metadata(&da, &meta).expect("w"); // all three
         assert!(meeting_is_materialised(root.path(), a));
 
         // Notes + metadata but no audio (media pull failed) → not materialised, so
@@ -2420,7 +2429,7 @@ mod tests {
         let b = MeetingId(uuid::Uuid::new_v4());
         let db = mk(b);
         fs::write(db.join("notes.ydoc"), b"x").expect("w");
-        fs::write(db.join("metadata.json"), b"{}").expect("w");
+        notes_crdt::write_metadata(&db, &meta).expect("w");
         assert!(!meeting_is_materialised(root.path(), b));
     }
 

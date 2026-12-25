@@ -188,6 +188,64 @@ pub fn set_speaker_names(doc: &Doc, names: &BTreeMap<String, String>) {
     put_json(&mut txn, &map, K_SPEAKER_NAMES, value);
 }
 
+/// Write every descriptive field of `meta` that `doc`'s map lacks. Fields it has
+/// are not written again, so they cannot win over a peer's concurrent edit. The
+/// same caller rule as [`write_descriptive`] applies.
+fn fill_descriptive(doc: &Doc, meta: &MeetingMeta) {
+    let full = Doc::new();
+    write_descriptive(&full, meta);
+    let full_map = full.get_or_insert_map(META_MAP);
+    let full_txn = full.transact();
+
+    let map = doc.get_or_insert_map(META_MAP);
+    let mut txn = doc.transact_mut();
+    for (key, value) in full_map.iter(&full_txn) {
+        if let (false, Out::Any(value)) = (map.contains_key(&txn, key), value) {
+            map.insert(&mut txn, key.to_string(), value);
+        }
+    }
+}
+
+/// Whether `doc`'s map carries the capture-time fields, not only later edits.
+fn has_capture_fields(doc: &Doc) -> bool {
+    let map = doc.get_or_insert_map(META_MAP);
+    let txn = doc.transact();
+    map.contains_key(&txn, K_STARTED_AT)
+}
+
+/// Give a meeting whose `notes.ydoc` is missing, or holds no capture-time
+/// metadata, the descriptive fields of `meta`, so that they sync. Notes in a
+/// `notes.json` that has no `notes.ydoc` yet are migrated first. Returns whether
+/// `notes.ydoc` was written.
+///
+/// `meta` must come from the device that recorded the meeting, never from an
+/// arrival placeholder.
+pub fn seed_descriptive(meetings_root: &Path, id: MeetingId, meta: &MeetingMeta) -> AppResult<bool> {
+    let ydoc_path = meetings_root.join(id.0.to_string()).join("notes.ydoc");
+    let lock = crate::notes_lock(id);
+    let _guard = lock.lock().expect("notes lock poisoned");
+    let doc = load_or_migrate_locked(meetings_root, id)?;
+    if has_capture_fields(&doc) {
+        return Ok(false);
+    }
+    fill_descriptive(&doc, meta);
+    write_atomic(&ydoc_path, &crate::ydoc::encode_ydoc(&doc))?;
+    Ok(true)
+}
+
+/// The meeting's `notes.ydoc`, seeded from `notes.json` when only that exists,
+/// or an empty doc. An unreadable `notes.ydoc` is an error: replacing it would
+/// lose the notes. The caller holds the meeting's notes lock.
+fn load_or_migrate_locked(meetings_root: &Path, id: MeetingId) -> AppResult<Doc> {
+    crate::notes::NotesStore::seed_ydoc_if_needed_locked(meetings_root, id)?;
+    match std::fs::read(meetings_root.join(id.0.to_string()).join("notes.ydoc")) {
+        Ok(bytes) => crate::ydoc::decode_ydoc(&bytes)
+            .map_err(|context| minutist_common::AppError::Internal { context }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(crate::ydoc::new_ydoc()),
+        Err(e) => Err(crate::error::Error::Io(e).into()),
+    }
+}
+
 /// Whether `doc`'s meta map carries any authored metadata — used to skip the
 /// projection for a legacy meeting whose `notes.ydoc` predates this map (no
 /// authored fields to apply).
@@ -284,9 +342,9 @@ pub fn project_ydoc_meta_into_metadata(meetings_root: &Path, id: MeetingId) -> A
 
 // --- disk helpers (load / mutate / save the meta map on notes.ydoc) ----------
 
-/// Load `{meetings_root}/{id}/notes.ydoc` (or a fresh doc if absent/undecodable),
-/// apply `mutate` to its meta map, and write the doc back atomically under the
-/// meeting's [`crate::notes_lock`]. Creates a `notes.ydoc` for a meeting that has
+/// Load `{meetings_root}/{id}/notes.ydoc` (migrated from `notes.json`, or a fresh
+/// doc, when absent), apply `mutate` to its meta map, and write the doc back
+/// atomically under the meeting's [`crate::notes_lock`]. Creates a `notes.ydoc` for a meeting that has
 /// none — the universal-`notes.ydoc` requirement: every meeting carries one so the
 /// meta map has a sync transport, even a notes-less recording.
 ///
@@ -306,10 +364,7 @@ where
     let ydoc_path = meetings_root.join(id.0.to_string()).join("notes.ydoc");
     let lock = crate::notes_lock(id);
     let _guard = lock.lock().expect("notes lock poisoned");
-    let doc = match std::fs::read(&ydoc_path) {
-        Ok(bytes) => crate::ydoc::decode_ydoc(&bytes).unwrap_or_else(|_| crate::ydoc::new_ydoc()),
-        Err(_) => crate::ydoc::new_ydoc(),
-    };
+    let doc = load_or_migrate_locked(meetings_root, id)?;
     mutate(&doc);
     let bytes = crate::ydoc::encode_ydoc(&doc);
     write_atomic(&ydoc_path, &bytes)
@@ -673,5 +728,62 @@ mod tests {
             "an absent title key must not overwrite an existing title"
         );
         assert_eq!(peer.title, "Peer's real title");
+    }
+
+    /// A meeting folder holding only a pre-CRDT `notes.json`.
+    fn legacy_noted_meeting() -> (tempfile::TempDir, MeetingId) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let id = base_meta().uuid;
+        let folder = crate::MeetingFolder::ensure(tmp.path(), id).expect("ensure");
+        let notes = serde_json::json!({
+            "type": "doc",
+            "content": [
+                { "type": "paragraph", "content": [{ "type": "text", "text": "keep me" }] }
+            ]
+        });
+        std::fs::write(folder.join("notes.json"), notes.to_string()).expect("write notes");
+        (tmp, id)
+    }
+
+    fn notes_text(root: &Path, id: MeetingId) -> String {
+        crate::NotesStore::load(root, id)
+            .expect("load")
+            .expect("notes")
+            .json
+            .to_string()
+    }
+
+    #[test]
+    fn editing_metadata_of_a_legacy_meeting_keeps_its_notes() {
+        let (tmp, id) = legacy_noted_meeting();
+        edit_meta_ydoc(tmp.path(), id, |doc| set_title(doc, "Renamed")).expect("edit");
+        assert!(notes_text(tmp.path(), id).contains("keep me"));
+    }
+
+    #[test]
+    fn seeding_a_legacy_meeting_adds_capture_fields_and_keeps_notes_and_edits() {
+        let (tmp, id) = legacy_noted_meeting();
+        edit_meta_ydoc(tmp.path(), id, |doc| set_title(doc, "Renamed")).expect("edit");
+
+        assert!(seed_descriptive(tmp.path(), id, &base_meta()).expect("seed"));
+        assert!(!seed_descriptive(tmp.path(), id, &base_meta()).expect("second seed"));
+
+        assert!(notes_text(tmp.path(), id).contains("keep me"));
+        let folder = tmp.path().join(id.0.to_string());
+        assert!(project_ydoc_meta_into_metadata(tmp.path(), id).expect("project"));
+        let meta = crate::read_metadata(&folder).expect("metadata");
+        assert_eq!(meta.started_at, base_meta().started_at);
+        assert_eq!(meta.duration_ms, base_meta().duration_ms);
+        assert_eq!(meta.title, "Renamed");
+    }
+
+    #[test]
+    fn an_unreadable_ydoc_is_not_replaced() {
+        let (tmp, id) = legacy_noted_meeting();
+        let ydoc = tmp.path().join(id.0.to_string()).join("notes.ydoc");
+        std::fs::write(&ydoc, b"not a yjs update").expect("write");
+        edit_meta_ydoc(tmp.path(), id, |doc| set_title(doc, "Renamed"))
+            .expect_err("must not replace the file");
+        assert_eq!(std::fs::read(&ydoc).expect("read"), b"not a yjs update");
     }
 }

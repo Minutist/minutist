@@ -156,33 +156,25 @@ fn local_v1_state(root: &Path, meeting_id: MeetingId) -> Result<Vec<u8>> {
     }
 }
 
-/// Give a finished recording that has no notes a `notes.ydoc` carrying its
-/// descriptive metadata, so the notes exchange transports that metadata to a
-/// peer (the doc's meta map is its only transport).
+/// Give a finished recording whose `notes.ydoc` lacks its descriptive metadata
+/// that metadata, so the notes exchange transports it to a peer (the doc's meta
+/// map is its only transport).
 ///
 /// Only `metadata.json` that a real producer wrote (non-empty `app_version`) and
 /// that describes a finished recording (`ended_at` or a duration) is published.
 /// The arrival placeholder of [`notes_crdt::MeetingFolder::ensure`] and orphan
 /// recovery leave `app_version` empty; a placeholder can later gain a lifecycle
 /// and a backfilled duration, and its invented values must never enter the CRDT.
-/// A meeting with a `notes.json` is left to the `notes.json` migration.
 fn seed_metadata_ydoc(root: &Path, meeting_id: MeetingId) -> Result<()> {
-    let dir = root.join(meeting_id.0.to_string());
-    if dir.join("notes.ydoc").exists() || dir.join("notes.json").exists() {
-        return Ok(());
-    }
-    let Ok(meta) = notes_crdt::read_metadata(&dir) else {
+    let Ok(meta) = notes_crdt::read_metadata(&root.join(meeting_id.0.to_string())) else {
         return Ok(());
     };
     if meta.app_version.is_empty() || (meta.ended_at.is_none() && meta.duration_ms == 0) {
         return Ok(());
     }
-    notes_crdt::meta_crdt::edit_meta_ydoc(root, meeting_id, |doc| {
-        if !notes_crdt::meta_crdt::has_descriptive(doc) {
-            notes_crdt::meta_crdt::write_descriptive(doc, &meta);
-        }
-    })
-    .map_err(|e| Error::Protocol(format!("seeding notes.ydoc with metadata: {e}")))
+    notes_crdt::meta_crdt::seed_descriptive(root, meeting_id, &meta)
+        .map(|_| ())
+        .map_err(|e| Error::Protocol(format!("seeding notes.ydoc with metadata: {e}")))
 }
 
 /// The lib0-v1 whole-state update of an empty Yjs document: the operand for a

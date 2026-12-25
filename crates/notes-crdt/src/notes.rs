@@ -385,7 +385,7 @@ impl NotesStore {
     /// except from another function that already holds that lock —
     /// `std::sync::Mutex` is not reentrant, so acquiring it twice on one thread
     /// deadlocks.
-    fn seed_ydoc_if_needed_locked(root: &Path, meeting_id: MeetingId) -> AppResult<bool> {
+    pub(crate) fn seed_ydoc_if_needed_locked(root: &Path, meeting_id: MeetingId) -> AppResult<bool> {
         let folder = Self::folder_path(root, meeting_id);
         let ydoc_path = folder.join("notes.ydoc");
         let json_path = folder.join("notes.json");

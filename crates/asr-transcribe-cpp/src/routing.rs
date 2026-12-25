@@ -9,7 +9,8 @@
 //!
 //! Policy:
 //! - A window is confident when its top candidate has probability >= 0.9 and
-//!   leads the unrestricted runner-up by >= 0.8. Anything else is weak.
+//!   leads the unrestricted runner-up by >= 0.8. Anything else is weak. When
+//!   Russian ranks first, the Belarusian probability counts toward it.
 //! - A route changes only after two consecutive confident windows agree. A
 //!   single window never switches the engine or the language hint.
 //! - Weak evidence clears a language hint, which is stale by then, but keeps
@@ -181,23 +182,25 @@ enum Verdict {
 /// Score one window's unrestricted ranking. The runner-up is taken before any
 /// language filtering, so a supported language cannot mask an unsupported one.
 fn score(ranked: &[(String, f32)]) -> Verdict {
-    let mut top: Option<&(String, f32)> = None;
+    let finite = || ranked.iter().filter(|(_, p)| p.is_finite());
+    let Some((lang, top)) = finite().reduce(|best, c| if c.1 > best.1 { c } else { best }) else {
+        return Verdict::Weak;
+    };
+    // VoxLingua107 often splits Russian speech between `ru` and `be`.
+    let counts_as_top = |other: &str| lang == "ru" && other == "be";
+    let mut probability = *top;
     let mut runner_up = 0.0_f32;
-    for candidate in ranked.iter().filter(|(_, p)| p.is_finite()) {
-        match top {
-            Some(best) if candidate.1 <= best.1 => runner_up = runner_up.max(candidate.1),
-            Some(best) => {
-                runner_up = runner_up.max(best.1);
-                top = Some(candidate);
-            }
-            None => top = Some(candidate),
+    for (other, p) in finite().filter(|(other, _)| other != lang) {
+        if counts_as_top(other) {
+            probability += p;
+        } else {
+            runner_up = runner_up.max(*p);
         }
     }
-    match top {
-        Some((lang, p)) if *p >= MIN_PROBABILITY && *p - runner_up >= MIN_MARGIN => {
-            Verdict::Confident(lang.clone())
-        }
-        _ => Verdict::Weak,
+    if probability >= MIN_PROBABILITY && probability - runner_up >= MIN_MARGIN {
+        Verdict::Confident(lang.clone())
+    } else {
+        Verdict::Weak
     }
 }
 
@@ -312,6 +315,16 @@ mod tests {
         window(&mut router, confident("ru"));
         let d = window(&mut router, confident("ru"));
         assert_eq!(d, route(true, Some("ru"), Some("ru")));
+    }
+
+    #[test]
+    fn belarusian_counts_toward_russian_only_when_russian_ranks_first() {
+        let pair =
+            |first: &str, second: &str| vec![(first.to_owned(), 0.55), (second.to_owned(), 0.42)];
+        assert_eq!(score(&pair("ru", "be")), Verdict::Confident("ru".into()));
+        assert_eq!(score(&pair("be", "ru")), Verdict::Weak);
+        assert_eq!(score(&pair("ru", "uk")), Verdict::Weak);
+        assert_eq!(score(&confident("be")), Verdict::Confident("be".into()));
     }
 
     #[test]

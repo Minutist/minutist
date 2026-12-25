@@ -10,7 +10,7 @@
  * assert beyond "it calls execCommand", which would test the mock, not the
  * behaviour.
  */
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
 
 import { Editor } from "@tiptap/core";
 import { TextSelection } from "@tiptap/pm/state";
@@ -50,6 +50,8 @@ describe("buildEditorMenuEntries", () => {
     typeText(editor, "hello world");
     placeCursorAtEnd(editor);
   });
+
+  afterEach(() => editor.destroy());
 
   it("Cut/Copy are disabled with no selection, enabled with one", () => {
     const collapsed = buildEditorMenuEntries(editor);

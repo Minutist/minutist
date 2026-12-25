@@ -1,20 +1,21 @@
 //! Integration tests for WU4 — `Orchestrator::reprocess` with voiceprint re-map.
 //!
-//! Tests the clear-then-restore-matched behaviour that replaces the unconditional
-//! `speaker_names.clear()` after diarization. When voiceprint enrolment is
-//! enabled, a reprocess restores names to clusters that pass the timeline-coherence
-//! or (when the embedding model is available) centroid match. When disabled, the
-//! existing `clear()` fires unchanged.
+//! Tests the clear-then-restore-matched behaviour: `finalise_diarization` clears
+//! `speaker_names`, then a reprocess gives names back to speakers that pass the
+//! timeline-coherence or centroid match. Centroid matching runs only with
+//! voiceprint enrolment on.
 //!
 //! **Test groups:**
 //!
 //! 1. **Model-free (DEFAULT suite).** Driven through `reprocess_with_inputs`.
-//!    The timeline-coherence fallback makes name restoration testable without any
-//!    embedding model — when the stub diarizer re-letters a cluster as "A" over
-//!    the same time range as the old "A", Jaccard >= 0.50 and the name is restored.
+//!    The timeline-coherence match makes name restoration testable without any
+//!    embedding model: when the stub diarizer letters a cluster "A" over the
+//!    same time range as the old "A", Jaccard >= 0.50 and the name is restored.
 //!
-//!    - `reprocess_clears_speaker_names_when_enrolment_disabled`: fallback to
-//!      `clear()` when the flag is OFF.
+//!    - `reprocess_keeps_name_for_same_time_when_enrolment_disabled`: the name
+//!      is kept with the flag OFF.
+//!    - `reprocess_drops_name_for_different_time_when_enrolment_disabled`: a
+//!      fresh speaker covering different time does not get the name.
 //!    - `reprocess_remap_preserves_matched_names_from_ephemeral`: a pre-reprocess
 //!      name survives when the fresh cluster covers the same timeline (timeline-
 //!      coherence accepted).
@@ -94,63 +95,6 @@ fn seg(start_ms: u64, end_ms: u64, label: &str) -> Segment {
 // ---------------------------------------------------------------------------
 // WU4 — Model-free tests (DEFAULT suite)
 // ---------------------------------------------------------------------------
-
-/// When `voiceprint_enrolment_enabled` is OFF (the default), reprocess clears
-/// `speaker_names` unconditionally, same as the legacy behaviour.
-///
-/// Arrange: seed speaker_names with ("A", "Alice").
-/// Act: reprocess with enrolment disabled.
-/// Assert: speaker_names is empty after reprocess (the clear() fallback fires).
-#[tokio::test(flavor = "multi_thread")]
-async fn reprocess_clears_speaker_names_when_enrolment_disabled() {
-    let _ = tracing_subscriber::fmt::try_init();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().to_path_buf();
-    let orch = Arc::new(test_orchestrator(root.clone()));
-
-    // Load fixture for real speech (Silero VAD needs real audio).
-    let samples = load_fixture_wav();
-    let stale_segments = vec![seg(0, 2000, "A")];
-    let seed_names = vec![("A", "Alice")];
-    let meeting_id = build_meeting(
-        root.as_path(),
-        "Reprocess re-map test",
-        &samples,
-        &stale_segments,
-        &seed_names,
-    );
-
-    // Build the index.
-    let index = Arc::new(persistence::MeetingIndex::open(":memory:").await.expect("open index"));
-    index.rebuild_from_disk(&root).await.expect("seed index");
-
-    // Reprocess with enrolment disabled (the default).
-    let backend = StubAsrBackend {
-        text: "fresh transcript".into(),
-    };
-    let turns = vec![]; // stub diarizer will label fresh segments
-
-    orch.reprocess_with_inputs(
-        &index,
-        meeting_id,
-        Box::new(backend),
-        Ok(turns),
-        ReprocessMode::Explicit,
-    )
-    .await
-    .expect("reprocess");
-
-    // Read the metadata back.
-    let meeting_dir = root.join(meeting_id.0.to_string());
-    let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
-
-    // Assert: speaker_names is empty (the clear() fallback).
-    assert!(
-        meta.speaker_names.is_empty(),
-        "speaker_names must be cleared when enrolment is disabled; got {:?}",
-        meta.speaker_names
-    );
-}
 
 /// Reprocess preserves a speaker name via the timeline-coherence fallback when
 /// enrolment is enabled and the fresh cluster covers the same time range as the
@@ -566,27 +510,18 @@ async fn reprocess_remap_split_old_label_partially_restores() {
     );
 }
 
-/// WU4: when enrolment is disabled (the default), the reprocess clears
-/// speaker_names unconditionally — even if an old speaker_names map was present.
-///
-/// This is the backwards-compatibility fallback: users who do not opt into
-/// voiceprint enrolment get the legacy behaviour.
+/// With enrolment disabled (the default), a name stays with a fresh speaker who
+/// covers the same time.
 #[tokio::test(flavor = "multi_thread")]
-async fn reprocess_clears_speaker_names_unconditionally_when_enrolment_disabled() {
+async fn reprocess_keeps_name_for_same_time_when_enrolment_disabled() {
     let _ = tracing_subscriber::fmt::try_init();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
     let orch = Arc::new(test_orchestrator(root.clone()));
 
-    // Explicitly disable enrolment (the default).
-    orch.settings_handle_for_test()
-        .update(|s| s.voiceprint_enrolment_enabled = false)
-        .await
-        .expect("update settings");
-
     let samples = load_fixture_wav();
     let stale_segments = vec![seg(0, 2000, "A"), seg(2000, 4000, "A")];
-    let seed_names = vec![("A", "Alice"), ("B", "Bob")];
+    let seed_names = vec![("A", "Alice")];
     let meeting_id = build_meeting(
         root.as_path(),
         "Reprocess re-map test",
@@ -599,15 +534,14 @@ async fn reprocess_clears_speaker_names_unconditionally_when_enrolment_disabled(
     index.rebuild_from_disk(&root).await.expect("seed index");
 
     let backend = StubAsrBackend {
-        text: "unchanged".into(),
+        text: "alice speaks here".into(),
     };
-    let turns = vec![whole_audio_turn()];
 
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        Ok(turns),
+        Ok(vec![whole_audio_turn()]),
         ReprocessMode::Explicit,
     )
     .await
@@ -616,11 +550,62 @@ async fn reprocess_clears_speaker_names_unconditionally_when_enrolment_disabled(
     let meeting_dir = root.join(meeting_id.0.to_string());
     let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
 
-    // The clear() fallback must fire: speaker_names is empty, regardless of what
-    // was in the stale map or whether any fresh clusters match.
+    assert_eq!(
+        meta.speaker_names.get("A").map(|s| s.as_str()),
+        Some("Alice"),
+        "fresh \"A\" covers the same time as \"Alice\"; got {:?}",
+        meta.speaker_names
+    );
+}
+
+/// With enrolment disabled, a name is not given to a fresh speaker who covers
+/// different time.
+#[tokio::test(flavor = "multi_thread")]
+async fn reprocess_drops_name_for_different_time_when_enrolment_disabled() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let orch = Arc::new(test_orchestrator(root.clone()));
+
+    let samples = load_fixture_wav();
+    // "Alice" spoke only at the end; an unnamed speaker had the rest.
+    let stale_segments = vec![seg(0, 4500, "B"), seg(4500, 6000, "A")];
+    let seed_names = vec![("A", "Alice")];
+    let meeting_id = build_meeting(
+        root.as_path(),
+        "Reprocess re-map test",
+        &samples,
+        &stale_segments,
+        &seed_names,
+    );
+
+    let index = Arc::new(persistence::MeetingIndex::open(":memory:").await.expect("open index"));
+    index.rebuild_from_disk(&root).await.expect("seed index");
+
+    let backend = StubAsrBackend {
+        text: "someone else".into(),
+    };
+
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        Ok(vec![whole_audio_turn()]),
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
+
+    let meeting_dir = root.join(meeting_id.0.to_string());
+    let segments = persistence::read_transcript(&meeting_dir).expect("read_transcript");
+    assert!(
+        segments.iter().any(|s| s.speaker_id.as_deref() == Some("A")),
+        "fresh transcript must have a speaker to match"
+    );
+    let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
     assert!(
         meta.speaker_names.is_empty(),
-        "reprocess with enrolment_enabled=false MUST clear speaker_names unconditionally; got {:?}",
+        "a speaker covering different time must not be named; got {:?}",
         meta.speaker_names
     );
 }

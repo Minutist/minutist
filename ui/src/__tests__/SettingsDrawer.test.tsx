@@ -22,6 +22,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, act } from "@testing-library/react";
 import { SettingsDrawer } from "../shell/SettingsDrawer";
+import { useVoiceprintsStore } from "../state/voiceprints";
+import { commands } from "../ipc/client";
 import { useRecordingStore } from "../state/recording";
 import { modelForPurpose } from "../state/model-catalogue";
 import type { Settings } from "../ipc/bindings";
@@ -57,6 +59,8 @@ vi.mock("../ipc/client", () => ({
       status: "ok",
       data: { kind: "idle" },
     })),
+    // VoiceprintPane loads the saved identities on mount.
+    listVoiceprints: vi.fn(async () => ({ status: "ok", data: [] })),
   },
   unwrap: <T,>(r: { status: string; data: T }) => {
     if (r.status !== "ok") throw new Error("err");
@@ -304,5 +308,69 @@ describe("MCP pane lazy wiring", () => {
   it("renders the Sync pane via the lazy path in the connected build", async () => {
     render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
     await screen.findByText("Sync");
+  });
+});
+
+describe("Remember named speakers", () => {
+  beforeEach(() => {
+    vi.mocked(commands.updateSettings).mockClear();
+    useVoiceprintsStore.setState({ identities: [], lastError: null });
+    seedStore();
+  });
+
+  it("reflects and writes the setting, preserving other settings", async () => {
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Remember named speakers",
+    });
+    expect(checkbox).not.toBeChecked();
+
+    await act(async () => {
+      fireEvent.click(checkbox);
+    });
+    expect(commands.updateSettings).toHaveBeenLastCalledWith({
+      ...BASE_SETTINGS,
+      voiceprint_enrolment_enabled: true,
+    });
+    expect(checkbox).toBeChecked();
+    expect(
+      screen.getByRole("region", { name: "Speaker voiceprints" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(checkbox);
+    });
+    expect(commands.updateSettings).toHaveBeenLastCalledWith({
+      ...BASE_SETTINGS,
+      voiceprint_enrolment_enabled: false,
+    });
+    expect(checkbox).not.toBeChecked();
+  });
+
+  it("hides the voiceprint pane when off with nothing saved", async () => {
+    await act(async () => {
+      render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+    });
+    expect(
+      screen.queryByRole("region", { name: "Speaker voiceprints" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the voiceprint pane when off but identities are saved", async () => {
+    vi.mocked(commands.listVoiceprints).mockResolvedValueOnce({
+      status: "ok",
+      data: [
+        {
+          identityId: "id-1",
+          displayName: "Alice",
+          modelId: "model",
+          centroids: [],
+        },
+      ],
+    });
+    render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
+
+    expect(await screen.findByText("Alice")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
   });
 });

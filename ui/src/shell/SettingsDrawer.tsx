@@ -19,6 +19,7 @@ import { useEffect, useRef, lazy, Suspense, Component } from "react";
 import type { ReactNode } from "react";
 import { useRecordingStore } from "../state/recording";
 import { readDiarizationEnabled } from "../state/diarization-settings";
+import { readVoiceprintEnrolmentEnabled } from "../state/voiceprint-settings";
 import { readGpuAcceleration } from "../state/gpu-acceleration-settings";
 import {
   asrSelectionHelp,
@@ -106,6 +107,9 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
   const setDiarizationEnabled = useRecordingStore(
     (s) => s.setDiarizationEnabled,
   );
+  const setVoiceprintEnrolmentEnabled = useRecordingStore(
+    (s) => s.setVoiceprintEnrolmentEnabled,
+  );
   const setGpuAcceleration = useRecordingStore((s) => s.setGpuAcceleration);
   const setAsrModelSelection = useRecordingStore(
     (s) => s.setAsrModelSelection,
@@ -124,6 +128,7 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
   const setNotesPaperRules = useRecordingStore((s) => s.setNotesPaperRules);
 
   const diarizationEnabled = readDiarizationEnabled(settings);
+  const voiceprintEnrolmentEnabled = readVoiceprintEnrolmentEnabled(settings);
   const gpuAcceleration = readGpuAcceleration(settings);
   const asrModelSelection = readAsrModelSelection(settings);
   const liveAgentMode = readLiveAgentMode(settings);
@@ -252,6 +257,27 @@ export function SettingsDrawer({ open, onClose, onAbout }: SettingsDrawerProps) 
             />
             <span>Identify speakers</span>
           </label>
+          <div className="settings-drawer__field">
+            <label className="settings-drawer__toggle">
+              <input
+                type="checkbox"
+                checked={voiceprintEnrolmentEnabled}
+                disabled={settings === null}
+                aria-describedby="settings-voiceprint-help"
+                onChange={(e) =>
+                  void setVoiceprintEnrolmentEnabled(e.target.checked)
+                }
+              />
+              <span>Remember named speakers</span>
+            </label>
+            <p id="settings-voiceprint-help" className="settings-drawer__hint">
+              When you name a speaker, the app saves a voiceprint made from their
+              voice so it can suggest that name in later meetings. A voiceprint is
+              biometric data, so get each person&rsquo;s agreement first.
+              Voiceprints stay on this computer. Turning this off stops new ones
+              but keeps those already saved, which you can delete below.
+            </p>
+          </div>
           {/* TODO: a live "auto-result" indicator (what Auto actually resolved
               on this machine) is deferred — it needs a new IPC payload and is
               out of scope here. The app-startup GPU-probe log

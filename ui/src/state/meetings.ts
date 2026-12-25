@@ -98,7 +98,8 @@ export type MeetingsStore = {
   ) => Promise<void>;
   /**
    * Reprocess a meeting (#0015): re-transcribe THEN re-diarize under one offline
-   * claim. Resets any user-assigned speaker names (the diarize step re-letters).
+   * claim. Speaker names are kept for speakers who can be matched to the same
+   * parts of the recording; the others are cleared.
    */
   reprocess: (meetingId: MeetingId) => Promise<void>;
   /**

@@ -573,6 +573,8 @@ pub struct Settings {
     /// collection-time consent obligation (BIPA / GDPR Art. 9 — no voiceprint
     /// is created without an explicit user opt-in). An older store written
     /// before this field existed deserialises to `false` via `#[serde(default)]`.
+    /// The UI calls this "Remember named speakers". Turning it off stops new
+    /// voiceprints and keeps those already saved.
     #[serde(default)]
     pub voiceprint_enrolment_enabled: bool,
 

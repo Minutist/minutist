@@ -720,7 +720,8 @@ impl Tool for SetSpeakerName {
     }
     fn description(&self) -> &'static str {
         "Name an identified speaker (maps a diarizer label such as \"A\" to a display name). \
-         Note: re-running diarization resets all speaker names."
+         Note: re-running diarization keeps a name only for a speaker matched to the same \
+         parts of the recording; other names are cleared."
     }
     fn input_schema(&self) -> serde_json::Value {
         schema_obj(
@@ -828,9 +829,9 @@ impl Tool for ReprocessMeeting {
     fn description(&self) -> &'static str {
         "Re-run full ASR over the recording, then re-run speaker diarization over \
          the fresh transcript, replacing the stored transcript and speaker \
-         labels. This RESETS any configured speaker names (re-lettering can \
-         change who each label is). Fails if a recording or another offline pass \
-         is in progress."
+         labels. Speaker names are kept for speakers matched to the same parts of \
+         the recording; other names are cleared. Fails if a recording or another \
+         offline pass is in progress."
     }
     fn input_schema(&self) -> serde_json::Value {
         meeting_id_schema()
@@ -845,12 +846,12 @@ impl Tool for ReprocessMeeting {
         let id = resolve_meeting(ctx, &args)?;
         // Inherits the orchestrator's offline claim: InvalidInput when busy. The
         // reprocess path re-transcribes then re-diarizes under one claim and
-        // clears `speaker_names` in its finalise metadata write (orchestrator
-        // §4.4).
+        // keeps only the speaker names it can match to the same parts of the
+        // recording (orchestrator §2.6).
         ctx.orchestrator.reprocess(&ctx.index, id).await?;
         Ok(ToolOutput::new(
             json!({ "ok": true }),
-            "reprocessed (speaker names reset)",
+            "reprocessed (unmatched speaker names cleared)",
         ))
     }
 }

@@ -20,6 +20,7 @@ import type {
 import type { AppEvent } from "../ipc/app-event";
 import { useModelsStore } from "./models";
 import { withDiarizationEnabled } from "./diarization-settings";
+import { withVoiceprintEnrolmentEnabled } from "./voiceprint-settings";
 import { withGpuAcceleration } from "./gpu-acceleration-settings";
 import {
   hasAvailableAsrModel,
@@ -184,6 +185,12 @@ export type RecordingStore = {
    * same round-trip-through-settings pattern as `setSelectedDevice`.
    */
   setDiarizationEnabled: (enabled: boolean) => Promise<void>;
+  /**
+   * Toggle saving and matching speaker voiceprints (off by default), persisting
+   * via `commands.updateSettings`, the same round-trip-through-settings pattern
+   * as `setDiarizationEnabled`.
+   */
+  setVoiceprintEnrolmentEnabled: (enabled: boolean) => Promise<void>;
   /**
    * Set the runtime GPU-acceleration mode ("auto" by default), persisting via
    * `commands.updateSettings` so the choice survives an app restart — the same
@@ -498,6 +505,12 @@ export const useRecordingStore = create<RecordingStore>((set, get) => ({
     // losslessly.
     await updateSetting(get, set, (current) =>
       withDiarizationEnabled(current, enabled),
+    );
+  },
+
+  setVoiceprintEnrolmentEnabled: async (enabled) => {
+    await updateSetting(get, set, (current) =>
+      withVoiceprintEnrolmentEnabled(current, enabled),
     );
   },
 

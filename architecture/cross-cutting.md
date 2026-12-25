@@ -935,19 +935,15 @@ rules, binding on the engine:
   is `Send + Sync` (see `components.md` — `common`).
 - **`speaker_names` and re-diarization.** `MeetingMeta.speaker_names` maps a
   diarizer label (`A`/`B`/…) to a user-set display name. Because re-diarization
-  can re-letter speakers, a `reprocess` pass CLEARS `speaker_names`
-  (the old label→name mapping is no longer valid); the `set_speaker_name` tool
-  re-establishes names afterward. Names are an overlay applied at read time, never
-  baked into `transcript.json`. The merged `reprocess` ALWAYS
-  diarizes. When `voiceprint_enrolment_enabled` is ON, a `reprocess` re-identifies
-  known speakers from your library: enrolled speakers keep their names across a
-  re-letter (via global gallery centroid matching), and unenrolled speakers
-  who were named in this meeting are re-identified via ephemeral centroids and a
-  timeline-coherence fallback (see below). Where neither the library nor the
-  ephemeral centroid matches, the user-typed name is still lost — the accept-and-warn
-  default is only partially lifted for unenrolled strangers. When the flag is OFF,
-  `speaker_names` is cleared unconditionally on every run (zero behaviour change for
-  users who have never opted in).
+  can re-letter speakers, a `reprocess` pass clears `speaker_names` and then
+  gives names back to speakers who can be matched to the same parts of the
+  recording; the others stay cleared (see "Reprocess re-map" below). The
+  `set_speaker_name` tool re-establishes those afterward. Names are an overlay
+  applied at read time, never baked into `transcript.json`. The merged
+  `reprocess` ALWAYS diarizes. When `voiceprint_enrolment_enabled` is ON, a
+  `reprocess` also matches speakers by voice: against your library, and against
+  centroids of the speakers named in this meeting. When the flag is OFF, only the
+  timeline match applies and no voice embedding is made for naming.
 
 - **The driver loop (`ipc-bridge`, on `spawn_blocking`).** `chat-agent`'s
   `ChatEngine` is stateless per call; the driver owns the conversation history and
@@ -1810,9 +1806,8 @@ or post-stop background pass) completes, `ipc-bridge` calls
    A label with no eligible clip abstains and is skipped.
 4. Calls `assign_identities` with the extracted `QueryCluster`s and the gallery.
 5. **Accept-band matches**: writes the matched display names back into
-   `metadata.json`'s `speaker_names` (a second write on top of
-   `finalise_diarization`'s `speaker_names.clear()`; the §2.6 re-map,
-   clear-then-restore-matched), AND refines the matched identity with this
+   `metadata.json`'s `speaker_names` (a second write on top of the §2.6 re-map),
+   AND refines the matched identity with this
    meeting's centroid — §2.9.3 trigger (b). The refine targets the known
    `identity_id` from the assignment (not a name lookup) and `refine` is
    idempotent per `(identity, meeting)`, so running on every reprocess
@@ -1826,9 +1821,9 @@ or post-stop background pass) completes, `ipc-bridge` calls
 7. **Reject-band matches and extraction failures**: silently omitted — the label
    keeps its bare diarizer letter.
 
-`apply_voiceprint_matches` is best-effort: errors are logged and the meeting is
-left with cleared names, never propagated. The offline claim is still held by the
-`reprocess` caller, so no concurrent op can clobber the second metadata write.
+`apply_voiceprint_matches` is best-effort: errors are logged and the names are
+left as the re-map wrote them, never propagated. The offline claim is still held by
+the `reprocess` caller, so no concurrent op can clobber the second metadata write.
 
 **Correction path (`reject_match`).** `Orchestrator::reject_match`
 (called by `ipc-bridge::commands::reject_match`) handles the "this isn't them"
@@ -1861,9 +1856,9 @@ contract satisfies the collection-time consent obligation (BIPA / GDPR Art. 9):
 no voiceprint is created or stored for any speaker until the user has
 explicitly opted in. An older settings store written before the field existed
 deserialises to `false` via `#[serde(default)]`, so a database upgrade can
-never silently activate enrolment. When OFF, `speaker_names.clear()` runs as
-before (zero behaviour change for users who have never opted in). When ON, the
-reprocess re-map (§2.6) restores matched names instead of clearing them.
+never silently activate enrolment. When OFF, the reprocess re-map (§2.6) uses
+only the timeline overlap. Turning the setting off keeps saved voiceprints, which
+the Settings pane still lists so they can be deleted.
 
 **Enrolment-on-rename flow.** When `voiceprint_enrolment_enabled` is ON and
 the user renames a speaker label in the UI, `ipc-bridge::set_speaker_name`
@@ -1907,11 +1902,9 @@ retained (§2.9.1 invariant), a later `reject_match` can drop the
 contribution and recompute — refinement is reversible. `FOLD_GATE` and
 `REFINE_WEIGHT_CAP` remain placeholder constants pending calibration.
 
-**Reprocess re-map (§2.6 — ephemeral centroid + timeline-coherence).** The
+**Reprocess re-map (§2.6 — timeline-coherence + ephemeral centroid).** The
 `reprocess` path (re-transcribe → diarize → finalise) and `label_speakers` clear
-`speaker_names` in `finalise_diarization` unconditionally. When
-`voiceprint_enrolment_enabled` is ON,
-two additional steps surround this:
+`speaker_names` in `finalise_diarization`, then run two steps around it:
 
 1. **Pre-snapshot** (`capture_reprocess_snapshot`): Before the re-transcribe step
    overwrites `transcript.json`, `reprocess_claimed` and `reprocess_with_inputs_claimed`
@@ -1922,24 +1915,23 @@ two additional steps surround this:
 2. **Post-finalise re-map** (`apply_ephemeral_remap`): After `finalise_diarization`
    clears names, the snapshot is used to attempt name restoration for each fresh
    diarizer label via two strategies in order:
-   - **Centroid matching** (model-dependent): extracts a centroid from the old named
+   - **Centroid matching** (only with `voiceprint_enrolment_enabled` ON, and
+     model-dependent): extracts a centroid from the old named
      label's eligible word clips and from the fresh label's eligible word clips
      (using the same §2.3.1 word-level selection and clock mapper), then runs
      `assign_identities` treating
      the old labels' centroids as an ephemeral gallery. Accept-band matches restore
      the name. Skipped gracefully when the embedding model is absent.
-   - **Timeline-coherence fallback** (model-free): computes the Jaccard temporal
-     overlap between the fresh label's merged speech intervals and each old named
-     label's merged speech intervals. If the overlap clears `TIMELINE_JACCARD_THRESHOLD`
-     (placeholder `0.50`, not yet calibrated) and the match is unambiguous (no tie),
-     the name is restored. This path makes the re-map testable in the default suite
-     without any embedding model.
+   - **Timeline-coherence** (model-free): computes the Jaccard temporal overlap
+     between the fresh label's speech and each old named label's speech, counting
+     only time where both transcripts have a speaker label. If the overlap reaches
+     `TIMELINE_JACCARD_THRESHOLD` (placeholder `0.50`, not yet calibrated) and the
+     match is unambiguous (no tie), the name is restored.
 
-The result is **clear-then-restore-matched**: `finalise_diarization` always clears
-(preserving the invariant for the OFF path and for any label with no match), and the
-re-map only restores names where a match is found. Unmatched fresh labels stay
-anonymous. The offline claim is still held throughout, so no concurrent op can race
-the second metadata write.
+The result is **clear-then-restore-matched**: the re-map only restores names where a
+match is found, in both `metadata.json` and the meta CRDT. Unmatched fresh labels
+stay anonymous. The offline claim is still held throughout, so no concurrent op can
+race the second metadata write.
 
 `TIMELINE_JACCARD_THRESHOLD = 0.50` is a placeholder pending calibration against a
 labelled corpus. It is named as a constant (not a magic literal) so the value can be

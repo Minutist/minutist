@@ -113,9 +113,9 @@ pub async fn set_meeting_collection(
 /// index row, and emitting the same `AppEvent::TranscriptSegment` +
 /// `AppEvent::DiarizationComplete` events the two former passes emitted (the
 /// `DiarizationComplete` is emitted by the **orchestrator**, on the shared bus
-/// the forwarder subscribes to). The re-diarize step clears
-/// `metadata.json`'s `speaker_names` (re-lettering can change who each label
-/// is), so any user-assigned speaker names are reset.
+/// the forwarder subscribes to). The re-diarize step can re-letter speakers, so
+/// `speaker_names` are kept only for speakers who can be matched to the same
+/// parts of the recording; the others are cleared.
 ///
 /// Refused while a recording is in progress (the orchestrator returns
 /// `AppError::InvalidInput`). The `model-registry` edge stays inside the
@@ -138,12 +138,12 @@ pub async fn reprocess(meeting_id: MeetingId, state: State<'_, IpcState>) -> App
         )
         .await;
 
-    // After a completed reprocess the diariser has re-lettered speakers, so
-    // speaker_names was cleared by finalise_diarization. If voiceprint
-    // enrolment is ON, run the §2.4 matcher: accepted matches restore names,
+    // The diariser can re-letter speakers, so the orchestrator keeps only the
+    // names it can match to the same parts of the recording. If voiceprint
+    // enrolment is ON, run the §2.4 matcher: accepted matches set names,
     // uncertain matches emit VoiceprintSuggestions for the UI affordance.
-    // Best-effort: a failed match is logged and the meeting is left with
-    // cleared names rather than propagating a match error.
+    // Best-effort: a failed match is logged and leaves the names as they are
+    // rather than propagating a match error.
     if result.is_ok() && state.settings.current().voiceprint_enrolment_enabled {
         if let Some(store) = state.voiceprints.as_ref().as_ref() {
             if let Err(e) = state

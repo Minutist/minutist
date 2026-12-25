@@ -628,9 +628,9 @@ async setMeetingCollection(meetingId: MeetingId, collectionId: CollectionId | nu
  * index row, and emitting the same `AppEvent::TranscriptSegment` +
  * `AppEvent::DiarizationComplete` events the two former passes emitted (the
  * `DiarizationComplete` is emitted by the **orchestrator**, on the shared bus
- * the forwarder subscribes to). The re-diarize step clears
- * `metadata.json`'s `speaker_names` (re-lettering can change who each label
- * is), so any user-assigned speaker names are reset.
+ * the forwarder subscribes to). The re-diarize step can re-letter speakers, so
+ * `speaker_names` are kept only for speakers who can be matched to the same
+ * parts of the recording; the others are cleared.
  * 
  * Refused while a recording is in progress (the orchestrator returns
  * `AppError::InvalidInput`). The `model-registry` edge stays inside the
@@ -2443,6 +2443,8 @@ diarization_enabled?: boolean;
  * collection-time consent obligation (BIPA / GDPR Art. 9 — no voiceprint
  * is created without an explicit user opt-in). An older store written
  * before this field existed deserialises to `false` via `#[serde(default)]`.
+ * The UI calls this "Remember named speakers". Turning it off stops new
+ * voiceprints and keeps those already saved.
  */
 voiceprint_enrolment_enabled?: boolean; 
 /**

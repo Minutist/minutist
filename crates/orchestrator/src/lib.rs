@@ -1275,13 +1275,11 @@ impl Orchestrator {
     /// re-transcribe finalise's `write_transcript` would clobber the just-written
     /// speaker labels.
     ///
-    /// **Clears `speaker_names` on every call.** The merged op always diarizes, so
-    /// `finalise_diarization` clears `MeetingMeta.speaker_names` (a re-diarize can
-    /// re-letter speakers, invalidating the old label→name map) every time — even
-    /// a text-only repair loses user-assigned names. This is the accepted product
-    /// default (accept-and-warn, 2026-06-17); the durable fix is embedding-anchored retention (#0003
-    /// voiceprints). The merged tool carries the "RESETS speaker names" warning
-    /// (WU4). See `architecture/cross-cutting.md` — "Offline reprocessing".
+    /// The merged op always diarizes, which can re-letter speakers, so
+    /// `finalise_diarization` clears `MeetingMeta.speaker_names`. The names are
+    /// then given back to speakers who can be matched to the same parts of the
+    /// recording (see `apply_ephemeral_remap`); the others stay cleared. See
+    /// `architecture/cross-cutting.md`, "Offline reprocessing".
     ///
     /// Does NOT summarise (parity with today; `Summarise` stays a separate
     /// post-stop pass, gated by `recorder_is_live`).
@@ -1315,7 +1313,7 @@ impl Orchestrator {
 
     /// Label the speakers of the stored transcript without transcribing again.
     ///
-    /// The post-stop pass for a complete live transcript. Clears `speaker_names`
+    /// The post-stop pass for a complete live transcript. Treats `speaker_names`
     /// like [`Self::reprocess`]. A transcript without text is left as it is. When
     /// diarization fails the stored transcript is unchanged and the error is
     /// returned.
@@ -1759,16 +1757,13 @@ impl Orchestrator {
     /// Capture an optional pre-reprocess snapshot of `(old_speaker_names, old_segments)`.
     ///
     /// Used by the `reprocess` path to snapshot the old state BEFORE re-transcribe
-    /// overwrites `transcript.json`. Returns `None` when enrolment is disabled, when
-    /// old names are empty, or when the read fails (best-effort).
+    /// overwrites `transcript.json`. Returns `None` when there are no old names or
+    /// when the read fails (best-effort).
     async fn capture_reprocess_snapshot(
         &self,
         meeting_id: MeetingId,
         meeting_dir: &std::path::Path,
     ) -> Option<(std::collections::BTreeMap<String, String>, Vec<Segment>)> {
-        if !self.settings.current().voiceprint_enrolment_enabled {
-            return None;
-        }
         let snap_dir = meeting_dir.to_path_buf();
         match tokio::task::spawn_blocking(
             move || -> AppResult<(std::collections::BTreeMap<String, String>, Vec<Segment>)> {
@@ -2370,9 +2365,9 @@ impl Orchestrator {
             .await?;
 
         // §2.6 ephemeral re-map: try to restore the snapshotted names to the fresh
-        // labels via timeline-coherence and (when the embedding model is
-        // available) centroid matching. Best-effort: errors are logged; the
-        // meeting is left with cleared names, not failed.
+        // labels via timeline-coherence and, with voiceprint enrolment on, centroid
+        // matching. Best-effort: errors are logged; the meeting is left with
+        // cleared names, not failed.
         if let Some((old_names, old_segments)) = pre_snapshot {
             self.apply_ephemeral_remap(
                 meeting_id,
@@ -2450,9 +2445,8 @@ impl Orchestrator {
                 // any user-set `speaker_names` keyed on the OLD letters is now
                 // potentially wrong. Clear it in this same metadata write (no second
                 // write) so the map can never silently mis-label a re-lettered
-                // speaker. The chat tool's description states this; an MCP client
-                // cannot re-map the way the UI could, so clearing is the only safe
-                // cross-consumer behaviour. See `cross-cutting.md` "Agent chat loop".
+                // speaker. `apply_ephemeral_remap` then gives names back to the
+                // speakers it can match.
                 meta.speaker_names.clear();
             })?;
             // Mirror into the meta CRDT (issue 0052) — after the RMW, un-nested,
@@ -2538,17 +2532,20 @@ impl Orchestrator {
             return Ok(());
         }
 
-        // Update speaker_names: restore accepted matches on top of the cleared map.
+        // Accepted matches go on top of the names the reprocess kept.
         if !matched_names.is_empty() {
             let root = self.persistence_root.clone();
             let names_copy = matched_names.clone();
             tokio::task::spawn_blocking(move || -> AppResult<()> {
                 // Guarded RMW (issue 0025): serialises with the lifecycle subscriber.
-                // speaker_names was cleared by finalise_diarization; restore accepted ones.
-                persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
-                    for (label, name) in &names_copy {
-                        meta.speaker_names.insert(label.clone(), name.clone());
-                    }
+                let speaker_names =
+                    persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
+                        meta.speaker_names.extend(names_copy);
+                        meta.speaker_names.clone()
+                    })?;
+                // Mirror into the meta CRDT, un-nested, so the names sync.
+                persistence::meeting_ops::meta_crdt::edit_meta_ydoc(&root, meeting_id, |doc| {
+                    persistence::meeting_ops::meta_crdt::set_speaker_names(doc, &speaker_names);
                 })
             })
             .await
@@ -2586,8 +2583,8 @@ impl Orchestrator {
     /// - `accepted_names`: label → display_name for matches in the Accept band.
     /// - `uncertain_suggestions`: one entry per Uncertain-band match.
     ///
-    /// Best-effort: if the embedding model is absent, returns two empty maps so
-    /// the caller falls back to `speaker_names.clear()`.
+    /// Best-effort: if the embedding model is absent, returns two empty maps, so
+    /// the names stay as they are.
     async fn compute_voiceprint_matches(
         &self,
         meeting_id: MeetingId,
@@ -2795,20 +2792,22 @@ impl Orchestrator {
     ///    for both the fresh clusters and the old named labels from the same meeting,
     ///    then runs `assign_identities` to find accept-band matches.
     /// 2. **Timeline coherence fallback**: computes Jaccard temporal overlap between
-    ///    each fresh label's total speech span and each old label's total speech
-    ///    span. If the overlap clears [`TIMELINE_JACCARD_THRESHOLD`], the name is
-    ///    restored — this makes the re-map testable without a real embedding model
-    ///    and guards against mis-transfer when segment boundaries shift across
-    ///    reprocess runs.
+    ///    each fresh label's speech and each old label's speech, over the time both
+    ///    transcripts label. If the overlap reaches [`TIMELINE_JACCARD_THRESHOLD`],
+    ///    the name is restored.
+    ///
+    /// Centroid matching makes voice embeddings, so it runs only when
+    /// `voiceprint_enrolment_enabled` is on. With it off, no embedding model is
+    /// opened.
     ///
     /// Only accept-band centroid matches or timeline-coherent pairs produce a
     /// name transfer. Ambiguous pairs (two old labels with equal best overlap for
-    /// the same fresh label, or `< TIMELINE_JACCARD_THRESHOLD`) are skipped —
+    /// the same fresh label, or `< TIMELINE_JACCARD_THRESHOLD`) are skipped and
     /// the fresh label stays unlabelled. This is **clear-then-restore-matched**,
     /// not blanket retention.
     ///
     /// Best-effort: any failure (read, extractor, write) is logged but does not
-    /// propagate — the meeting is left with cleared names, not errored.
+    /// propagate; the meeting is left with cleared names, not errored.
     async fn apply_ephemeral_remap(
         &self,
         meeting_id: MeetingId,
@@ -2831,22 +2830,25 @@ impl Orchestrator {
         }
 
         // --- Strategy 1: centroid matching (requires embedding model) ----------
-        let centroid_matches: std::collections::BTreeMap<String, String> = self
-            .ephemeral_centroid_match(
-                meeting_id,
-                meeting_dir,
-                &old_names,
-                &old_segments,
-                new_segments,
-            )
-            .await
-            .unwrap_or_default();
+        let mut restored: std::collections::BTreeMap<String, String> =
+            if self.settings.current().voiceprint_enrolment_enabled {
+                self.ephemeral_centroid_match(
+                    meeting_id,
+                    meeting_dir,
+                    &old_names,
+                    &old_segments,
+                    new_segments,
+                )
+                .await
+                .unwrap_or_default()
+            } else {
+                Default::default()
+            };
 
         // --- Strategy 2: timeline coherence fallback ---------------------------
         // For any fresh label not already covered by centroid matching, check
-        // whether its total speech span overlaps an old label's span clearly enough
+        // whether its speech overlaps an old label's speech clearly enough
         // (Jaccard >= TIMELINE_JACCARD_THRESHOLD) to accept the name transfer.
-        let mut restored: std::collections::BTreeMap<String, String> = centroid_matches;
 
         for new_label in &new_labels {
             if restored.contains_key(new_label.as_str()) {
@@ -2898,16 +2900,20 @@ impl Orchestrator {
             return;
         }
 
-        // Write the restored names back into metadata.json (on top of the cleared map).
+        // Write the restored names back into metadata.json (on top of the cleared
+        // map) and mirror them into the meta CRDT.
         let root = self.persistence_root.clone();
         let names_copy = restored.clone();
         let write_result = tokio::task::spawn_blocking(move || -> AppResult<()> {
             // Guarded RMW (issue 0025): serialises with the lifecycle subscriber.
             // speaker_names was cleared by finalise_diarization; restore matched ones.
-            persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
-                for (label, name) in &names_copy {
-                    meta.speaker_names.insert(label.clone(), name.clone());
-                }
+            let speaker_names =
+                persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
+                    meta.speaker_names.extend(names_copy);
+                    meta.speaker_names.clone()
+                })?;
+            persistence::meeting_ops::meta_crdt::edit_meta_ydoc(&root, meeting_id, |doc| {
+                persistence::meeting_ops::meta_crdt::set_speaker_names(doc, &speaker_names);
             })
         })
         .await;

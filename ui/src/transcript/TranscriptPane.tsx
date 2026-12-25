@@ -202,7 +202,7 @@ function TranscriptToolbar() {
           className="transcript-pane__action"
           disabled={reprocessDisabled}
           onClick={() => void reprocess(openMeetingId)}
-          title="Re-run speech recognition and speaker identification on this recording, using the transcription language and model set in Settings. Resets any speaker names you have set."
+          title="Re-run speech recognition and speaker identification on this recording, using the transcription language and model set in Settings. Speaker names are kept where a speaker matches the same parts of the recording; others are cleared."
         >
           {reprocessInFlight ? "Reprocessing…" : "Reprocess"}
         </button>

@@ -5,8 +5,9 @@
  * and provides rename, delete, clear-all, and "these are the same person"
  * merge affordances.
  *
- * Presented as a section inside the SettingsDrawer; rendered only when the
- * voiceprint enrolment setting is on (the pane is useless without data).
+ * Presented as a section inside the SettingsDrawer; shown when the voiceprint
+ * enrolment setting is on or saved voiceprints exist, so they can always be
+ * deleted.
  *
  * Merge flow (§2.9.4): the user picks two identities via checkboxes, presses
  * "Merge selected", chooses which name survives, and confirms. The UI calls
@@ -20,6 +21,8 @@
  */
 import { useState, useEffect } from "react";
 import { useVoiceprintsStore } from "../state/voiceprints";
+import { useRecordingStore } from "../state/recording";
+import { readVoiceprintEnrolmentEnabled } from "../state/voiceprint-settings";
 import "./VoiceprintPane.css";
 
 type MergeState =
@@ -38,6 +41,9 @@ export function VoiceprintPane() {
   const removeIdentity = useVoiceprintsStore((s) => s.remove);
   const mergeIdentities = useVoiceprintsStore((s) => s.merge);
   const clearAllIdentities = useVoiceprintsStore((s) => s.clearAll);
+  const enabled = useRecordingStore((s) =>
+    readVoiceprintEnrolmentEnabled(s.settings),
+  );
 
   // Rename: the identity currently being renamed and the draft name.
   const [renameId, setRenameId] = useState<string | null>(null);
@@ -157,6 +163,9 @@ export function VoiceprintPane() {
   const isConfirming = merge.kind === "confirming";
   const isSaving = merge.kind === "saving";
 
+  // A failed load shows the pane too: saved voiceprints may exist.
+  if (!enabled && identities.length === 0 && !error) return null;
+
   return (
     <section className="settings-drawer__group vp-pane" aria-label="Speaker voiceprints">
       <h3 className="settings-drawer__group-title">Speaker voiceprints</h3>
@@ -167,8 +176,7 @@ export function VoiceprintPane() {
 
       {!loading && identities.length === 0 && (
         <p className="vp-pane__hint">
-          No enrolled speakers yet. Rename a speaker in a transcript to enrol them (requires
-          &ldquo;Learn speaker voices&rdquo; to be on).
+          No saved voiceprints yet. Name a speaker in a transcript to save one.
         </p>
       )}
 

@@ -303,14 +303,13 @@ async fn reprocess_retranscribes_then_labels_not_diarize_first() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. speaker_names cleared on every reprocess (accept-and-warn default)
+// 3. speaker_names without a matching speaker are cleared
 // ---------------------------------------------------------------------------
 
-/// A reprocess always diarizes, so a user-seeded `speaker_names` map is cleared
-/// by the single `finalise_diarization` write — the accepted product default
-/// (the durable fix is embedding-anchored retention, #0003).
+/// A name whose speaker has no matching speech in the old transcript is cleared,
+/// because a fresh diarization can re-letter speakers.
 #[tokio::test(flavor = "multi_thread")]
-async fn reprocess_clears_speaker_names() {
+async fn reprocess_clears_an_unmatched_speaker_name() {
     let _ = tracing_subscriber::fmt::try_init();
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();

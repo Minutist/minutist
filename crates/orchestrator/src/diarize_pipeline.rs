@@ -51,23 +51,22 @@ pub(crate) fn total_speech_ms(segments: &[Segment], label: &str) -> u64 {
 /// Jaccard temporal overlap between the speech spans of `new_label` (in
 /// `new_segs`) and `old_label` (in `old_segs`).
 ///
-/// Computes the intersection and union of the two sets of `[start_ms, end_ms)`
-/// intervals (as continuous coverage), then returns `intersection / union`.
-/// Returns `0.0` when either set is empty or the union is zero.
-///
-/// Uses a merge-then-scan approach: each set of intervals is sorted and merged
-/// into non-overlapping coverage; intersection and union are derived from the
-/// merged representations.
+/// Only time where both transcripts have a speaker label counts, so rows one
+/// transcript leaves without a speaker do not lower the score. Each label's
+/// `[start_ms, end_ms)` coverage is clipped to the labelled coverage of the
+/// other transcript, then the result is `intersection / union`. Returns `0.0`
+/// when either clipped set is empty.
 pub(crate) fn timeline_jaccard(
     new_segs: &[Segment],
     new_label: &str,
     old_segs: &[Segment],
     old_label: &str,
 ) -> f64 {
-    fn merged_intervals(segs: &[Segment], label: &str) -> Vec<(u64, u64)> {
+    /// Sorted, non-overlapping coverage of the segments whose speaker passes `keep`.
+    fn coverage(segs: &[Segment], keep: impl Fn(&str) -> bool) -> Vec<(u64, u64)> {
         let mut ivs: Vec<(u64, u64)> = segs
             .iter()
-            .filter(|s| s.speaker_id.as_deref() == Some(label) && s.end_ms > s.start_ms)
+            .filter(|s| s.speaker_id.as_deref().is_some_and(&keep) && s.end_ms > s.start_ms)
             .map(|s| (s.start_ms, s.end_ms))
             .collect();
         ivs.sort_unstable();
@@ -85,41 +84,46 @@ pub(crate) fn timeline_jaccard(
         merged
     }
 
-    let new_ivs = merged_intervals(new_segs, new_label);
-    let old_ivs = merged_intervals(old_segs, old_label);
+    /// Time covered by both sets: sorted two-pointer scan.
+    fn intersect(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let (mut ai, mut bi) = (0, 0);
+        while ai < a.len() && bi < b.len() {
+            let (alo, ahi) = a[ai];
+            let (blo, bhi) = b[bi];
+            let lo = alo.max(blo);
+            let hi = ahi.min(bhi);
+            if hi > lo {
+                out.push((lo, hi));
+            }
+            if ahi < bhi {
+                ai += 1;
+            } else {
+                bi += 1;
+            }
+        }
+        out
+    }
+
+    fn total(ivs: &[(u64, u64)]) -> u64 {
+        ivs.iter().map(|(a, b)| b - a).sum()
+    }
+
+    let new_ivs = intersect(
+        &coverage(new_segs, |l| l == new_label),
+        &coverage(old_segs, |_| true),
+    );
+    let old_ivs = intersect(
+        &coverage(old_segs, |l| l == old_label),
+        &coverage(new_segs, |_| true),
+    );
     if new_ivs.is_empty() || old_ivs.is_empty() {
         return 0.0;
     }
 
-    // Compute total coverage of each set.
-    let new_total: u64 = new_ivs.iter().map(|(a, b)| b - a).sum();
-    let old_total: u64 = old_ivs.iter().map(|(a, b)| b - a).sum();
-
-    // Intersection: sorted two-pointer scan.
-    let mut intersection: u64 = 0;
-    let mut ni = 0;
-    let mut oi = 0;
-    while ni < new_ivs.len() && oi < old_ivs.len() {
-        let (nlo, nhi) = new_ivs[ni];
-        let (olo, ohi) = old_ivs[oi];
-        let lo = nlo.max(olo);
-        let hi = nhi.min(ohi);
-        if hi > lo {
-            intersection += hi - lo;
-        }
-        if nhi < ohi {
-            ni += 1;
-        } else {
-            oi += 1;
-        }
-    }
-
-    let union = new_total + old_total - intersection;
-    if union == 0 {
-        0.0
-    } else {
-        intersection as f64 / union as f64
-    }
+    let intersection = total(&intersect(&new_ivs, &old_ivs));
+    let union = total(&new_ivs) + total(&old_ivs) - intersection;
+    intersection as f64 / union as f64
 }
 
 /// Distinct-label count over the segments (`speaker_id` first-seen order).
@@ -365,6 +369,56 @@ pub(crate) fn centroid_from_windows(
     let window_refs: Vec<&[f32]> = windows.iter().map(|w| w.as_slice()).collect();
     let centroid = extractor.centroid(&window_refs, sample_rate)?;
     Ok((centroid, window_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(start_ms: u64, label: Option<&str>) -> Segment {
+        Segment {
+            start_ms,
+            end_ms: start_ms + 1000,
+            text: "text".into(),
+            speaker_id: label.map(str::to_string),
+            confidence: None,
+            words: Vec::new(),
+            shared_speakers: Vec::new(),
+            asr: None,
+        }
+    }
+
+    #[test]
+    fn jaccard_ignores_rows_the_old_transcript_left_unlabelled() {
+        let old = [
+            row(0, Some("A")),
+            row(1000, None),
+            row(2000, Some("A")),
+            row(3000, None),
+        ];
+        let new = [0, 1000, 2000, 3000].map(|start| row(start, Some("B")));
+
+        assert_eq!(timeline_jaccard(&new, "B", &old, "A"), 1.0);
+    }
+
+    #[test]
+    fn jaccard_keeps_different_speakers_below_the_threshold() {
+        let old = [
+            row(0, Some("A")),
+            row(1000, None),
+            row(2000, Some("B")),
+            row(3000, Some("B")),
+        ];
+        let new = [
+            row(0, Some("A")),
+            row(1000, Some("A")),
+            row(2000, Some("B")),
+            row(3000, Some("B")),
+        ];
+
+        assert!(timeline_jaccard(&new, "B", &old, "A") < TIMELINE_JACCARD_THRESHOLD);
+        assert!(timeline_jaccard(&new, "A", &old, "B") < TIMELINE_JACCARD_THRESHOLD);
+    }
 }
 
 #[cfg(test)]

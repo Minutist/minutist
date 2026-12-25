@@ -368,43 +368,14 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      # Pre-build the free UI bundle so it exists before tauri-action runs.
-      # VITE_CONNECTED="" is inherited from the job env — McpSettingsPane and its
-      # mcp-settings/mcp-server-info state modules are tree-shaken out.
-      - name: Build free UI bundle
-        working-directory: ui
-        run: npm run build
-
-      # linuxdeploy (AppImage) needs APPIMAGE_EXTRACT_AND_RUN=1 on GitHub Actions
-      # because /dev/fuse is not available — same reason as the connected build.
-      - name: Set APPIMAGE_EXTRACT_AND_RUN
-        run: echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
-
-      # Build the free Rust artifact. --no-default-features drops mcp-server/
-      # rmcp; --features vulkan adds the GPU backend (Vulkan is available on
-      # the ubuntu-latest runner via the SDK installed above).
-      # tauri-action re-runs beforeBuildCommand (npm run build) from tauri.conf.json;
-      # it inherits VITE_CONNECTED="" from the job env so the free UI is bundled.
-      # Pre-build for the same cold-cache reason as the connected leg: the
-      # lib-path export must run after the sherpa/onnxruntime downloads exist.
-      - name: Pre-build (free)
-        run: cargo build -p minutist --bins --release --no-default-features --features vulkan,tauri/custom-protocol --locked
-
-      # linuxdeploy resolves the binary's dynamic dependencies while bundling;
-      # the sherpa-onnx / onnxruntime shared libraries live in the build-time
-      # download caches, not on the default loader path. Exporting them lets
-      # linuxdeploy find AND EMBED them in the AppImage (required for the
-      # artifact to run on user machines).
-      - name: Export sherpa-rs lib path (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          for d in ~/.cache/sherpa-rs/x86_64-unknown-linux-gnu/*/*/lib ~/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/*/onnxruntime/lib; do
-            if [ -d "$d" ]; then
-              echo "LD_LIBRARY_PATH=${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-              export LD_LIBRARY_PATH="${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            fi
-          done
+      # Shared with the connected build. VITE_CONNECTED="" from the job env keeps
+      # the connected-only UI out, and --no-default-features drops the connected
+      # Rust features.
+      - name: Linux bundle prep
+        uses: ./.github/actions/linux-bundle-prep
+        with:
+          features: vulkan
+          cargo-args: --no-default-features
 
       # See the connected build job above.
       - name: Clear stale bundle output

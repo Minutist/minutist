@@ -18,6 +18,9 @@ inputs:
   features:
     description: Cargo feature flag selecting the GPU backend (e.g. vulkan).
     required: true
+  cargo-args:
+    description: Extra cargo build arguments (e.g. --no-default-features).
+    default: ""
 
 runs:
   using: composite
@@ -44,7 +47,7 @@ runs:
     # build can reuse the result without compiling unrelated workspace crates.
     - name: Pre-build
       shell: bash
-      run: cargo build -p minutist --bins --release --features "${{ inputs.features }},tauri/custom-protocol" --locked
+      run: cargo build -p minutist --bins --release ${{ inputs.cargo-args }} --features "${{ inputs.features }},tauri/custom-protocol" --locked
 
     # linuxdeploy resolves the binary's dynamic dependencies while bundling;
     # the sherpa-onnx / onnxruntime shared libraries live in the build-time

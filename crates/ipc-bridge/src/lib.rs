@@ -1143,7 +1143,7 @@ mod tests {
     /// loads). Comparing directly against the committed file makes drift a
     /// build failure: after adding, removing, or renaming a `#[tauri::command]`
     /// or changing a type reachable from one, regenerate the bindings with
-    /// `make bindings` (`cargo run -p minutist --bin generate-bindings`,
+    /// `make bindings` (`cargo run -p minutist --example generate-bindings`,
     /// which uses this same builder and export config) and commit the result.
     ///
     /// `BigIntExportBehavior::Number` is used to allow `u64` fields (e.g.,
@@ -1176,7 +1176,7 @@ mod tests {
             generated, committed,
             "ui/src/ipc/bindings.ts is stale relative to the Rust IPC command \
              surface. Regenerate it with `make bindings` \
-             (cargo run -p minutist --bin generate-bindings) and commit the result."
+             (cargo run -p minutist --example generate-bindings) and commit the result."
         );
     }
 

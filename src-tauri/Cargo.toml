@@ -14,10 +14,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "minutist"
 path = "src/main.rs"
 
-[[bin]]
-name = "generate-bindings"
-path = "src/bin/generate-bindings.rs"
-
 [features]
 # GPU acceleration backends (Phase 7), OFF by default → the default build is
 # CPU-only and needs no GPU SDK. Forwarded to ipc-bridge, the single fan-out

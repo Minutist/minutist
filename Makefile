@@ -87,7 +87,7 @@ fmt-check: ## Check Rust formatting without writing (CI-style)
 
 # --- Codegen / docs --------------------------------------------------------
 bindings: ## Regenerate ui/src/ipc/bindings.ts from the Rust IPC surface
-	$(CARGO) run -p minutist --bin generate-bindings
+	$(CARGO) run -p minutist --example generate-bindings
 
 notices: ui-deps ## Regenerate resources/third-party-notices.txt
 	uv run scripts/generate-notices.py

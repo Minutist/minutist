@@ -92,7 +92,7 @@
 //!
 //! # Bindings harness
 //!
-//! `cargo run -p minutist --bin generate-bindings` (alias `cargo
+//! `cargo run -p minutist --example generate-bindings` (alias `cargo
 //! gen-bindings`) writes `ui/src/ipc/bindings.ts` without starting the GUI.
 //! Run after any `ipc-bridge` command/event surface change.
 

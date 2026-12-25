@@ -9,7 +9,7 @@ regenerated after any command or event surface change in `ipc-bridge`.
 
 ```sh
 # From the workspace root:
-cargo run -p minutist --bin generate-bindings
+cargo run -p minutist --example generate-bindings
 
 # Or using the cargo alias:
 cargo gen-bindings

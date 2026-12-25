@@ -281,7 +281,7 @@ No `println!` or `eprintln!` outside test code. Two narrow exceptions:
   that prevent the subscriber itself from being constructed. Limit to the
   pre-subscriber path.
 - **Developer-facing CLI helpers** that intentionally print to stdout as
-  their primary output (e.g. `cargo run --bin generate-bindings` writing the
+  their primary output (e.g. `cargo run --example generate-bindings` writing the
   generated bindings path to the console).
 
 The reviewer is expected to flag any `println!` / `eprintln!` outside these
@@ -326,7 +326,7 @@ contract:
 
 1. Rust commands annotated with `#[tauri::command]` + tauri-specta
    collector.
-2. `cargo run --bin generate-bindings` (or the equivalent build script)
+2. `cargo run --example generate-bindings` (or the equivalent build script)
    writes `ui/src/ipc/bindings.ts`.
 3. The webview imports from `bindings.ts`; no hand-rolled command
    names.

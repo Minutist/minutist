@@ -5,7 +5,7 @@
 //! Run from the workspace root:
 //!
 //! ```sh
-//! cargo run -p minutist --bin generate-bindings
+//! cargo run -p minutist --example generate-bindings
 //! ```
 //!
 //! Or via the cargo alias (see `.cargo/config.toml`):
@@ -14,7 +14,8 @@
 //! cargo gen-bindings
 //! ```
 //!
-//! This binary does NOT require a running Tauri application — it only calls
+//! It is an example, not a binary, because the Tauri bundler packages every
+//! binary of the crate. It does NOT require a running Tauri application — it only calls
 //! `bindings_builder().export(...)` which exercises the specta type collector
 //! without starting the GUI.
 

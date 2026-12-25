@@ -4,9 +4,6 @@
 #   useradd --system --no-create-home --shell /usr/sbin/nologin minutist-hub
 #   install -m 0755 minutist-hub            /usr/local/bin/minutist-hub
 #   install -m 0644 minutist-hub.service    /etc/systemd/system/minutist-hub.service
-#   install -d -m 0700                       /etc/minutist-hub
-#   printf 'MINUTIST_SYNC_TOKEN=%s\n' "<relay token>" > /etc/minutist-hub/minutist-hub.env
-#   chmod 0600 /etc/minutist-hub/minutist-hub.env
 #   systemctl daemon-reload && systemctl enable --now minutist-hub
 #
 # Sign in (the ONLY way the hub discovers peers), then restart. `login` must
@@ -17,6 +14,9 @@
 #   systemctl restart minutist-hub
 # (the daemon reads the credential once at startup, so a restart is required
 # after signing in.)
+#
+# The signed-in credential is also the relay token. To override it, put
+# MINUTIST_SYNC_TOKEN=... in /etc/minutist-hub/minutist-hub.env (mode 0600).
 
 [Unit]
 Description=Minutist headless device-sync hub
@@ -37,8 +37,8 @@ Type=simple
 User=minutist-hub
 Group=minutist-hub
 StateDirectory=minutist-hub
-# The relay access token (MINUTIST_SYNC_TOKEN=...). Optional ('-' = no error if
-# absent) so the unit loads before the operator drops the token in.
+# Optional relay token override (MINUTIST_SYNC_TOKEN=...). '-' = no error if the
+# file is absent.
 EnvironmentFile=-/etc/minutist-hub/minutist-hub.env
 ExecStart=/usr/local/bin/minutist-hub --data-dir %S/minutist-hub
 # systemd sends SIGTERM on stop; the daemon drains within its bounded grace

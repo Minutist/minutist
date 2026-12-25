@@ -53,12 +53,17 @@
 //!   stops this device dealing with that peer from now on.
 //! - `status` — print the hub's state as JSON to stdout and exit: endpoint id,
 //!   whether it's signed in (and to which account), whether this device holds
-//!   the account's content key, and held meetings each with a content digest
-//!   of their notes. A read-only filesystem oracle for automated tests (it
-//!   does not contact the running daemon).
+//!   the account's content key, held meetings each with a content digest of
+//!   their notes, whether the relay answers, and whether the account service
+//!   accepts the stored credential. Read-only on the data directory, and it
+//!   does not contact the running daemon.
 //!
-//! Timing constants (poll / push-debounce / shutdown-grace) are overridable via
-//! env vars in milliseconds (a sub-second test mode) — see the constants below.
+//! The relay token is `--relay-token` / `MINUTIST_SYNC_TOKEN` when set and not
+//! empty, otherwise the credential stored by `login`.
+//!
+//! Timing constants (pairing poll / push-debounce / shutdown-grace) are
+//! overridable via env vars in milliseconds (a sub-second test mode) — see the
+//! constants below.
 //! `MINUTIST_HUB_LOG_JSON=1` switches tracing to a structured JSON formatter.
 //!
 //! The data root is entirely separate from any desktop's `{app-data}` — the
@@ -261,6 +266,25 @@ fn dur_or_env(var: &str, default: Duration) -> Duration {
         .unwrap_or(default)
 }
 
+/// Limit for each network check `status` makes.
+const STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The relay token to present, with the label the startup log records for its
+/// source. `explicit` (the flag or environment variable) wins when not empty;
+/// otherwise the credential stored by `login` is used.
+fn resolve_relay_token(
+    explicit: Option<String>,
+    data_dir: &Path,
+) -> (Option<String>, &'static str) {
+    if let Some(token) = explicit.filter(|t| !t.is_empty()) {
+        return (Some(token), "<explicit>");
+    }
+    match StoredCredential::load(data_dir) {
+        Some(cred) => (Some(cred.device_credential), "<credential>"),
+        None => (None, "<unset>"),
+    }
+}
+
 /// Command-line surface for the daemon.
 #[derive(Parser)]
 #[command(
@@ -281,9 +305,9 @@ struct Cli {
     #[arg(long, default_value_t = SyncConfig::DEFAULT_RELAY_URL.to_string())]
     relay_url: String,
 
-    /// The relay access token. Prefer the `MINUTIST_SYNC_TOKEN` environment
-    /// variable — a token passed on the command line is visible in the process
-    /// list. Never logged (only whether one is set).
+    /// The relay access token, overriding the credential stored by `login`.
+    /// Prefer the `MINUTIST_SYNC_TOKEN` environment variable — a token passed
+    /// on the command line is visible in the process list. Never logged.
     #[arg(long, env = "MINUTIST_SYNC_TOKEN")]
     relay_token: Option<String>,
 
@@ -326,7 +350,7 @@ enum Command {
     /// kept. Idempotent.
     Logout,
     /// Print the hub's state as JSON (endpoint id, sign-in status, held
-    /// meetings + a content digest of each). A read-only oracle for tests.
+    /// meetings + a content digest of each, relay and account-service access).
     Status,
     /// List every account device pending an enrolment decision (with no
     /// `peer`), or record `peer` as a device the operator owns (with one) —
@@ -361,7 +385,7 @@ async fn main() -> AppResult<()> {
         None => run_daemon(&data_dir, cli.relay_url, cli.relay_token, cli.relay_api_url).await,
         Some(Command::Login) => login(&data_dir, &cli.relay_api_url).await,
         Some(Command::Logout) => logout(&data_dir),
-        Some(Command::Status) => print_status(&data_dir, cli.relay_url),
+        Some(Command::Status) => print_status(&data_dir, cli.relay_url, &cli.relay_api_url).await,
         Some(Command::CreateMeeting { title }) => create_meeting(&data_dir, &title),
         Some(Command::Confirm { peer }) => confirm(&data_dir, &cli.relay_api_url, peer).await,
         Some(Command::Refuse { peer }) => refuse(&data_dir, &cli.relay_api_url, &peer).await,
@@ -380,12 +404,14 @@ async fn run_daemon(
     // non-blocking file writer is flushed on exit.
     let _log_guard = init_tracing(data_dir);
 
+    let (relay_token, relay_token_source) = resolve_relay_token(relay_token, data_dir);
+
     tracing::info!(
         target: "hub",
         version = env!("CARGO_PKG_VERSION"),
         data_dir = %data_dir.display(),
         relay_url = %relay_url,
-        relay_token = if relay_token.is_some() { "<set>" } else { "<unset>" },
+        relay_token = relay_token_source,
         "minutist-hub starting"
     );
 
@@ -483,7 +509,7 @@ async fn login(data_dir: &Path, api_url: &str) -> AppResult<()> {
     // `docker exec`) should not be able to block forever on a server that
     // answers `pending` past its own stated expiry.
     let deadline = Instant::now() + Duration::from_secs(start.expires_in);
-    let mut interval = start.initial_interval();
+    let mut interval = dur_or_env("MINUTIST_HUB_PAIR_POLL_MS", start.initial_interval());
     loop {
         match client.poll_once(&start.device_code).await {
             Ok(tunnel_client::PollOutcome::Pending) => {}
@@ -773,6 +799,20 @@ struct HubStatus {
     enrolled: bool,
     /// Meetings the hub holds, each with a content digest of its notes.
     meetings: Vec<MeetingStatus>,
+    /// Whether the relay's health path answered with any HTTP response.
+    relay_reachable: bool,
+    /// The account service's answer to the stored credential, or `None` when
+    /// not signed in.
+    account_access: Option<AccountAccess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AccountAccess {
+    Ok,
+    Unauthorised,
+    /// No usable answer: transport failure, timeout or any other error.
+    Unreachable,
 }
 
 #[derive(Serialize)]
@@ -784,14 +824,16 @@ struct MeetingStatus {
     digest: Option<String>,
 }
 
-/// Print the hub's state as JSON to stdout and exit. A pure filesystem read (no
-/// tracing init, no engine bind, and no identity or key generation; it does NOT
-/// contact the running daemon), so an automated harness can use it as an
-/// oracle: sign-in state, whether this device holds the account content key,
-/// and which meetings the hub holds, with a per-meeting notes digest for
-/// convergence assertions.
-fn print_status(data_dir: &Path, relay_url: String) -> AppResult<()> {
-    let status = build_status(data_dir, relay_url)?;
+/// Print the hub's state as JSON to stdout and exit. No tracing init, no engine
+/// bind, no identity or key generation, and no contact with the running daemon,
+/// so an automated harness can use it as an oracle: sign-in state, whether this
+/// device holds the account content key, which meetings the hub holds (with a
+/// per-meeting notes digest for convergence assertions), and whether the relay
+/// and account service can be reached. A failed network check is reported in
+/// the output, not as an error.
+async fn print_status(data_dir: &Path, relay_url: String, api_url: &str) -> AppResult<()> {
+    let mut status = build_status(data_dir, relay_url)?;
+    check_connectivity(&mut status, data_dir, api_url).await;
     let json = serde_json::to_string_pretty(&status).map_err(|e| AppError::Internal {
         context: format!("serialising status: {e}"),
     })?;
@@ -799,7 +841,65 @@ fn print_status(data_dir: &Path, relay_url: String) -> AppResult<()> {
     Ok(())
 }
 
-/// Build the `status` payload without any side effect on `data_dir`. In
+/// Fill the fields of `status` that need the network, checking both at once.
+async fn check_connectivity(status: &mut HubStatus, data_dir: &Path, api_url: &str) {
+    let (relay_reachable, account_access) = tokio::join!(
+        relay_reachable(&status.relay_url),
+        account_access(data_dir, api_url)
+    );
+    status.relay_reachable = relay_reachable;
+    status.account_access = account_access;
+}
+
+/// Whether an HTTP GET of the relay's unauthenticated `/ping` path gets any
+/// response.
+async fn relay_reachable(relay_url: &str) -> bool {
+    let Ok(mut url) = reqwest::Url::parse(relay_url) else {
+        return false;
+    };
+    let http_scheme = match url.scheme() {
+        "wss" => Some("https"),
+        "ws" => Some("http"),
+        _ => None,
+    };
+    if let Some(scheme) = http_scheme {
+        if url.set_scheme(scheme).is_err() {
+            return false;
+        }
+    }
+    url.set_path("/ping");
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(STATUS_PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    client.get(url).send().await.is_ok()
+}
+
+/// Check the stored credential with one device-list call, or `None` when not
+/// signed in.
+async fn account_access(data_dir: &Path, api_url: &str) -> Option<AccountAccess> {
+    let cred = StoredCredential::load(data_dir)?;
+    let Ok(client) =
+        tunnel_client::AccountDirectoryClient::new(api_url, cred.device_credential)
+    else {
+        return Some(AccountAccess::Unreachable);
+    };
+    Some(
+        match tokio::time::timeout(STATUS_PROBE_TIMEOUT, client.list_devices()).await {
+            Ok(Ok(_)) => AccountAccess::Ok,
+            Ok(Err(tunnel_client::AccountDirectoryError::Unauthorised)) => {
+                AccountAccess::Unauthorised
+            }
+            Ok(Err(_)) | Err(_) => AccountAccess::Unreachable,
+        },
+    )
+}
+
+/// Build the offline part of the `status` payload without any side effect on
+/// `data_dir` or any network access; [`check_connectivity`] fills the rest. In
 /// particular, `endpoint_id` is `None` on a data root with no persisted device
 /// identity yet — a fresh root is reported as fresh, never mutated by a `status`
 /// call minting (and persisting) a key just to report on it.
@@ -837,6 +937,8 @@ fn build_status(data_dir: &Path, relay_url: String) -> AppResult<HubStatus> {
         account_id,
         enrolled,
         meetings,
+        relay_reachable: false,
+        account_access: None,
     })
 }
 
@@ -1381,6 +1483,47 @@ mod tests {
         let resolved = resolve_data_dir(&target).expect("absolute data dir resolves");
         assert_eq!(resolved, target);
         assert!(target.is_dir(), "the data dir must be created");
+    }
+
+    #[test]
+    fn relay_token_prefers_the_explicit_value_over_the_credential() {
+        let base = tempfile::tempdir().expect("tempdir");
+        seed_credential(base.path());
+        assert_eq!(
+            resolve_relay_token(Some("flag-token".to_string()), base.path()),
+            (Some("flag-token".to_string()), "<explicit>")
+        );
+    }
+
+    #[test]
+    fn relay_token_falls_back_to_the_credential() {
+        let base = tempfile::tempdir().expect("tempdir");
+        seed_credential(base.path());
+        for explicit in [None, Some(String::new())] {
+            assert_eq!(
+                resolve_relay_token(explicit, base.path()),
+                (Some("mdc_dev.secret".to_string()), "<credential>")
+            );
+        }
+    }
+
+    #[test]
+    fn relay_token_is_unset_without_a_value_or_credential() {
+        let base = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            resolve_relay_token(Some(String::new()), base.path()),
+            (None, "<unset>")
+        );
+    }
+
+    fn seed_credential(dir: &Path) {
+        StoredCredential {
+            device_credential: "mdc_dev.secret".to_string(),
+            account_id: "acct-1".to_string(),
+            device_id: "dev-1".to_string(),
+        }
+        .store(dir)
+        .expect("store");
     }
 
     #[test]

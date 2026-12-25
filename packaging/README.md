@@ -7,9 +7,6 @@ like a desktop and holds meeting plaintext — but on hardware you own, so it st
 within the same trust boundary as your desktop. It is **not** the hosted relay
 (which only ever brokers ciphertext).
 
-It needs the connected-tier relay access token (`MINUTIST_SYNC_TOKEN`) — the same
-token the desktop's connected build uses.
-
 Sign the hub in to your Minutist account — the same device-code flow desktop's
 Connection pane uses. It prints a URL (and a code, if the URL doesn't already
 carry one); approve it in a browser signed in to the account:
@@ -23,6 +20,14 @@ syncs with each other automatically — no separate per-device pairing step. The
 daemon reads the credential once at startup, so **restart the hub after
 signing in** (or after re-running `login` for any reason) — see each
 platform's section below for the exact restart command.
+
+Signing in is all the relay needs too: the hub presents the stored credential
+as its relay token. `MINUTIST_SYNC_TOKEN` (or `--relay-token`) is only an
+override, used instead of the credential when set.
+
+`minutist-hub --data-dir <dir> status` reports, among other things,
+`relay_reachable` and `account_access` (`ok`, `unauthorised`, `unreachable`, or
+`null` when not signed in).
 
 ## Linux — container (Docker / Podman)
 
@@ -38,7 +43,6 @@ simple; the data volume preserves the device identity across restarts:
 
 ```sh
 docker run -d --name minutist-hub --restart unless-stopped --network host \
-  -e MINUTIST_SYNC_TOKEN=<relay token> \
   -v minutist-hub-data:/var/lib/minutist-hub \
   minutist-hub:latest
 
@@ -64,9 +68,6 @@ docker rm "$id"
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin minutist-hub
 sudo install -m 0755 minutist-hub /usr/local/bin/minutist-hub
 sudo install -m 0644 packaging/minutist-hub.service /etc/systemd/system/minutist-hub.service
-sudo install -d -m 0700 /etc/minutist-hub
-printf 'MINUTIST_SYNC_TOKEN=%s\n' "<relay token>" | sudo tee /etc/minutist-hub/minutist-hub.env >/dev/null
-sudo chmod 0600 /etc/minutist-hub/minutist-hub.env
 sudo systemctl daemon-reload && sudo systemctl enable --now minutist-hub
 
 # sign in as the fixed service user (so the credential is owned by the same
@@ -81,6 +82,16 @@ systemd sends `SIGTERM` on stop; the daemon drains within a bounded grace
 window and exits. A bare host also needs `ca-certificates` and (if the binary
 linked libopus dynamically) `libopus0`.
 
+To override the relay token, put it in the unit's optional environment file and
+restart:
+
+```sh
+sudo install -d -m 0700 /etc/minutist-hub
+printf 'MINUTIST_SYNC_TOKEN=%s\n' "<relay token>" | sudo tee /etc/minutist-hub/minutist-hub.env >/dev/null
+sudo chmod 0600 /etc/minutist-hub/minutist-hub.env
+sudo systemctl restart minutist-hub
+```
+
 ## Windows (service via WinSW)
 
 The daemon has no Windows-specific code; `packaging/windows/install-service.ps1`
@@ -88,14 +99,15 @@ registers it as a real Windows service through [WinSW](https://github.com/winsw/
 (the SCM wrapper). From an elevated PowerShell:
 
 ```powershell
-packaging\windows\install-service.ps1 -BinaryPath C:\path\to\minutist-hub.exe -RelayToken <relay token>
+packaging\windows\install-service.ps1 -BinaryPath C:\path\to\minutist-hub.exe
 ```
 
 It stages the binary + WinSW under `%ProgramFiles%\minutist-hub`, locks the
 data dir (`%ProgramData%\minutist-hub`, which will hold the account
-credential once signed in) and the service config (which holds the relay
-token) down to SYSTEM/Administrators, and starts the service. On stop WinSW
-sends Ctrl+C and the daemon drains gracefully. Remove with
+credential once signed in) and the service config down to
+SYSTEM/Administrators, and starts the service. Pass `-RelayToken <relay token>`
+only to override the relay token; it is stored in the service config. On stop
+WinSW sends Ctrl+C and the daemon drains gracefully. Remove with
 `uninstall-service.ps1` (`-PurgeData` also deletes the data dir).
 
 Sign in (from an elevated PowerShell, so the write to the locked-down data

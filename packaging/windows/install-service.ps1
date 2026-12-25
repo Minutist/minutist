@@ -16,12 +16,14 @@
   credential once at startup, so restart the service after signing in:
     Restart-Service minutist-hub
 
+  The signed-in credential is also the relay token; -RelayToken overrides it.
+
 .EXAMPLE
-  .\install-service.ps1 -BinaryPath C:\minutist\minutist-hub.exe -RelayToken xxxx
+  .\install-service.ps1 -BinaryPath C:\minutist\minutist-hub.exe
 #>
 param(
     [Parameter(Mandatory)][string]$BinaryPath,                         # minutist-hub.exe
-    [Parameter(Mandatory)][string]$RelayToken,                         # MINUTIST_SYNC_TOKEN
+    [string]$RelayToken,                                               # optional MINUTIST_SYNC_TOKEN override
     [string]$DataDir    = "$env:ProgramData\minutist-hub",
     [string]$InstallDir = "$env:ProgramFiles\minutist-hub",
     [string]$WinSwUrl   = "https://github.com/winsw/winsw/releases/download/v3.0.0-alpha.11/WinSW-x64.exe"
@@ -52,8 +54,12 @@ if (-not (Test-Path $winsw)) {
     Invoke-WebRequest -Uri $WinSwUrl -OutFile $winsw
 }
 
-# Render the service config from the template.
+# Render the service config from the template. Without a relay token the
+# environment line is left out, and the hub uses its signed-in credential.
 $template = Get-Content -Raw (Join-Path $scriptDir "minutist-hub-service.xml")
+if (-not $RelayToken) {
+    $template = $template -replace '(?m)^[ \t]*<env name="MINUTIST_SYNC_TOKEN"[^\r\n]*\r?\n', ''
+}
 $config = $template `
     -replace '@BINARY@',     [System.Security.SecurityElement]::Escape((Join-Path $InstallDir "minutist-hub.exe")) `
     -replace '@DATA_DIR@',   [System.Security.SecurityElement]::Escape($DataDir) `
@@ -61,7 +67,7 @@ $config = $template `
 $configPath = Join-Path $InstallDir "minutist-hub-service.xml"
 Set-Content -Path $configPath -Value $config -Encoding UTF8
 
-# The config holds the relay token: restrict it to SYSTEM + Administrators.
+# The config may hold a relay token: restrict it to SYSTEM + Administrators.
 icacls $configPath /inheritance:r /grant:r "SYSTEM:(R)" "Administrators:(F)" | Out-Null
 
 & $winsw install

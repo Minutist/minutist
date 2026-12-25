@@ -36,6 +36,10 @@
 //! must acquire it purely through `StoredCredential` -> `AccountDirectoryClient`
 //! -> the account-refresh loop.
 //!
+//! `login_stores_the_issued_credential` and
+//! `status_reports_account_access_and_relay_reachability` are local and ungated,
+//! against a mock account-service.
+//!
 //! `create_meeting_seeds_a_meeting_folder_with_notes` is a local, ungated
 //! one-shot that invokes the built binary's `create-meeting` and asserts the
 //! on-disk meeting + its status digest; it needs no network and always runs.
@@ -189,6 +193,10 @@ fn status_digest(
             data_dir.to_str().expect("utf8 data dir"),
             "--relay-url",
             relay_url,
+            // A closed port: a data dir holding a credential must not reach
+            // the real account service.
+            "--relay-api-url",
+            "http://127.0.0.1:1",
             "status",
         ])
         .output()
@@ -1035,7 +1043,7 @@ fn create_meeting_seeds_a_meeting_folder_with_notes() {
             "--data-dir",
             dir.to_str().expect("utf8 data dir"),
             "--relay-url",
-            "wss://relay.example.invalid",
+            "ws://127.0.0.1:1",
             "status",
         ])
         .output()
@@ -1064,4 +1072,139 @@ fn create_meeting_seeds_a_meeting_folder_with_notes() {
         digest,
         "status digest must match the projected digest"
     );
+}
+
+/// `login` against a mocked device-code flow (pending once, then authorised)
+/// prints the URL to open and persists the issued credential.
+#[tokio::test]
+async fn login_stores_the_issued_credential() {
+    let data_dir = tempfile::TempDir::new().expect("tempdir");
+    let mock = wiremock::MockServer::start().await;
+    let open_url = format!("{}/device?code=ABCD-1234", mock.uri());
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/pair/start"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": "dc-1",
+                "user_code": "ABCD-1234",
+                "verification_uri": format!("{}/device", mock.uri()),
+                "verification_uri_complete": open_url,
+                "expires_in": 60,
+                "interval": 1,
+            })),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    // Mounted first, so it answers the first poll and then stops matching.
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/pair/poll"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"status": "authorization_pending"})),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&mock)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/pair/poll"))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({"device_code": "dc-1"}),
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "authorised",
+                "device_credential": "mdc_issued.secret",
+                "account_id": "acct-issued",
+                "device_id": "device-issued",
+            })),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_minutist-hub"))
+        .args([
+            "--data-dir",
+            data_dir.path().to_str().expect("utf8 data dir"),
+            "--relay-api-url",
+            &mock.uri(),
+            "login",
+        ])
+        // The client floors the server's interval at 5 s.
+        .env("MINUTIST_HUB_PAIR_POLL_MS", "50")
+        .output()
+        .expect("run login");
+
+    assert!(
+        output.status.success(),
+        "login must exit cleanly; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&open_url), "stdout: {stdout}");
+    let stored: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(data_dir.path().join("tunnel_device.json")).expect("read credential"),
+    )
+    .expect("parse credential");
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            "device_credential": "mdc_issued.secret",
+            "account_id": "acct-issued",
+            "device_id": "device-issued",
+        })
+    );
+}
+
+/// Run `status` against the given relay and account service and parse its JSON.
+fn status_json(data_dir: &std::path::Path, relay_url: &str, api_url: &str) -> serde_json::Value {
+    let (ok, stdout, stderr) =
+        run_hub_cli(data_dir, api_url, &["--relay-url", relay_url, "status"], None);
+    assert!(ok, "status must exit cleanly; stderr: {stderr}");
+    serde_json::from_str(&stdout).expect("parse status json")
+}
+
+/// `status` separates not signed in, a rejected credential, and an unreachable
+/// relay or account service.
+#[tokio::test]
+async fn status_reports_account_access_and_relay_reachability() {
+    let data_dir = tempfile::TempDir::new().expect("tempdir");
+    let dir = data_dir.path();
+    // Bound and released, so nothing listens on it.
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        format!("http://{}", listener.local_addr().expect("local addr"))
+    };
+
+    let status = status_json(dir, &closed, &closed);
+    assert_eq!(status["account_access"], serde_json::Value::Null);
+    assert_eq!(status["relay_reachable"], false);
+
+    let (mock, _peer_id) = mock_account_with_one_peer(dir).await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/ping"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let ws_relay = mock.uri().replacen("http://", "ws://", 1);
+    let status = status_json(dir, &ws_relay, &mock.uri());
+    assert_eq!(status["account_access"], "ok");
+    assert_eq!(status["relay_reachable"], true);
+    mock.verify().await;
+
+    mock.reset().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1/account/devices"))
+        .respond_with(wiremock::ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    let status = status_json(dir, &closed, &mock.uri());
+    assert_eq!(status["account_access"], "unauthorised");
+    assert_eq!(status["relay_reachable"], false);
+
+    let status = status_json(dir, &closed, &closed);
+    assert_eq!(status["account_access"], "unreachable");
 }

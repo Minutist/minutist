@@ -18,8 +18,9 @@
   <arguments>--data-dir "@DATA_DIR@"</arguments>
   <workingdirectory>@DATA_DIR@</workingdirectory>
 
-  <!-- Relay access token. The file ACL is locked to SYSTEM/Administrators by the
-       installer; treat it as a secret. -->
+  <!-- Optional relay token override; the installer leaves the line below out
+       when none is given. The file ACL is locked to SYSTEM/Administrators by
+       the installer; treat it as a secret. -->
   <env name="MINUTIST_SYNC_TOKEN" value="@RELAY_TOKEN@"/>
 
   <startmode>Automatic</startmode>

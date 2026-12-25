@@ -61,6 +61,8 @@ uuid = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `status`: the relay health request. Same features as `tunnel-client`.
+reqwest = { workspace = true, features = ["json"] }
 # `confirm`/`refuse` stamp `EnrolmentStore` decisions with an RFC 3339
 # `decided_at`; `sync` deliberately carries no clock (see `sync::enrolment`'s
 # module doc), so the caller supplies "now". Same workspace line `election`

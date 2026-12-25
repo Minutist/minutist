@@ -344,6 +344,47 @@ async fn stop_while_paused_flushes_last_utterance() {
     );
 }
 
+/// The capture stream can close before stop, for example when the audio device
+/// goes away. Pause and resume are still accepted, and stop finalises.
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_after_capture_closes_still_finalises() {
+    for resume in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orch = test_orchestrator(dir.path().to_owned());
+        let (sample_tx, _meter_tx, streams) = live_streams();
+        let meeting_id = orch
+            .start_with_streams_and_backend(
+                streams,
+                Box::new(StubAsrBackend::new("before the device closed")),
+                None,
+            )
+            .await
+            .expect("start");
+        feed_pause_excluding(&sample_tx, &load_fixture_wav(), 0).await;
+
+        // Let the runner take every batch and see the closed channel before the
+        // pause command arrives.
+        while sample_tx.capacity() < sample_tx.max_capacity() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(sample_tx);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        orch.pause().await.expect("pause");
+        if resume {
+            orch.resume().await.expect("resume");
+        }
+        orch.stop().await.expect("stop");
+
+        let folder = dir.path().join(meeting_id.0.to_string());
+        let audio = persistence::read_audio_pcm(&folder).expect("decode audio.opus");
+        assert!(!audio.truncated, "resume {resume}: audio has no end marker");
+        let transcript: Vec<Segment> =
+            persistence::read_transcript(&folder).expect("read transcript");
+        assert!(transcript.iter().any(|s| s.text.contains("before the device")));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Queued pre-pause audio reaches persistence (0016) + transcript (0070)
 // ---------------------------------------------------------------------------

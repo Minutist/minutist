@@ -343,21 +343,53 @@ pub(super) fn run_drain_loop(
                     "runner: samples channel closed; draining meter and waiting for stop"
                 );
                 drain_meter(&mut streams.meter, &event_tx);
-                if let Some(RunnerCommand::Stop { meta, reply }) = cmd_rx.blocking_recv() {
-                    finalise_on_stop(
-                        meta,
-                        reply,
-                        &mut vad_opt,
-                        &mut acc,
-                        &flush_queue,
-                        &mut writer_cmd_rx,
-                        writer,
-                        meeting_id,
-                        online_diarizer.as_ref(),
-                    );
+                loop {
+                    match cmd_rx.blocking_recv() {
+                        Some(RunnerCommand::WriterPause) => {
+                            close_vad_segment(
+                                &mut vad_opt,
+                                &mut acc,
+                                online_diarizer.as_ref(),
+                                &flush_queue.incomplete,
+                            );
+                            if let Err(e) = writer.pause() {
+                                tracing::warn!(
+                                    target: "orchestrator",
+                                    "MeetingWriter::pause failed: {e}"
+                                );
+                            }
+                        }
+                        Some(RunnerCommand::WriterResume) => {
+                            if let Err(e) = writer.resume() {
+                                tracing::warn!(
+                                    target: "orchestrator",
+                                    "MeetingWriter::resume failed: {e}"
+                                );
+                            }
+                        }
+                        Some(RunnerCommand::Stop { meta, reply }) => {
+                            finalise_on_stop(
+                                meta,
+                                reply,
+                                &mut vad_opt,
+                                &mut acc,
+                                &flush_queue,
+                                &mut writer_cmd_rx,
+                                writer,
+                                meeting_id,
+                                online_diarizer.as_ref(),
+                            );
+                            return;
+                        }
+                        None => {
+                            tracing::warn!(
+                                target: "orchestrator",
+                                "runner: command channel closed after samples closed; exiting"
+                            );
+                            return;
+                        }
+                    }
                 }
-                tracing::info!(target: "orchestrator", "runner: exiting after samples closed");
-                return;
             }
         }
 

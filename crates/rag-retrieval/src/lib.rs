@@ -12,7 +12,7 @@
 //!
 //! # What this crate is (and isn't)
 //!
-//! PURE retrieval logic — chunking ([`chunk_text`]) and cosine ranking
+//! PURE retrieval logic — chunking ([`chunk_text`], [`chunk_markdown`]) and cosine ranking
 //! ([`rank_top_k`], reusing `common::voiceprint_math::cosine_unit`; embeddings
 //! are L2-normalised, so cosine similarity is the plain dot product), driven
 //! through the [`Embedder`] seam (defined in `common` alongside
@@ -20,7 +20,8 @@
 //! ONLY on `common`; it does NOT load models or pull in `llama-cpp-2`.
 //!
 //! [`chunk_text`] produces newline-aligned, char-boundary-safe windows with
-//! overlap (≈256-token chunks). [`RagChunk`]/[`DocType`] are the
+//! overlap (≈256-token chunks). [`chunk_markdown`] splits on headings first and
+//! starts each chunk with its heading path. [`RagChunk`]/[`DocType`] are the
 //! pre-persistence chunk value (attachment or transcript text); `persistence`
 //! assigns the durable row and identity columns when it stores them.
 //!
@@ -43,7 +44,7 @@
 mod chunk;
 mod score;
 
-pub use chunk::{chunk_text, Chunk};
+pub use chunk::{chunk_markdown, chunk_text, Chunk};
 pub use minutist_common::Embedder;
 pub use score::{cosine_unit, rank_top_k, rrf_fuse, unit_normalise};
 

@@ -109,7 +109,7 @@ pub async fn index_attachment(handles: &ChatHandles, meeting_id: MeetingId, hash
             return;
         }
     };
-    let chunks: Vec<(String, u64)> = rag_retrieval::chunk_text(&md, CHUNK_CHARS, CHUNK_OVERLAP)
+    let chunks: Vec<(String, u64)> = rag_retrieval::chunk_markdown(&md, CHUNK_CHARS, CHUNK_OVERLAP)
         .into_iter()
         .map(|c| (c.text, c.byte_offset as u64))
         .collect();

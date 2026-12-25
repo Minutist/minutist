@@ -91,6 +91,20 @@ describe("MeetingMasthead", () => {
     expect(screen.getByText("3 speakers")).toBeInTheDocument();
   });
 
+  it.each([
+    [7, "7 speakers"],
+    [8, "8+ speakers"],
+    [9, "9 speakers"],
+  ])("shows a speaker count of %i as '%s'", (speaker_count, text) => {
+    act(() => {
+      useMeetingsStore.setState({
+        meetings: [{ ...NAMED, speaker_count }],
+      });
+    });
+    render(<MeetingMasthead meetingId="meeting-0001" />);
+    expect(screen.getByText(text)).toBeInTheDocument();
+  });
+
   it("shows an 'Untitled meeting' placeholder for an auto-titled meeting", () => {
     render(<MeetingMasthead meetingId="meeting-0002" />);
     expect(screen.getByText("Untitled meeting")).toBeInTheDocument();

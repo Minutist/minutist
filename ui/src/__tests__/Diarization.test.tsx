@@ -400,7 +400,8 @@ describe("meetings store diarization_complete handling (Phase 6)", () => {
     resetStores();
   });
 
-  it("re-reads THE EVENT'S meeting via open_meeting when it is the open meeting", async () => {
+  it.each(["diarization_complete", "speaker_labels_changed"] as const)(
+    "re-reads the open meeting via open_meeting on its %s event", async (kind) => {
     const restored: MeetingState = {
       transcript: [makeSegment(0, "now tagged", "A")],
     } as unknown as MeetingState;
@@ -416,7 +417,7 @@ describe("meetings store diarization_complete handling (Phase 6)", () => {
     });
 
     const event: AppEvent = {
-      kind: "diarization_complete",
+      kind,
       meeting_id: "m-1",
       speaker_count: 2,
     };

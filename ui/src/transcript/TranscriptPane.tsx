@@ -18,6 +18,7 @@ import { useTranslationsStore } from "../state/translations";
 import { OUTPUT_LANGUAGES } from "../shell/OutputLanguagePicker";
 import { writeSegmentDrag } from "../editor/transcript-dnd";
 import { speakerColorIndex } from "./speaker-color";
+import { MAX_TRACKED_SPEAKERS, SPEAKER_LIMIT_NOTICE } from "../lib/speakers";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { AsrProvenance, MeetingId, Segment } from "../ipc/bindings";
 import "./TranscriptPane.css";
@@ -277,91 +278,180 @@ function TranscriptToolbar() {
  *   3723456 → "62:03.45"
  */
 /**
- * The run-leading speaker chip. Shows the speaker's display name when one is
- * set (`speaker_names[label]`), otherwise the bare `Speaker {label}`.
+ * The speaker control of a row. The run-leading row shows a chip with the
+ * speaker's display name (`speaker_names[label]`), otherwise the bare
+ * `Speaker {label}`; a continuation row shows the colour dot alone.
  *
- * `editable` is true only when viewing a saved, finalised meeting — there the
- * chip is a button that opens an inline rename writing through
- * `setSpeakerName`, applying to every row for that label. During a live
- * recording it is false: the diarizer's labels are provisional and get
- * re-lettered (and any names cleared) when the meeting finalises, and there is
- * no persisted metadata to write yet, so the chip is a plain non-interactive
- * label. The chip is never the row's drag handle (the timestamp is) and stops
- * click propagation so renaming does not also trigger the row's jump.
+ * `editable` is true only when viewing a saved, finalised meeting. There the
+ * chip or dot is a button that opens an inline editor: the name field renames
+ * the label on every row, and the buttons below it move this row only to
+ * another speaker. During a live recording the labels are provisional, so both
+ * are non-interactive. Neither is the row's drag handle (the timestamp is), and
+ * clicks do not trigger the row's jump.
  */
 function SpeakerChip({
-  label,
-  name,
+  seg,
+  names,
+  labels,
+  continuation,
   dotColor,
   editable,
   onRename,
+  onMove,
 }: {
-  label: string;
-  name: string | null;
+  seg: Segment;
+  names: SpeakerNames;
+  /** Every speaker label in the meeting. */
+  labels: string[];
+  continuation: boolean;
   dotColor: string | undefined;
   editable: boolean;
   onRename: (label: string, name: string) => void;
+  onMove: (seg: Segment, speaker: string | null) => void;
 }) {
+  const label = seg.speaker_id as string;
+  const name = names?.[label] ?? null;
+  const display = name ?? `Speaker ${label}`;
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(name ?? "");
+  // Unmounting the focused editor can still deliver a blur; it must not commit.
+  const closedRef = useRef(true);
+  const dot = (
+    <span className="transcript-pane__speaker-dot" aria-hidden="true" />
+  );
 
-  function commit() {
-    onRename(label, value.trim());
+  function close() {
+    closedRef.current = true;
     setEditing(false);
   }
 
+  function commit() {
+    if (closedRef.current) return;
+    close();
+    onRename(label, value.trim());
+  }
+
+  function move(speaker: string | null) {
+    close();
+    onMove(seg, speaker);
+  }
+
   if (!editable) {
-    return (
+    return continuation ? (
+      // Decorative: the run's leading chip carries the accessible name.
+      <span
+        className="transcript-pane__speaker transcript-pane__speaker--cont"
+        style={{ ["--dot-color" as string]: dotColor }}
+        aria-hidden="true"
+      >
+        {dot}
+      </span>
+    ) : (
       <span
         className="transcript-pane__speaker transcript-pane__speaker--readonly"
         style={{ ["--dot-color" as string]: dotColor }}
       >
-        <span className="transcript-pane__speaker-dot" aria-hidden="true" />
-        {name ?? `Speaker ${label}`}
+        {dot}
+        {display}
       </span>
     );
   }
 
   if (editing) {
     return (
-      <input
-        className="transcript-pane__speaker-input"
-        // eslint-disable-next-line jsx-a11y/no-autofocus -- focus the field the click just opened
-        autoFocus
-        value={value}
-        aria-label={`Name for speaker ${label}`}
-        placeholder={`Speaker ${label}`}
+      <span
+        className="transcript-pane__speaker-editor"
         onClick={(e) => e.stopPropagation()}
-        onChange={(e) => setValue(e.target.value)}
-        onBlur={commit}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget)) commit();
+        }}
         onKeyDown={(e) => {
-          if (e.key === "Enter") {
+          if (e.key === "Escape") {
             e.preventDefault();
-            commit();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            setValue(name ?? "");
-            setEditing(false);
+            // The find bar also closes on Escape.
+            e.stopPropagation();
+            close();
           }
         }}
-      />
+      >
+        <input
+          className="transcript-pane__speaker-input"
+          // eslint-disable-next-line jsx-a11y/no-autofocus -- focus the field the click just opened
+          autoFocus
+          value={value}
+          aria-label={`Name for speaker ${label}`}
+          placeholder={`Speaker ${label}`}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            }
+          }}
+        />
+        <span
+          className="transcript-pane__speaker-move"
+          role="group"
+          aria-label="Move this row only"
+          // Keep focus in the editor: not every webview focuses a clicked button.
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <span aria-hidden="true">This row only:</span>
+          {labels
+            .filter((other) => other !== label)
+            .map((other) => {
+              const otherName = names?.[other] ?? `Speaker ${other}`;
+              return (
+                <button
+                  key={other}
+                  type="button"
+                  className="transcript-pane__speaker"
+                  aria-label={`Move this row to ${otherName}`}
+                  onClick={() => move(other)}
+                >
+                  {otherName}
+                </button>
+              );
+            })}
+          <button
+            type="button"
+            className="transcript-pane__speaker"
+            aria-label="Move this row to a new speaker"
+            onClick={() => move(null)}
+          >
+            New speaker
+          </button>
+        </span>
+      </span>
     );
   }
 
   return (
     <button
       type="button"
-      className="transcript-pane__speaker"
+      className={
+        continuation
+          ? "transcript-pane__speaker transcript-pane__speaker--cont"
+          : "transcript-pane__speaker"
+      }
       style={{ ["--dot-color" as string]: dotColor }}
-      title="Click to rename this speaker"
+      title={
+        continuation
+          ? "Click to change this row’s speaker"
+          : "Click to rename this speaker"
+      }
+      aria-label={
+        continuation ? `Change the speaker of this row (${display})` : undefined
+      }
       onClick={(e) => {
         e.stopPropagation();
         setValue(name ?? "");
+        closedRef.current = false;
         setEditing(true);
       }}
     >
-      <span className="transcript-pane__speaker-dot" aria-hidden="true" />
-      {name ?? `Speaker ${label}`}
+      {dot}
+      {!continuation && display}
     </button>
   );
 }
@@ -575,6 +665,9 @@ type TranscriptMatches = {
 
 const NO_MATCHES: TranscriptMatches = { rowOf: [], byRow: new Map() };
 
+/** The open meeting's `label → display name` overlay. */
+type SpeakerNames = Partial<Record<string, string>> | undefined;
+
 /** Props for one virtualised transcript row (see {@link TranscriptRow}). */
 type TranscriptRowProps = {
   seg: Segment;
@@ -589,9 +682,11 @@ type TranscriptRowProps = {
   highlighted: boolean;
   speakerChanged: boolean;
   dotColor: string | undefined;
-  speakerName: string | null;
+  speakerNames: SpeakerNames;
+  speakerLabels: string[];
   speakerEditable: boolean;
   onRename: (label: string, name: string) => void;
+  onMove: (seg: Segment, speaker: string | null) => void;
   selectedLanguage: string | null;
   /** The translated text for this row, or `undefined` when none is cached. */
   translatedText: string | undefined;
@@ -644,9 +739,11 @@ const TranscriptRow = memo(
       highlighted,
       speakerChanged,
       dotColor,
-      speakerName,
+      speakerNames,
+      speakerLabels,
       speakerEditable,
       onRename,
+      onMove,
       selectedLanguage,
       translatedText,
       isPlaying,
@@ -716,38 +813,22 @@ const TranscriptRow = memo(
         <span className="transcript-pane__text">
           {/*
             Phase 6/C: a quiet speaker chip at the start of a speaker's run
-            (see `speakerChanged`). It shows the user-set display name when one
-            exists (`speaker_names[label]`), otherwise the diarizer's
-            first-seen label (A / B / …); clicking it renames the speaker. The
-            colour dot's palette slot is resolved by the pure
-            `speakerColorIndex` mapper and passed via `--dot-color` — tokens
-            only, no hard-coded colour in TSX.
+            (see `speakerChanged`), and the colour dot alone on continuation
+            rows. The dot's palette slot is resolved by the pure
+            `speakerColorIndex` mapper and passed via `--dot-color` (tokens
+            only, no hard-coded colour in TSX).
           */}
-          {speakerChanged && (
+          {seg.speaker_id != null && (
             <SpeakerChip
-              label={seg.speaker_id as string}
-              name={speakerName}
+              seg={seg}
+              names={speakerNames}
+              labels={speakerLabels}
+              continuation={!speakerChanged}
               dotColor={dotColor}
               editable={speakerEditable}
               onRename={onRename}
+              onMove={onMove}
             />
-          )}
-          {/*
-            Continuation row (same speaker as the row above): the colour dot
-            alone, no repeated label. Decorative — the run's leading chip
-            carries the accessible name.
-          */}
-          {seg.speaker_id != null && !speakerChanged && (
-            <span
-              className="transcript-pane__speaker transcript-pane__speaker--cont"
-              style={{ ["--dot-color" as string]: dotColor }}
-              aria-hidden="true"
-            >
-              <span
-                className="transcript-pane__speaker-dot"
-                aria-hidden="true"
-              />
-            </span>
           )}
           {/*
             #0002: a quiet marker when the diarizer found this segment spans
@@ -870,8 +951,23 @@ export function TranscriptPane() {
     (s) => s.openMeetingState?.meta?.speaker_names,
   );
   const setSpeakerName = useMeetingsStore((s) => s.setSpeakerName);
+  const setSegmentSpeaker = useMeetingsStore((s) => s.setSegmentSpeaker);
   const openMeetingId = useMeetingsStore((s) => s.openMeetingId);
   const audioIncomplete = useMeetingsStore((s) => s.openMeetingState?.audio_incomplete);
+
+  // Joined first so the array keeps its identity (and rows stay memoised)
+  // while the set of labels is unchanged.
+  const speakerLabelKey = useMemo(() => {
+    const labels = new Set<string>();
+    for (const seg of transcript) {
+      if (seg.speaker_id != null) labels.add(seg.speaker_id);
+    }
+    return [...labels].sort().join("\n");
+  }, [transcript]);
+  const speakerLabels = useMemo(
+    () => (speakerLabelKey === "" ? [] : speakerLabelKey.split("\n")),
+    [speakerLabelKey],
+  );
 
   // Translation state.
   const selectedLanguage = useTranslationsStore((s) => s.selectedLanguage);
@@ -1088,6 +1184,11 @@ export function TranscriptPane() {
     (label: string, name: string) => void setSpeakerName(label, name),
     [setSpeakerName],
   );
+  const handleMove = useCallback(
+    (seg: Segment, speaker: string | null) =>
+      void setSegmentSpeaker(seg.start_ms, seg.end_ms, speaker),
+    [setSegmentSpeaker],
+  );
   const handlePlay = useCallback(
     (idx: number, seg: Segment) => void playSegment(idx, seg),
     [playSegment],
@@ -1121,6 +1222,9 @@ export function TranscriptPane() {
         <p role="status" className="transcript-pane__audio-warning">
           Recording incomplete. Only the recovered audio is available for playback.
         </p>
+      )}
+      {speakerLabels.length === MAX_TRACKED_SPEAKERS && !isLive && (
+        <p className="transcript-pane__speaker-limit">{SPEAKER_LIMIT_NOTICE}</p>
       )}
       <VoiceprintSuggestionBanner />
       <div
@@ -1173,9 +1277,11 @@ export function TranscriptPane() {
                   highlighted={highlighted}
                   speakerChanged={speakerChanged}
                   dotColor={dotColor}
-                  speakerName={speakerNames?.[seg.speaker_id as string] ?? null}
+                  speakerNames={speakerNames}
+                  speakerLabels={speakerLabels}
                   speakerEditable={speakerEditable}
                   onRename={handleRename}
+                  onMove={handleMove}
                   selectedLanguage={selectedLanguage}
                   translatedText={translations.get(seg.start_ms)}
                   findRanges={rowMatches?.ranges}

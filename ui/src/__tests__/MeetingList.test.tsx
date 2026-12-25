@@ -105,6 +105,14 @@ describe("MeetingList view (FR-33)", () => {
     vi.mocked(meetingsIpc.listMeetings).mockResolvedValue(sampleMeetings);
   });
 
+  it("marks a meeting at the speaker limit as 8+", async () => {
+    vi.mocked(meetingsIpc.listMeetings).mockResolvedValue([
+      { ...sampleMeetings[0], speaker_count: 8 },
+    ]);
+    await renderList();
+    expect(screen.getByText("8+ speakers")).toBeInTheDocument();
+  });
+
   it("renders a row per meeting with title, meta, and excerpt", async () => {
     await renderList();
 

@@ -549,7 +549,7 @@ pub fn sweep_expired_deletions_no_index(
 /// Shares the same projection as `rebuild_from_disk` and reuses the excerpt
 /// derivation (`crate::index::derive_excerpt`): a one-line `summary.md` blurb
 /// once a summary exists, else the first transcript segment (live-test UX T6).
-fn list_entry_from(folder: &Path) -> Result<minutist_common::MeetingListEntry, Error> {
+pub fn list_entry_from(folder: &Path) -> Result<minutist_common::MeetingListEntry, Error> {
     let meta = reader::read_metadata_inner(folder)?;
     let excerpt = crate::index::derive_excerpt(folder);
 

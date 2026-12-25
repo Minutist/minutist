@@ -803,6 +803,35 @@ async fn speaker_talk_time_aggregates_with_overlay() {
 }
 
 #[tokio::test]
+async fn speaker_talk_time_adds_the_limit_notice_at_eight_labels_only() {
+    let (_t, root, ctx) = make_ctx().await;
+    let reg = ToolRegistry::v1(false);
+    for count in [7_u8, 8, 9] {
+        let rows = (0..count)
+            .map(|i| {
+                let start = u64::from(i) * 1000;
+                let label = char::from(b'A' + i).to_string();
+                seg(start, start + 1000, "x", Some(&label))
+            })
+            .collect();
+        let id = seed_meeting(&root, &ctx.index, "M", rows, BTreeMap::new()).await;
+        let out = reg
+            .dispatch(
+                &ctx,
+                "speaker_talk_time",
+                serde_json::json!({ "meeting_id": id.0.to_string() }),
+            )
+            .await
+            .unwrap();
+        let summary = out.summary.expect("summary");
+        assert_eq!(
+            summary.ends_with("one label can stand for several people."),
+            count == 8
+        );
+    }
+}
+
+#[tokio::test]
 async fn resummarise_threads_instruction_through_as_prompt() {
     let (_t, root, ctx) = make_ctx().await;
     let reg = ToolRegistry::v1(false);

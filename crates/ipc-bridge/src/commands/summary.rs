@@ -285,6 +285,8 @@ fn summarise_meeting_with_progress(
     let meeting_dir = meetings_dir.join(meeting_id.0.to_string());
 
     let mut transcript = persistence::read_transcript(&meeting_dir)?;
+    // Counted on the raw labels: two labels can share one display name.
+    let at_speaker_limit = agent_tools::reaches_speaker_limit(&transcript);
     // Overlay user-set speaker names onto a copy before summarising (same as the
     // non-progress path); the on-disk transcript keeps the raw labels.
     let meta = persistence::read_metadata(&meeting_dir)?;
@@ -351,10 +353,24 @@ fn summarise_meeting_with_progress(
             }
         },
     )?;
+    let summary_md = with_speaker_limit_notice(summary_md, at_speaker_limit);
 
     persistence::write_summary(&meeting_dir, &summary_md)?;
 
     Ok(summary_md)
+}
+
+/// End `summary_md` with [`agent_tools::SPEAKER_LIMIT_NOTICE`] when the
+/// transcript's labels reach the diarizer's limit.
+fn with_speaker_limit_notice(summary_md: String, at_speaker_limit: bool) -> String {
+    if !at_speaker_limit {
+        return summary_md;
+    }
+    format!(
+        "{}\n\n*{}*",
+        summary_md.trim_end(),
+        agent_tools::SPEAKER_LIMIT_NOTICE
+    )
 }
 
 /// Emit an `AppEvent::OperationProgress` for the summarise op (#69).
@@ -493,6 +509,7 @@ pub(crate) fn summarise_meeting_inner(
     let meeting_dir = meetings_dir.join(meeting_id.0.to_string());
 
     let mut transcript = persistence::read_transcript(&meeting_dir)?;
+    let at_speaker_limit = agent_tools::reaches_speaker_limit(&transcript);
     // Summarise with the user-set speaker names ("Alice") rather than the raw
     // diarizer labels ("A"), matching every agent read tool. Overlay a copy —
     // the on-disk transcript keeps the raw labels. (A summary already on disk
@@ -508,6 +525,7 @@ pub(crate) fn summarise_meeting_inner(
     // production path ([`run_held_summarise`]) assembles the real
     // attachments_markdown and drives `summarise_with_progress`.
     let summary_md = summariser.summarise(&transcript, &notes, "", system_prompt)?;
+    let summary_md = with_speaker_limit_notice(summary_md, at_speaker_limit);
 
     persistence::write_summary(&meeting_dir, &summary_md)?;
 

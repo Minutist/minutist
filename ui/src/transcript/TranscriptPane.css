@@ -24,6 +24,13 @@
   color: var(--ink);
 }
 
+.transcript-pane__speaker-limit {
+  margin: 0;
+  color: var(--stone);
+  font-size: 0.75rem;
+}
+
+.transcript-pane__speaker-limit,
 .transcript-pane__audio-warning,
 .transcript-pane__meter {
   flex: none;
@@ -333,6 +340,32 @@
   outline: none;
 }
 
+.transcript-pane__speaker:focus-visible,
+.transcript-pane__speaker-input:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* The open editor: the name field, then the choices for this row only. */
+.transcript-pane__speaker-editor {
+  display: block;
+  margin-bottom: 0.25rem;
+}
+
+.transcript-pane__speaker-move {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.25rem;
+  font-size: 0.7rem;
+  color: var(--stone);
+}
+
+.transcript-pane__speaker-move .transcript-pane__speaker {
+  margin-right: 0;
+}
+
 /*
  * Continuation row (same speaker as the row above): just the colour dot, no
  * tinted chip / border / label. Keeps the per-speaker colour on every row while
@@ -343,6 +376,10 @@
   border: none;
   padding: 0;
   cursor: default;
+}
+
+button.transcript-pane__speaker--cont {
+  cursor: pointer;
 }
 
 /*

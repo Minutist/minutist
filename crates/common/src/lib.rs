@@ -1452,6 +1452,12 @@ pub enum AppEvent {
         meeting_id: MeetingId,
         speaker_count: u32,
     },
+    /// The user moved a transcript row to another speaker. Rows and text are
+    /// unchanged, so translations stay valid and running operations continue.
+    SpeakerLabelsChanged {
+        meeting_id: MeetingId,
+        speaker_count: u32,
+    },
     /// The next chunk of the summary being generated for this meeting, in order.
     /// The producer batches model tokens into chunks. Lossy (broadcast bus): the
     /// webview shows the accumulated text only until `SummaryReady`, when the

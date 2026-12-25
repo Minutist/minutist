@@ -134,6 +134,37 @@ pub async fn set_speaker_name(
     Ok(result)
 }
 
+/// Move one transcript row, identified by its times, to another speaker of the
+/// meeting, or to a new speaker when `speaker` is `None`.
+///
+/// Routes to `Orchestrator::set_segment_speaker`, which emits
+/// `AppEvent::SpeakerLabelsChanged` so the webview re-reads the transcript.
+#[tauri::command]
+#[specta::specta]
+pub async fn set_segment_speaker(
+    meeting_id: MeetingId,
+    start_ms: u64,
+    end_ms: u64,
+    speaker: Option<String>,
+    state: State<'_, IpcState>,
+) -> AppResult<()> {
+    state
+        .orchestrator
+        .set_segment_speaker(&state.index, meeting_id, start_ms, end_ms, speaker)
+        .await?;
+
+    // Keep the retrieval index's speaker labels current (best-effort).
+    if let Err(e) = crate::rag_index::index_transcript(&state.chat_handles(), meeting_id).await {
+        tracing::warn!(
+            target: "ipc-bridge",
+            meeting_id = %meeting_id.0,
+            error = %e,
+            "set_segment_speaker: transcript RAG re-index failed (best-effort)"
+        );
+    }
+    Ok(())
+}
+
 /// Move a meeting to the trash: it stays fully recoverable — the folder,
 /// voiceprint contributions, and blobs are all left untouched — until
 /// [`restore_meeting`] brings it back or [`purge_meeting`] (manual or the

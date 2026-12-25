@@ -368,7 +368,7 @@ pub use reader::{
     DecodedAudio,
 };
 pub use summary::{read_summary, summary_blurb, write_summary};
-pub use transcript::{write_transcript, TranscriptWriter};
+pub use transcript::{write_speaker_labels, write_transcript, TranscriptWriter};
 pub use translations::{clear_translations, merge_translations, read_translations};
 pub use voiceprints::{voiceprints_db_path, StoredVoiceprint, VoiceprintStore};
 pub use writer::MeetingWriter;

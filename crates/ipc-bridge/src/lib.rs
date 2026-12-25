@@ -57,6 +57,7 @@
 //! | `open_meeting` | `MeetingState` | 4 |
 //! | `rename_meeting` | `()` | 4 |
 //! | `set_speaker_name` | `()` | transcript speaker rename |
+//! | `set_segment_speaker` | `()` | move one transcript row to a speaker |
 //! | `delete_meeting` | `()` | 4 (soft delete — trash) |
 //! | `restore_meeting` | `()` | trash |
 //! | `purge_meeting` | `()` | trash |
@@ -858,6 +859,7 @@ pub fn bindings_builder() -> Builder<tauri::Wry> {
             commands::open_meeting,
             commands::rename_meeting,
             commands::set_speaker_name,
+            commands::set_segment_speaker,
             commands::delete_meeting,
             commands::restore_meeting,
             commands::purge_meeting,

@@ -795,6 +795,40 @@ fn summarise_inner_overlays_speaker_names() {
     );
 }
 
+#[test]
+fn summary_ends_with_the_speaker_limit_notice_at_eight_labels_only() {
+    for labels in [7_u8, 8, 9] {
+        let tempdir = TempDir::new().expect("tempdir");
+        let root = tempdir.path();
+        let meeting_id = write_synthetic_meeting(root, "Sync", "2026-06-12T15:00:00Z", Some("hi"));
+        let dir = root.join(meeting_id.0.to_string());
+        let row = persistence::read_transcript(&dir).expect("read transcript")[0].clone();
+        let transcript: Vec<_> = (0..labels)
+            .map(|i| {
+                let mut row = row.clone();
+                row.speaker_id = Some(char::from(b'A' + i).to_string());
+                row
+            })
+            .collect();
+        persistence::write_transcript(&dir, &transcript).expect("write transcript");
+
+        let stub = StubSummariser::new("Done.\n");
+        let summary = summarise_meeting_inner(root, meeting_id, &stub, "p").expect("summarise");
+
+        let expected = if labels == 8 {
+            "Done.\n\n*Speaker labels cover up to 8 voices. In larger meetings, \
+             one label can stand for several people.*"
+        } else {
+            "Done.\n"
+        };
+        assert_eq!(summary, expected);
+        assert_eq!(
+            get_summary_inner(root, meeting_id).expect("read summary"),
+            Some(summary)
+        );
+    }
+}
+
 /// The full `summarise_meeting` wiring sans Tauri: inner write + the same
 /// `SummaryReady` event the command emits, observed on a broadcast
 /// subscriber — proving the event carries the right `meeting_id`.

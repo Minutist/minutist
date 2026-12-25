@@ -26,6 +26,7 @@ import { writeMeetingDrag } from "./meeting-dnd";
 import { ContextMenu } from "./ContextMenu";
 import type { ContextMenuEntry } from "./ContextMenu";
 import { openMeetingFolder } from "../ipc/meetings";
+import { MAX_TRACKED_SPEAKERS } from "../lib/speakers";
 import "./MeetingList.css";
 
 /** Format an RFC3339 start timestamp as a quiet, readable date. */
@@ -51,6 +52,7 @@ export function formatDuration(durationMs: number): string {
 /** Pluralise the speaker count for the meta line. */
 export function formatSpeakers(count: number): string {
   if (count <= 0) return "no speakers";
+  if (count === MAX_TRACKED_SPEAKERS) return `${count}+ speakers`;
   return count === 1 ? "1 speaker" : `${count} speakers`;
 }
 

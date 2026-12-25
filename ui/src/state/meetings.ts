@@ -17,6 +17,7 @@ import {
   openMeeting,
   renameMeeting,
   setSpeakerName,
+  setSegmentSpeaker,
   deleteMeeting,
   restoreMeeting,
   purgeMeeting,
@@ -71,6 +72,15 @@ export type MeetingsStore = {
    * transcript re-renders without a reload.
    */
   setSpeakerName: (label: string, name: string) => Promise<void>;
+  /**
+   * Move one transcript row of the open meeting to `speaker`, or to a new
+   * speaker when `null`. The backend's event reloads the transcript.
+   */
+  setSegmentSpeaker: (
+    startMs: number,
+    endMs: number,
+    speaker: string | null,
+  ) => Promise<void>;
   /** Move a meeting to the trash (soft delete), then refresh the list. */
   remove: (meetingId: MeetingId) => Promise<void>;
   /** Restore a trashed meeting, then refresh the list. */
@@ -179,6 +189,17 @@ export const useMeetingsStore = create<MeetingsStore>((set, get) => ({
         },
         lastError: null,
       });
+    } catch (err) {
+      set({ lastError: errorMessage(err) });
+    }
+  },
+
+  setSegmentSpeaker: async (startMs, endMs, speaker) => {
+    const { openMeetingId } = get();
+    if (openMeetingId === null) return;
+    try {
+      await setSegmentSpeaker(openMeetingId, startMs, endMs, speaker);
+      set({ lastError: null });
     } catch (err) {
       set({ lastError: errorMessage(err) });
     }
@@ -318,7 +339,11 @@ export const useMeetingsStore = create<MeetingsStore>((set, get) => ({
       }
       return;
     }
-    if (event.kind !== "diarization_complete" && event.kind !== "transcript_ready")
+    if (
+      event.kind !== "diarization_complete" &&
+      event.kind !== "speaker_labels_changed" &&
+      event.kind !== "transcript_ready"
+    )
       return;
     // A background/offline pass rewrote THIS meeting's `transcript.json`:
     // diarization overlaid `speaker_id`s (`diarization_complete`), or a

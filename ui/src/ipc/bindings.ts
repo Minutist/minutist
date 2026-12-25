@@ -458,6 +458,21 @@ async setSpeakerName(meetingId: MeetingId, label: string, name: string) : Promis
 }
 },
 /**
+ * Move one transcript row, identified by its times, to another speaker of the
+ * meeting, or to a new speaker when `speaker` is `None`.
+ * 
+ * Routes to `Orchestrator::set_segment_speaker`, which emits
+ * `AppEvent::SpeakerLabelsChanged` so the webview re-reads the transcript.
+ */
+async setSegmentSpeaker(meetingId: MeetingId, startMs: number, endMs: number, speaker: string | null) : Promise<Result<null, AppError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_segment_speaker", { meetingId, startMs, endMs, speaker }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Move a meeting to the trash: it stays fully recoverable — the folder,
  * voiceprint contributions, and blobs are all left untouched — until
  * [`restore_meeting`] brings it back or [`purge_meeting`] (manual or the
@@ -1232,6 +1247,11 @@ export type AppEvent =
  * Diarization finished assigning speakers to a meeting's segments.
  */
 { kind: "diarization_complete"; meeting_id: MeetingId; speaker_count: number } | 
+/**
+ * The user moved a transcript row to another speaker. Rows and text are
+ * unchanged, so translations stay valid and running operations continue.
+ */
+{ kind: "speaker_labels_changed"; meeting_id: MeetingId; speaker_count: number } | 
 /**
  * The next chunk of the summary being generated for this meeting, in order.
  * The producer batches model tokens into chunks. Lossy (broadcast bus): the

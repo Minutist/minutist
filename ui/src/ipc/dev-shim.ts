@@ -476,6 +476,14 @@ export const devCommands = {
   ): Promise<Result<Record<string, string>, AppError>> {
     return ok(name.trim() ? { [label]: name.trim() } : {});
   },
+  async setSegmentSpeaker(
+    _meetingId: MeetingId,
+    _startMs: number,
+    _endMs: number,
+    _speaker: string | null,
+  ): Promise<Result<null, AppError>> {
+    return ok(null);
+  },
   async deleteMeeting(_meetingId: MeetingId): Promise<Result<null, AppError>> {
     return ok(null);
   },

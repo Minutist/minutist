@@ -242,6 +242,21 @@ describe("translations store", () => {
     },
   );
 
+  it("moving a row to another speaker keeps the translated view", () => {
+    useTranslationsStore.setState({
+      openMeetingId: MEETING_ID,
+      selectedLanguage: "Spanish",
+      translations: new Map([[0, "Hola"]]),
+    });
+    useTranslationsStore.getState().handleEvent({
+      kind: "speaker_labels_changed",
+      meeting_id: MEETING_ID,
+      speaker_count: 2,
+    });
+    expect(useTranslationsStore.getState().selectedLanguage).toBe("Spanish");
+    expect(useTranslationsStore.getState().translations.size).toBe(1);
+  });
+
   it("handleEvent(transcript_ready) leaves an unrelated meeting's translations untouched", () => {
     useTranslationsStore.setState({
       openMeetingId: MEETING_ID,

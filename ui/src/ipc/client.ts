@@ -99,6 +99,8 @@ export const commands: Commands = {
     callCommand("renameMeeting", [meetingId, title]),
   setSpeakerName: (meetingId, label, name) =>
     callCommand("setSpeakerName", [meetingId, label, name]),
+  setSegmentSpeaker: (meetingId, startMs, endMs, speaker) =>
+    callCommand("setSegmentSpeaker", [meetingId, startMs, endMs, speaker]),
   // Trash: delete = soft delete (recoverable); restore reverses it; purge is
   // the permanent "Delete forever" (manual or the auto-purge sweep).
   deleteMeeting: (meetingId) => callCommand("deleteMeeting", [meetingId]),

@@ -63,6 +63,19 @@ export async function setSpeakerName(
 }
 
 /**
+ * Move the transcript row spanning `startMs`..`endMs` to the speaker label
+ * `speaker`, or to a new speaker when `null`.
+ */
+export async function setSegmentSpeaker(
+  meetingId: MeetingId,
+  startMs: number,
+  endMs: number,
+  speaker: string | null,
+): Promise<void> {
+  unwrap(await commands.setSegmentSpeaker(meetingId, startMs, endMs, speaker));
+}
+
+/**
  * Move a meeting to the trash (soft delete) — recoverable via
  * {@link restoreMeeting}, or permanently removed via {@link purgeMeeting}
  * (manual "Delete forever" or the 7-day auto-purge sweep).

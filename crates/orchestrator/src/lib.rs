@@ -172,6 +172,7 @@ mod diarize_pipeline;
 pub mod error;
 pub mod matcher;
 mod runner;
+mod speaker_correction;
 mod state;
 
 #[cfg(any(test, feature = "test-source"))]

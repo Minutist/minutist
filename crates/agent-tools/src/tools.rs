@@ -14,12 +14,13 @@
 //! agent sees "Alice" not "A". The on-disk transcript is untouched (overlay is
 //! presentation-only).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use minutist_common::{
     AppError, AppResult, InterAgentRequest, MeetingId, MeetingMeta, RecordingState, Segment,
+    MAX_TRACKED_SPEAKERS,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -881,8 +882,26 @@ impl Tool for SpeakerTalkTime {
 
         let stats = aggregate_talk_time(&transcript, &meta.speaker_names);
         let n = stats.len();
-        Ok(ToolOutput::new(json!(stats), format!("{n} speaker(s)")))
+        let mut summary = format!("{n} speaker(s)");
+        if reaches_speaker_limit(&transcript) {
+            summary = format!("{summary}. {SPEAKER_LIMIT_NOTICE}");
+        }
+        Ok(ToolOutput::new(json!(stats), summary))
     }
+}
+
+/// Shown wherever a meeting's labels reach the diarizer's limit.
+pub const SPEAKER_LIMIT_NOTICE: &str =
+    "Speaker labels cover up to 8 voices. In larger meetings, one label can stand for several people.";
+
+/// True when `transcript` carries exactly [`MAX_TRACKED_SPEAKERS`] distinct
+/// speaker labels.
+pub fn reaches_speaker_limit(transcript: &[Segment]) -> bool {
+    let labels: BTreeSet<&str> = transcript
+        .iter()
+        .filter_map(|s| s.speaker_id.as_deref())
+        .collect();
+    labels.len() == MAX_TRACKED_SPEAKERS as usize
 }
 
 /// Aggregate per-speaker talking time + turn count from `transcript`, overlaying

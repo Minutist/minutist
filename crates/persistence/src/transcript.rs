@@ -39,9 +39,8 @@ use crate::error::Error;
 /// transcript is rewritten. A full retranscription renumbers segment indices so
 /// any existing per-index translations would point at the wrong segments; clearing
 /// them here keeps the two files consistent without relying on callers to
-/// remember. Re-diarize does NOT call this function (it only overlays
-/// `speaker_id`s without changing indices or text), so translations survive
-/// re-diarization unaffected.
+/// remember. An edit that changes only speaker labels uses
+/// [`write_speaker_labels`] instead.
 ///
 /// `meeting_dir` is the `{root}/{uuid}/` folder; it must already exist.
 pub fn write_transcript(meeting_dir: &Path, segments: &[Segment]) -> AppResult<()> {
@@ -58,6 +57,12 @@ pub fn write_transcript(meeting_dir: &Path, segments: &[Segment]) -> AppResult<(
         );
     }
     Ok(())
+}
+
+/// Rewrite `transcript.json` after a change to speaker labels only: the same
+/// rows with the same text, so `translations.json` stays valid.
+pub fn write_speaker_labels(meeting_dir: &Path, segments: &[Segment]) -> AppResult<()> {
+    Ok(write_transcript_inner(meeting_dir, segments)?)
 }
 
 fn write_transcript_inner(meeting_dir: &Path, segments: &[Segment]) -> Result<(), Error> {

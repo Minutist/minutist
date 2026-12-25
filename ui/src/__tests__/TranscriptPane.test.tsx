@@ -33,6 +33,7 @@ vi.mock("../ipc/meetings", () => ({
   deleteMeeting: vi.fn(),
   reprocess: vi.fn().mockResolvedValue(undefined),
   setSpeakerName: vi.fn().mockResolvedValue({}),
+  setSegmentSpeaker: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("../ipc/export", () => ({
@@ -47,6 +48,7 @@ import { useMeetingsStore } from "../state/meetings";
 import { useOperationProgressStore } from "../state/operation-progress";
 import * as meetingsIpc from "../ipc/meetings";
 import { TRANSCRIPT_SEGMENT_MIME } from "../editor/transcript-dnd";
+import { SPEAKER_LIMIT_NOTICE } from "../lib/speakers";
 import type { MeetingState } from "../state/meetings";
 import type { Segment } from "../ipc/bindings";
 
@@ -588,6 +590,75 @@ describe("SpeakerChip rename (issue #0001)", () => {
     // The chip button is restored.
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Speaker A" })).toBeInTheDocument();
+  });
+
+  it("moves only the chosen row, identified by its times", () => {
+    render(<TranscriptPane />);
+    fireEvent.click(screen.getByRole("button", { name: "Speaker A" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Move this row to Speaker B" }),
+    );
+    expect(meetingsIpc.setSegmentSpeaker).toHaveBeenCalledWith(
+      "saved-chip",
+      0,
+      2_000,
+      "B",
+    );
+    expect(meetingsIpc.setSpeakerName).not.toHaveBeenCalled();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+  });
+
+  it("Escape on a move button closes the editor only", () => {
+    const outer = vi.fn();
+    render(
+      <div onKeyDown={outer}>
+        <TranscriptPane />
+      </div>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Speaker A" }));
+    fireEvent.keyDown(
+      screen.getByRole("button", { name: "Move this row to Speaker B" }),
+      { key: "Escape" },
+    );
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(meetingsIpc.setSpeakerName).not.toHaveBeenCalled();
+    expect(outer).not.toHaveBeenCalled();
+  });
+
+  it("moves a row to a new speaker", () => {
+    render(<TranscriptPane />);
+    fireEvent.click(screen.getByRole("button", { name: "Speaker B" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Move this row to a new speaker" }),
+    );
+    expect(meetingsIpc.setSegmentSpeaker).toHaveBeenCalledWith(
+      "saved-chip",
+      2_000,
+      4_000,
+      null,
+    );
+  });
+
+  it.each([
+    [7, false],
+    [8, true],
+    [9, false],
+  ])("with %i labels shows the speaker limit notice: %s", (count, shown) => {
+    act(() => {
+      useMeetingsStore.setState({
+        openMeetingState: {
+          transcript: Array.from({ length: count }, (_, i) => ({
+            ...makeSegment(i * 1_000, "row"),
+            speaker_id: String.fromCharCode(65 + i),
+          })),
+          meta: { speaker_names: {} },
+        } as unknown as MeetingState,
+      });
+    });
+    render(<TranscriptPane />);
+    expect(screen.queryAllByText(SPEAKER_LIMIT_NOTICE)).toHaveLength(
+      shown ? 1 : 0,
+    );
   });
 
   // G1 — rows are keyed by segment `start_ms`, not array index, so a row's

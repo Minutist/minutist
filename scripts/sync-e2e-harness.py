@@ -218,21 +218,27 @@ def seed_credential(app_data: Path, cred: Credential) -> Path:
     return path
 
 
-def launch(exe: Path, relay_token: str) -> subprocess.Popen:
-    """Launch the Windows exe with MINUTIST_SYNC_TOKEN set in ITS environment.
+def launch(exe: Path, relay_token: str, appdata_override: str | None = None) -> None:
+    """Launch the Windows exe with MINUTIST_SYNC_TOKEN in its environment.
 
-    A WSL env var does not cross into a Windows process unless exported via
-    WSLENV, so we set it inside the powershell launch context instead — and keep
-    the token out of the argv (process listing) by assigning it to $env: first."""
+    The script goes to PowerShell on stdin so the token never appears in a
+    process command line. `appdata_override`, a WSL path to an APPDATA base,
+    gives a second instance its own data under `<override>/ai.minutist`."""
     if not exe.exists():
         raise FileNotFoundError(f"exe not found: {exe} (build it first)")
-    win_exe = _wsl_to_win_path(exe)
-    ps = (
-        f"$env:MINUTIST_SYNC_TOKEN=$args[0]; "
-        f"Start-Process -FilePath '{win_exe}'"
-    )
-    return subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-Command", ps, relay_token]
+
+    def quoted(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
+    lines = [f"$env:MINUTIST_SYNC_TOKEN = {quoted(relay_token)}"]
+    if appdata_override:
+        lines.append(f"$env:APPDATA = {quoted(_wsl_to_win_path(Path(appdata_override)))}")
+    lines.append(f"Start-Process -ErrorAction Stop -FilePath {quoted(_wsl_to_win_path(exe))}")
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "-"],
+        input="\n".join(lines) + "\n",
+        text=True,
+        check=True,
     )
 
 
@@ -269,8 +275,9 @@ def cmd_launch(args: argparse.Namespace) -> int:
     token = os.environ.get("MINUTIST_SYNC_TOKEN", "")
     if not token:
         print("MINUTIST_SYNC_TOKEN is unset — the relay will reject the connection", file=sys.stderr)
-    proc = launch(Path(args.exe), token)
-    print(f"launched {args.exe} (pid {proc.pid})")
+    launch(Path(args.exe), token, args.appdata_override)
+    where = f" (APPDATA={args.appdata_override})" if args.appdata_override else ""
+    print(f"launched {args.exe}{where}")
     return 0
 
 
@@ -372,6 +379,10 @@ def main(argv: list[str] | None = None) -> int:
     p_seed.set_defaults(func=cmd_seed)
 
     p_launch = sub.add_parser("launch", help="launch the Windows exe with the relay token")
+    p_launch.add_argument(
+        "--appdata-override",
+        help="WSL path to an APPDATA base that isolates a second instance",
+    )
     p_launch.set_defaults(func=cmd_launch)
 
     p_wd = sub.add_parser("wait-devices", help="poll the account directory until --min devices register")

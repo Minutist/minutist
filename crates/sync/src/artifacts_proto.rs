@@ -7,13 +7,15 @@
 //! then each side pulls the entries it should take over the blobs ALPN
 //! ([`iroh_blobs::ALPN`]). It differs from media in one load-bearing way: a media
 //! blob is immutable and content-addressed, so "pull what I lack by hash" is the
-//! whole rule; a derived artifact is mutable (a meeting can be reprocessed), so the
-//! manifest stamps each entry with the authority that produced those exact bytes
-//! (`produced_by` host + `produced_at`), and the pull takes a peer's entry only
-//! when it strictly supersedes the local one (`planning/DESIGN_artifacts.md` §2).
-//! The authority travels with the bytes and is never re-derived from
-//! `metadata.json`, whose `Processed` stamp propagates over Discovery
-//! independently of the bytes (the relay-clobber, §2 C1).
+//! whole rule; a derived artifact is mutable (a meeting can be reprocessed or
+//! edited), so the manifest stamps each entry with the authority that produced
+//! those exact bytes (`produced_by` host + `produced_at`), and the pull takes a
+//! peer's entry only when it strictly supersedes the local one
+//! (`planning/DESIGN_artifacts.md` §2). The authority travels with the bytes and
+//! is never re-derived from `metadata.json`, whose `Processed` stamp propagates
+//! over Discovery independently of the bytes (the relay-clobber, §2 C1). A file
+//! changed on a device after its authority was recorded is stamped by that device
+//! ([`BlobStore::import_artifacts`]).
 //!
 //! # Wire protocol
 //!
@@ -88,7 +90,7 @@ fn encode_manifest(manifest: &ArtifactManifest) -> Result<Vec<u8>> {
 /// local `Processed { processed_by, at }`, or `None` when the meeting is not
 /// locally `Processed` (a capture-only device, or a consumer that has not received
 /// the derived state). Used only as the byte-coherent fallback when the
-/// authority store holds no record for the on-disk bytes; see
+/// authority store holds no record for the artifact; see
 /// [`BlobStore::import_artifacts`].
 ///
 /// The underlying `metadata.json` read is intentionally lock-free: its failure
@@ -170,6 +172,7 @@ async fn pull_superseding(
                 meeting_id,
                 &entry.rel_path,
                 entry.hash,
+                &entry.produced_at,
             )
             .await?;
 
@@ -192,6 +195,19 @@ async fn pull_superseding(
     Ok(())
 }
 
+/// Import this device's artifacts for `meeting_id` into the blob store and build
+/// the manifest it advertises, under this endpoint's identity.
+async fn local_manifest(ex: BlobExchange<'_>, meeting_id: MeetingId) -> Result<ArtifactManifest> {
+    ex.store
+        .import_artifacts(
+            ex.root,
+            meeting_id,
+            HostRef(ex.endpoint.id().to_string()),
+            producer_authority(ex.root, meeting_id),
+        )
+        .await
+}
+
 /// Run the *initiator* (dialling) side of one artifact reconciliation for
 /// `meeting_id` over `conn`, against the meetings `root`.
 ///
@@ -210,10 +226,7 @@ pub(crate) async fn initiate_artifacts_sync(
     meeting_id: MeetingId,
 ) -> Result<()> {
     let framer = ex.framer(StreamKind::Artifacts);
-    let local_manifest = ex
-        .store
-        .import_artifacts(ex.root, meeting_id, producer_authority(ex.root, meeting_id))
-        .await?;
+    let local_manifest = local_manifest(ex, meeting_id).await?;
 
     let (mut send, mut recv) = conn
         .open_bi()
@@ -301,10 +314,7 @@ pub(crate) async fn respond_artifacts_sync(
     crate::notes_proto::project_meta_best_effort(ex.root, meeting_id);
 
     // Import our own artifacts (stages our blobs for the peer + our manifest).
-    let local_manifest = ex
-        .store
-        .import_artifacts(ex.root, meeting_id, producer_authority(ex.root, meeting_id))
-        .await?;
+    let local_manifest = local_manifest(ex, meeting_id).await?;
 
     // Reply with our manifest so the initiator can pull what supersedes its copy.
     framer

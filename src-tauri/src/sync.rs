@@ -567,12 +567,12 @@ impl SyncControl for ConnectedSync {
             return Ok(());
         }
 
-        // Each peer is reconciled in two phases — notes (the CRDT update
-        // exchange) then media (`audio.opus` + assets, content-addressed blobs) —
-        // so the progress fraction is over `peers * 2` units. The media phase runs
-        // even when the notes phase failed for that peer: the two are independent
-        // reconciliations and a notes failure should not strand the recording.
-        let steps_per_peer = 2;
+        // Each peer is reconciled in three phases: notes (the CRDT update
+        // exchange), media (`audio.opus` + assets, content-addressed blobs), then
+        // the derived transcript and summary. The progress fraction is over
+        // `peers * 3` units. The phases are independent reconciliations, so each
+        // runs even when an earlier one failed for that peer.
+        let steps_per_peer = 3;
         let total = peers.len() * steps_per_peer;
         // Reflect the in-flight transfer in the engine status so a `sync_status`
         // read (e.g. the pane's refresh) observes `Syncing`, alongside the live
@@ -616,7 +616,21 @@ impl SyncControl for ConnectedSync {
             done += 1;
             let _ = self.event_tx.send(AppEvent::SyncProgress {
                 meeting_id,
-                label: "Syncing media…".to_string(),
+                label: "Syncing transcript…".to_string(),
+                fraction: Some(done as f32 / total as f32),
+            });
+
+            // Phase 3: `transcript.json` and `summary.md`. Each side pulls the
+            // copies that supersede its own.
+            if let Err(e) = engine.sync_artifacts_to_peer(peer, meeting_id).await {
+                let message = format!("syncing the transcript with a peer: {e}");
+                tracing::warn!(target: "app-main", "sync: {message}");
+                last_err = Some(message);
+            }
+            done += 1;
+            let _ = self.event_tx.send(AppEvent::SyncProgress {
+                meeting_id,
+                label: "Syncing transcript…".to_string(),
                 fraction: Some(done as f32 / total as f32),
             });
 

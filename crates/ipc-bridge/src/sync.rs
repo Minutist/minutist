@@ -79,9 +79,10 @@ pub trait SyncControl: Send + Sync {
     /// implementation whose engine has not yet bound does the same.
     async fn host_ref(&self) -> HostRef;
 
-    /// Trigger a notes sync for one meeting with the paired peers. Progress and
-    /// completion arrive on the event bus (`SyncProgress` / `SyncReady`), not the
-    /// return value; an error here means the sync could not be started.
+    /// Trigger a sync of one meeting with the paired peers: notes, then media,
+    /// then the transcript and summary. Progress and completion arrive on the
+    /// event bus (`SyncProgress` / `SyncReady`), not the return value; an error
+    /// here means the sync could not be started.
     async fn sync_now(&self, meeting_id: MeetingId) -> AppResult<()>;
 
     /// Best-effort: unpin `meeting_id`'s media + derived-artifact blobs from the

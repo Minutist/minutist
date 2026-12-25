@@ -55,9 +55,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, SecondsFormat, TimeDelta, Utc};
 use futures_util::StreamExt;
 use iroh::{Endpoint, EndpointId};
 use iroh_blobs::api::downloader::{DownloadProgressItem, Downloader, Shuffled};
@@ -293,7 +293,7 @@ impl BlobStore {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .expect("resolve_audio_path always yields an `audio.<ext>` filename");
-            let hash = self.import_path(&audio, &audio_tag(meeting_id)).await?;
+            let hash = self.import_path(&audio, &audio_tag(meeting_id)).await?.hash;
             entries.push(ManifestEntry {
                 rel_path: rel.to_string(),
                 hash,
@@ -317,7 +317,8 @@ impl BlobStore {
                 let path = assets_dir.join(&name);
                 let hash = self
                     .import_path(&path, &asset_tag(meeting_id, &name))
-                    .await?;
+                    .await?
+                    .hash;
                 entries.push(ManifestEntry {
                     rel_path: format!("{ASSETS_DIR}/{name}"),
                     hash,
@@ -375,7 +376,7 @@ impl BlobStore {
         })??;
 
         let target = meetings_root.join(meeting_id.0.to_string()).join(rel);
-        self.export_and_tag_downloaded(hash, &target, &tag_for_rel(meeting_id, rel))
+        self.export_and_tag_downloaded(hash, &target, &tag_for_rel(meeting_id, rel), None)
             .await?;
         Ok(target)
     }
@@ -387,9 +388,12 @@ impl BlobStore {
     /// Authority is bound to the bytes, never re-derived from `metadata.json` at
     /// exchange time (`planning/DESIGN_artifacts.md` §2 C1). A recorded entry whose
     /// hash matches the file wins, so a device relays the authority that arrived
-    /// with the bytes rather than re-stamping them. With no record the bytes are
-    /// local and `producer_authority` stamps them. With neither, the artifact is
-    /// not advertised: this device will not date bytes it cannot attribute.
+    /// with the bytes rather than re-stamping them. A record whose hash differs
+    /// means the file was changed on this device: it is stamped with `local_host`
+    /// and the later of the file's modification time and the recorded time plus
+    /// 1 ms, so it supersedes the copy it was made from. With no record the bytes
+    /// are local and `producer_authority` stamps them. With neither, the artifact
+    /// is not advertised: this device will not date bytes it cannot attribute.
     ///
     /// No artifact files yields an empty manifest, not an error.
     ///
@@ -400,22 +404,23 @@ impl BlobStore {
         &self,
         meetings_root: &Path,
         meeting_id: MeetingId,
+        local_host: HostRef,
         producer_authority: Option<(HostRef, String)>,
     ) -> Result<ArtifactManifest> {
         let folder = meetings_root.join(meeting_id.0.to_string());
 
         // Phase 1 (awaited): import each present artifact into the blob store and
-        // pin its tag, collecting the (rel, hash) pairs. No authority decision yet.
-        let mut imported: Vec<(&'static str, Hash)> = Vec::new();
+        // pin its tag, collecting what was hashed. No authority decision yet.
+        let mut imported: Vec<(&'static str, HashMemoEntry)> = Vec::new();
         for rel in ARTIFACT_RELS {
             let path = folder.join(rel);
             if !path.is_file() {
                 continue;
             }
-            let hash = self
+            let file = self
                 .import_path(&path, &artifact_tag(meeting_id, rel))
                 .await?;
-            imported.push((rel, hash));
+            imported.push((rel, file));
         }
 
         // Phase 2 (synchronous, under the per-meeting lock): resolve each imported
@@ -424,9 +429,27 @@ impl BlobStore {
         let entries = with_artifact_authority(meetings_root, meeting_id, |authority| {
             let mut dirty = false;
             let mut entries = Vec::new();
-            for &(rel, hash) in &imported {
-                let (produced_by, produced_at) = match authority.recorded_for(rel, hash) {
-                    Some(rec) => (rec.produced_by.clone(), rec.produced_at.clone()),
+            for &(rel, file) in &imported {
+                let hash = file.hash;
+                let (produced_by, produced_at) = match authority.by_rel.get(rel) {
+                    Some(rec) if rec.hash == hash => {
+                        (rec.produced_by.clone(), rec.produced_at.clone())
+                    }
+                    Some(rec) => {
+                        // A concurrent pull may have replaced the file and recorded
+                        // its authority since it was hashed; the bytes hashed here
+                        // are then older than the record, not a local edit.
+                        let unchanged = std::fs::metadata(folder.join(rel)).is_ok_and(|m| {
+                            m.len() == file.size && m.modified().is_ok_and(|t| t == file.mtime)
+                        });
+                        if !unchanged {
+                            continue;
+                        }
+                        let at = edited_at(file.mtime, &rec.produced_at);
+                        authority.record(rel, hash, local_host.clone(), at.clone());
+                        dirty = true;
+                        (local_host.clone(), at)
+                    }
                     None => match &producer_authority {
                         Some((by, at)) => {
                             authority.record(rel, hash, by.clone(), at.clone());
@@ -466,9 +489,13 @@ impl BlobStore {
     /// ([`download_capped`]). [`Self::export_atomic`] makes the write atomic, so a
     /// concurrent reader of `transcript.json` never sees a partial file and a crash
     /// cannot commit a truncated one; it creates the meeting folder if absent.
+    /// The file's modification time is set to the peer's `produced_at`, so bytes
+    /// whose authority was never recorded are not later dated as a newer local
+    /// edit.
     ///
     /// This writes only the artifact file. The caller records the received
     /// authority, since it holds the peer entry's `produced_by` and `produced_at`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_artifact(
         &self,
         endpoint: &Endpoint,
@@ -477,6 +504,7 @@ impl BlobStore {
         meeting_id: MeetingId,
         rel: &str,
         hash: Hash,
+        produced_at: &str,
     ) -> Result<PathBuf> {
         if !is_artifact_rel(rel) {
             return Err(Error::Protocol(format!("not an artifact path: {rel:?}")));
@@ -501,7 +529,8 @@ impl BlobStore {
         })??;
 
         let target = meetings_root.join(meeting_id.0.to_string()).join(rel);
-        self.export_and_tag_downloaded(hash, &target, &artifact_tag(meeting_id, rel))
+        let modified = parse_produced_at(produced_at).map(SystemTime::from);
+        self.export_and_tag_downloaded(hash, &target, &artifact_tag(meeting_id, rel), modified)
             .await?;
         Ok(target)
     }
@@ -513,9 +542,17 @@ impl BlobStore {
     /// harmless), fsync it, then atomically rename over `target`. A crash or two
     /// concurrent syncs offering different hashes for the same path therefore
     /// cannot leave a torn file at `target`: it is always either the previous or
-    /// the new complete content, never a partial write. Shared by
+    /// the new complete content, never a partial write. `modified`, when given, is
+    /// set as the file's modification time before the rename (best effort). Any
+    /// [`Self::hash_memo`] entry for `target` is dropped, since the replacement can
+    /// have the same size and time as the file it replaces. Shared by
     /// [`Self::download`] (media) and [`Self::download_artifact`].
-    async fn export_atomic(&self, hash: Hash, target: &Path) -> Result<()> {
+    async fn export_atomic(
+        &self,
+        hash: Hash,
+        target: &Path,
+        modified: Option<SystemTime>,
+    ) -> Result<()> {
         // Own the meeting folder's existence at this boundary rather than relying
         // on `iroh-blobs`' internal export creating it: that is a private
         // implementation detail of a pinned third-party crate, not a contract
@@ -532,6 +569,20 @@ impl BlobStore {
             .export(hash, &tmp)
             .await
             .map_err(|e| Error::Protocol(format!("exporting blob {hash} to {tmp:?}: {e}")))?;
+        if let Some(modified) = modified {
+            if let Err(e) = std::fs::File::options()
+                .write(true)
+                .open(&tmp)
+                .and_then(|f| f.set_modified(modified))
+            {
+                tracing::debug!(
+                    target: "sync",
+                    tmp = ?tmp,
+                    error = %e,
+                    "could not set the export's modification time"
+                );
+            }
+        }
         // Best-effort fsync of the exported tmp: on a clean host this makes the
         // rename below commit durable bytes, but it isn't required, since the
         // authoritative, content-verified copy lives in the blob store, so a lost
@@ -571,7 +622,12 @@ impl BlobStore {
             // next media sync re-exports regardless.
             let _ = std::fs::remove_file(&tmp);
             Error::Protocol(format!("renaming export {tmp:?} → {target:?}: {e}"))
-        })
+        })?;
+        self.hash_memo
+            .lock()
+            .expect("hash memo poisoned")
+            .remove(target);
+        Ok(())
     }
 
     /// Export a just-downloaded blob to `target` and pin it under `tag_name`,
@@ -590,6 +646,7 @@ impl BlobStore {
         hash: Hash,
         target: &Path,
         tag_name: &str,
+        modified: Option<SystemTime>,
     ) -> Result<()> {
         let temp_tag = self
             .store
@@ -599,7 +656,7 @@ impl BlobStore {
             .map_err(|e| {
                 Error::Protocol(format!("protecting downloaded blob {hash} for export: {e}"))
             })?;
-        self.export_atomic(hash, target).await?;
+        self.export_atomic(hash, target, modified).await?;
         self.commit_deterministic_tag(temp_tag, tag_name).await?;
         Ok(())
     }
@@ -641,14 +698,15 @@ impl BlobStore {
     }
 
     /// Import a single file into the store under the deterministic `tag_name`
-    /// and return its [`Hash`].
+    /// and return its [`Hash`] with the size and modification time read before
+    /// hashing, so a later rewrite cannot lend its time to these bytes.
     ///
     /// Consults [`Self::hash_memo`] first: a matching `(size, mtime)` returns the
     /// memoised hash without re-hashing or re-tagging. This accepts the same
     /// residual risk as any mtime-based change check, a same-size rewrite inside
-    /// one filesystem tick, which does not arise for the audio and artifact files
-    /// memoised here: `persistence` and `orchestrator` write them once and never
-    /// rewrite in place. Skipping the re-tag is sound because `path` is unique per
+    /// one filesystem tick, which does not arise from recording, processing or
+    /// user edits; [`Self::export_atomic`] drops the entry for a file it
+    /// replaces. Skipping the re-tag is sound because `path` is unique per
     /// (meeting, rel), so a memo entry can only exist if a prior call already
     /// tagged it under this same `tag_name`.
     ///
@@ -661,7 +719,7 @@ impl BlobStore {
     /// temp tag still roots the blob, then drops it, so the blob stays
     /// continuously GC-rooted. See the module doc, "Retention (GC) and
     /// reclamation".
-    async fn import_path(&self, path: &Path, tag_name: &str) -> Result<Hash> {
+    async fn import_path(&self, path: &Path, tag_name: &str) -> Result<HashMemoEntry> {
         let metadata = std::fs::metadata(path)
             .map_err(|e| Error::Protocol(format!("stat-ing {path:?} before import: {e}")))?;
         let size = metadata.len();
@@ -671,7 +729,7 @@ impl BlobStore {
 
         if let Some(entry) = self.hash_memo.lock().expect("hash memo poisoned").get(path) {
             if entry.size == size && entry.mtime == mtime {
-                return Ok(entry.hash);
+                return Ok(*entry);
             }
         }
 
@@ -683,11 +741,12 @@ impl BlobStore {
             .await
             .map_err(|e| Error::Protocol(format!("importing {path:?} into blob store: {e}")))?;
         let hash = self.commit_deterministic_tag(temp_tag, tag_name).await?;
+        let entry = HashMemoEntry { size, mtime, hash };
         self.hash_memo
             .lock()
             .expect("hash memo poisoned")
-            .insert(path.to_path_buf(), HashMemoEntry { size, mtime, hash });
-        Ok(hash)
+            .insert(path.to_path_buf(), entry);
+        Ok(entry)
     }
 
     /// Set a persistent named tag pinning `hash` (as a raw blob) against GC.
@@ -1049,9 +1108,11 @@ pub struct ArtifactEntry {
     /// BLAKE3 content hash of the file, serialised as its 32 raw bytes.
     #[serde(with = "hash_bytes")]
     pub hash: Hash,
-    /// The host that produced these bytes (a meeting's `Processed.processed_by`).
+    /// The host that produced these bytes: the meeting's
+    /// `Processed.processed_by`, or the host that last changed the file.
     pub produced_by: HostRef,
-    /// When these bytes were produced (a meeting's `Processed.at`), RFC 3339.
+    /// When these bytes were produced (the meeting's `Processed.at`, or the time
+    /// of the last change), RFC 3339.
     pub produced_at: String,
 }
 
@@ -1144,6 +1205,17 @@ fn parse_produced_at(s: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(s).ok()
 }
 
+/// The `produced_at` of a file changed on this device since `recorded_at`: its
+/// modification time, kept at least 1 ms after the recorded time so the change
+/// supersedes the recorded copy whatever the two devices' clocks say.
+fn edited_at(modified: SystemTime, recorded_at: &str) -> String {
+    let modified = DateTime::<Utc>::from(modified);
+    let at = parse_produced_at(recorded_at).map_or(modified, |recorded| {
+        modified.max(recorded.with_timezone(&Utc) + TimeDelta::milliseconds(1))
+    });
+    at.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
 /// Subdirectory under the blob store ([`STORE_DIR`]) holding the per-meeting
 /// artifact-authority records. Under `.blobs` (already sync-owned), not the
 /// meeting folder, so the authority store never widens the set of files sync
@@ -1164,9 +1236,9 @@ struct ArtifactAuthority {
     by_rel: BTreeMap<String, RecordedAuthority>,
 }
 
-/// The authority recorded for one artifact's current bytes. The `hash` binds the
-/// record to specific content, so a byte change (a producer reprocess) invalidates
-/// it via a hash mismatch and the authority is re-established.
+/// The authority recorded for one artifact's bytes. The `hash` binds the record
+/// to specific content: a file that no longer matches it has been changed on
+/// this device since.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct RecordedAuthority {
     #[serde(with = "hash_bytes")]
@@ -1176,13 +1248,6 @@ struct RecordedAuthority {
 }
 
 impl ArtifactAuthority {
-    /// The recorded authority for `rel` IFF it was recorded against `hash` (the
-    /// bytes currently on disk). A hash mismatch (bytes changed under the record)
-    /// returns `None` so the caller re-establishes authority.
-    fn recorded_for(&self, rel: &str, hash: Hash) -> Option<&RecordedAuthority> {
-        self.by_rel.get(rel).filter(|rec| rec.hash == hash)
-    }
-
     /// Record (or replace) the authority for `rel`'s current bytes.
     fn record(&mut self, rel: &str, hash: Hash, produced_by: HostRef, produced_at: String) {
         self.by_rel.insert(
@@ -1678,10 +1743,107 @@ mod tests {
         assert_eq!(m, back);
     }
 
+    /// This device's identity in the `import_artifacts` tests.
+    fn local_host() -> HostRef {
+        HostRef("local-host".to_string())
+    }
+
+    /// Write `contents` to `path` with modification time `at` (RFC 3339).
+    fn write_at(path: &Path, contents: &[u8], at: &str) {
+        std::fs::write(path, contents).expect("write");
+        let at = SystemTime::from(parse_produced_at(at).expect("time"));
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(at))
+            .expect("set mtime");
+    }
+
+    /// An edit made after an authority was recorded is stamped with this host and
+    /// a time strictly later than the recorded one, with or without a producer
+    /// authority, and keeps that stamp while the file is unchanged.
+    #[tokio::test]
+    async fn import_artifacts_stamps_an_edit_after_a_recorded_authority() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let store = BlobStore::open(root).await.expect("open store");
+        let id = MeetingId::new();
+        let folder = root.join(id.0.to_string());
+        std::fs::create_dir_all(&folder).expect("mk folder");
+        let transcript = folder.join("transcript.json");
+        std::fs::write(&transcript, b"[]").expect("write transcript");
+        let producer = Some((
+            HostRef("host-a".to_string()),
+            "2026-06-30T10:00:00Z".to_string(),
+        ));
+        store
+            .import_artifacts(root, id, local_host(), producer.clone())
+            .await
+            .expect("record the producer's authority");
+
+        // (file time, producer authority, expected stamp)
+        let cases = [
+            // A file time later than the record is used as is.
+            (
+                "2026-07-01T09:00:00Z",
+                producer,
+                "2026-07-01T09:00:00Z",
+            ),
+            // A file time older than the record still moves the stamp forward.
+            ("2020-01-01T00:00:00Z", None, "2026-07-01T09:00:00.001Z"),
+        ];
+        for (n, (mtime, producer, expected)) in cases.into_iter().enumerate() {
+            write_at(&transcript, "[1]".repeat(n + 1).as_bytes(), mtime);
+            for authority in [producer, None] {
+                let manifest = store
+                    .import_artifacts(root, id, local_host(), authority)
+                    .await
+                    .expect("import edit");
+                assert_eq!(manifest.entries.len(), 1);
+                assert_eq!(manifest.entries[0].produced_by, local_host());
+                assert_eq!(manifest.entries[0].produced_at, expected);
+            }
+        }
+    }
+
+    /// An export that replaces a file with one of the same size and time is
+    /// re-hashed by the next import.
+    #[tokio::test]
+    async fn export_drops_the_hash_memo_for_the_replaced_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let store = BlobStore::open(root).await.expect("open store");
+        let at = "2026-06-30T10:00:00Z";
+        let source = root.join("source.bin");
+        std::fs::write(&source, b"new-rows").expect("write source");
+        let new = store
+            .import_path(&source, "test/source")
+            .await
+            .expect("import source");
+        let target = root.join("transcript.json");
+        write_at(&target, b"old-rows", at);
+        let old = store
+            .import_path(&target, "test/target")
+            .await
+            .expect("import old");
+
+        let modified = parse_produced_at(at).map(SystemTime::from);
+        store
+            .export_atomic(new.hash, &target, modified)
+            .await
+            .expect("export");
+        let after = store
+            .import_path(&target, "test/target")
+            .await
+            .expect("import new");
+
+        assert_eq!((after.size, after.mtime), (old.size, old.mtime));
+        assert_eq!(after.hash, new.hash);
+    }
+
     /// `import_artifacts` establishes authority from the producer fallback on first
     /// advertise, then faithfully re-advertises the recorded stamp, not
-    /// `metadata.json`, even with no producer authority, and refuses to advertise
-    /// bytes that change with neither a matching record nor producer authority.
+    /// `metadata.json`, even with no producer authority.
     #[tokio::test]
     async fn import_artifacts_producer_fallback_then_faithful_relay() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1699,7 +1861,7 @@ mod tests {
             "2026-06-30T10:00:00Z".to_string(),
         ));
         let m = store
-            .import_artifacts(root, id, producer)
+            .import_artifacts(root, id, local_host(), producer)
             .await
             .expect("import");
         assert_eq!(m.entries.len(), 1);
@@ -1709,24 +1871,12 @@ mod tests {
         // A second import with no producer authority (a relay) still advertises the
         // same stamp, read from the recorded authority, not metadata.
         let again = store
-            .import_artifacts(root, id, None)
+            .import_artifacts(root, id, local_host(), None)
             .await
             .expect("reimport");
         assert_eq!(again.entries.len(), 1);
         assert_eq!(again.entries[0].produced_by, HostRef("host-a".to_string()));
         assert_eq!(again.entries[0].produced_at, "2026-06-30T10:00:00Z");
-
-        // Bytes that change with neither a matching record (hash mismatch) nor a
-        // producer authority cannot be stamped → not advertised.
-        std::fs::write(folder.join("transcript.json"), b"[{}]").expect("rewrite");
-        let changed = store
-            .import_artifacts(root, id, None)
-            .await
-            .expect("reimport changed");
-        assert!(
-            changed.entries.is_empty(),
-            "changed bytes with no provable authority must not be advertised"
-        );
     }
 
     /// A faithful authority record (the state a device is in after receiving bytes)
@@ -1750,6 +1900,7 @@ mod tests {
             .import_artifacts(
                 root,
                 id,
+                local_host(),
                 Some((
                     HostRef("host-a".to_string()),
                     "2026-06-30T10:00:00Z".to_string(),
@@ -1765,6 +1916,7 @@ mod tests {
             .import_artifacts(
                 root,
                 id,
+                local_host(),
                 Some((
                     HostRef("host-b".to_string()),
                     "2026-06-30T11:00:00Z".to_string(),
@@ -1796,6 +1948,7 @@ mod tests {
             .import_artifacts(
                 root,
                 id,
+                local_host(),
                 Some((
                     HostRef("host-a".to_string()),
                     "2026-06-30T10:00:00Z".to_string(),
@@ -1877,10 +2030,11 @@ mod tests {
         let hash = store
             .import_path(&src, "test/export-atomic")
             .await
-            .expect("import path");
+            .expect("import path")
+            .hash;
 
         store
-            .export_atomic(hash, &target)
+            .export_atomic(hash, &target, None)
             .await
             .expect("atomic export");
 
@@ -1915,7 +2069,8 @@ mod tests {
         let hash = store
             .import_path(&src, "test/export-atomic-mkdir")
             .await
-            .expect("import path");
+            .expect("import path")
+            .hash;
 
         // The target's parent (a meeting folder) does not exist yet.
         let target = root
@@ -1927,7 +2082,7 @@ mod tests {
         );
 
         store
-            .export_atomic(hash, &target)
+            .export_atomic(hash, &target, None)
             .await
             .expect("atomic export must create the missing parent directory");
 
@@ -1955,7 +2110,8 @@ mod tests {
         let real_hash = store
             .import_path(&path, "test/memo")
             .await
-            .expect("first import");
+            .expect("first import")
+            .hash;
 
         // Plant a deliberately wrong hash under the file's current (size, mtime).
         // If the memo is genuinely consulted (rather than the file re-hashed for
@@ -1977,7 +2133,8 @@ mod tests {
         let memoised = store
             .import_path(&path, "test/memo")
             .await
-            .expect("second import");
+            .expect("second import")
+            .hash;
         assert_eq!(
             memoised, planted,
             "an unchanged (size, mtime) must return the memoised hash without re-hashing"
@@ -1989,7 +2146,8 @@ mod tests {
         let rehashed = store
             .import_path(&path, "test/memo")
             .await
-            .expect("third import");
+            .expect("third import")
+            .hash;
         assert_ne!(
             rehashed, planted,
             "a changed file must invalidate the memo and be re-hashed for real"

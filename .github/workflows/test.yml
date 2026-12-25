@@ -72,9 +72,7 @@ jobs:
 
   test:
     name: test (${{ matrix.os }})
-    # Fork-PR guard: the Linux leg of this matrix runs on the self-hosted runner,
-    # so gate the whole job off fork PRs. (Trade-off: fork PRs get no CI here; a
-    # later refinement can keep the GitHub-hosted windows/macOS legs for forks.)
+    # Keep the existing fork-PR gate, even on the isolated hosted runners.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -83,9 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux runs on the repo's self-hosted runner (ci/runner/) — free and
-        # fast; Windows/macOS stay on GitHub-hosted images.
-        os: [[self-hosted, linux, x64], windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - name: Checkout
@@ -152,16 +148,9 @@ jobs:
       # paths reference these dirs, the linker (and the runtime loader) fails if
       # the .so/.dylib/.dll files are absent. Including them ties their lifetime
       # to the cargo cache key. Non-existent paths are silently skipped.
-      # The self-hosted Linux runners share the generic `Linux-x64` cache key
-      # regardless of which physical machine built it — one runner's cached
-      # objects can carry glibc-version-specific symbols another runner's
-      # older glibc can't satisfy at link time ("undefined symbol:
-      # __isoc23_strtoll" and friends). Add runner.name to the key so each
-      # machine gets its own cache namespace.
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ runner.os == 'Linux' && runner.name || '' }}
           cache-directories: |
             ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
@@ -362,9 +351,7 @@ jobs:
   # Windows vulkan is validated end-to-end by build.yml on push to main.
   gpu-features:
     name: gpu-features (${{ matrix.os }})
-    # Fork-PR guard: the Linux leg of this matrix runs on the self-hosted runner,
-    # so gate the whole job off fork PRs. (Trade-off as in `test`: fork PRs get no
-    # CI here; a later refinement can keep the GitHub-hosted legs for forks.)
+    # Keep the existing fork-PR gate, even on the isolated hosted runners.
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
@@ -375,8 +362,8 @@ jobs:
       matrix:
         include:
           # Linux: vulkan SDK (including glslc from shaderc) installed ->
-          # full check; cuda/rocm graph-only. Self-hosted (ci/runner/).
-          - os: [self-hosted, linux, x64]
+          # full check; cuda/rocm graph-only.
+          - os: ubuntu-latest
             check_features: vulkan
             graph_features: cuda rocm
           # macOS: metal is in the OS -> full check. (cuda/rocm N/A.)
@@ -435,13 +422,9 @@ jobs:
       # sherpa-rs and ort download prebuilt shared libraries at build time into
       # platform-specific cache dirs outside the cargo target tree. See the
       # same note in the test job's rust-cache step for the full explanation.
-      # See the test job's identically-named step: disambiguate the cache per
-      # physical machine so one self-hosted runner's compiled objects
-      # (glibc-version-specific) never get restored onto another.
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ runner.os == 'Linux' && runner.name || '' }}
           cache-directories: |
             ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io

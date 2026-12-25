@@ -38,7 +38,7 @@ jobs:
       matrix:
         include:
           - platform: linux
-            os: [self-hosted, linux, x64]
+            os: ubuntu-latest
             features: vulkan
           - platform: windows
             os: windows-latest
@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@v4
 
       # All Linux build/bundle deps come from one script so the workflows, the
-      # self-hosted runner image, and make ci-local cannot drift. This covers
+      # local CI image, and make ci-local cannot drift. This covers
       # the toolchain (clang/cmake/ninja), Tauri/WebKit, audio (libopus —
       # bypasses audiopus_sys's vendored CMake), AppImage bundling
       # (libfuse2/xdg-utils), and the Vulkan SDK incl. glslc. See the script
@@ -167,16 +167,9 @@ jobs:
       # paths reference these dirs, the linker fails if the files are absent.
       # Including them ties their lifetime to the cargo cache key. Non-existent
       # paths are silently skipped by the action.
-      # The self-hosted Linux runners share the generic `Linux-x64` cache key
-      # regardless of which physical machine built it — one runner's cached
-      # objects can carry glibc-version-specific symbols another runner's
-      # older glibc can't satisfy at link time (STATUS_ENTRYPOINT_NOT_FOUND-
-      # style but for Linux: "undefined symbol: __isoc23_strtoll"). Add
-      # runner.name to the key so each machine gets its own cache namespace.
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ runner.os == 'Linux' && runner.name || '' }}
           cache-directories: |
             ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
@@ -276,12 +269,8 @@ jobs:
         with:
           features: ${{ matrix.features }}
 
-      # Clear any stale bundle output from a prior build on this (persistent,
-      # self-hosted) runner so the upload captures only THIS run's artifacts —
-      # e.g. a pre-#0013 deb/rpm whose .sig the broad upload glob would sweep in.
-      # Removes only the bundler OUTPUT dir; the cargo compile cache under
-      # target/release/ is untouched. macOS/Windows runners are ephemeral, so
-      # this is Linux-only.
+      # A restored cargo cache can hold an earlier bundle. Remove it so the
+      # upload captures only this run's artifacts.
       - name: Clear stale bundle output
         if: runner.os == 'Linux'
         run: rm -rf target/release/bundle
@@ -334,7 +323,7 @@ jobs:
   # was actually bundled (tauri-action overwrites the dist built manually).
   build-free:
     name: build-free (linux)
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
       VITE_CONNECTED: ""
@@ -357,13 +346,9 @@ jobs:
         with:
           toolchain: ${{ steps.rust-version.outputs.channel }}
 
-      # See the connected `build` job's identically-named step: disambiguate
-      # the cache per physical machine so one self-hosted runner's compiled
-      # objects (glibc-version-specific) never get restored onto another.
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ runner.name }}
           cache-directories: |
             ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
@@ -421,8 +406,7 @@ jobs:
             fi
           done
 
-      # Clear stale bundle output (see the connected build job above). This job
-      # is Linux-only and runs on the persistent self-hosted runner.
+      # See the connected build job above.
       - name: Clear stale bundle output
         run: rm -rf target/release/bundle
 

@@ -140,8 +140,18 @@ pub fn catch_malformed<T>(
     op: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     // The caller discards anything `op` changed when this returns an error.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(op))
-        .unwrap_or_else(|_| Err(format!("{what}: malformed data")))
+    minutist_common::caught_panic::catch(op)
+        .unwrap_or_else(|| Err(format!("{what}: malformed data")))
+}
+
+/// Merge `update` into `doc`.
+fn apply(doc: &Doc, update: Update) -> Result<(), String> {
+    // Dropping a transaction commits it. After a panic that could panic again
+    // and abort the process, so an unwinding transaction is leaked instead.
+    let mut txn = std::mem::ManuallyDrop::new(doc.transact_mut());
+    let result = txn.apply_update(update).map_err(|e| e.to_string());
+    drop(std::mem::ManuallyDrop::into_inner(txn));
+    result
 }
 
 /// Decode a `notes.ydoc` lib0 v2 blob into a Yjs [`Doc`].
@@ -154,9 +164,7 @@ pub fn decode_ydoc(bytes: &[u8]) -> Result<Doc, String> {
         // Touch the fragment so it exists even for an empty/edge-case blob.
         let _ = doc.get_or_insert_xml_fragment(PROSEMIRROR_FRAGMENT);
         let update = Update::decode_v2(bytes).map_err(|e| format!("decode notes.ydoc v2: {e}"))?;
-        doc.transact_mut()
-            .apply_update(update)
-            .map_err(|e| format!("apply notes.ydoc update: {e}"))?;
+        apply(&doc, update).map_err(|e| format!("apply notes.ydoc update: {e}"))?;
         Ok(doc)
     })
 }
@@ -184,9 +192,7 @@ pub fn apply_update_v1(doc: &Doc, update: &[u8]) -> Result<(), String> {
     catch_malformed("apply editor update v1", || {
         let update =
             Update::decode_v1(update).map_err(|e| format!("decode editor update v1: {e}"))?;
-        doc.transact_mut()
-            .apply_update(update)
-            .map_err(|e| format!("apply editor update: {e}"))
+        apply(doc, update).map_err(|e| format!("apply editor update: {e}"))
     })
 }
 

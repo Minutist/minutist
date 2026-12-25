@@ -103,6 +103,18 @@ struct Runtime {
     subscriber: Option<JoinHandle<()>>,
 }
 
+impl Runtime {
+    fn disabled() -> Self {
+        Self {
+            engine: None,
+            status: SyncStatus::Disabled,
+            stop: None,
+            account_loop: None,
+            subscriber: None,
+        }
+    }
+}
+
 /// The collaborators the producer-gate election loop needs, passed in from
 /// `app-main` (which links `sync` + `orchestrator` + `ipc-bridge` + `election`
 /// together). Held so [`ConnectedSync::start_engine`] can spawn the loop once the
@@ -186,13 +198,7 @@ impl ConnectedSync {
         let enabled = persisted_enabled || signed_in;
         let this = Arc::new(Self {
             event_tx,
-            runtime: Arc::new(Mutex::new(Runtime {
-                engine: None,
-                status: SyncStatus::Disabled,
-                stop: None,
-                account_loop: None,
-                subscriber: None,
-            })),
+            runtime: Arc::new(Mutex::new(Runtime::disabled())),
             election,
             settings,
             app_data_base,
@@ -413,6 +419,7 @@ impl ConnectedSync {
                 if let Some(deps) = &self.election {
                     let driver: Arc<dyn ElectionDriver> = Arc::new(DesktopElectionDriver {
                         engine: Arc::clone(&engine),
+                        runtime: Arc::clone(&self.runtime),
                         chat_handles: deps.chat_handles.clone(),
                         host: HostRef(engine.endpoint_id().to_string()),
                     });
@@ -790,10 +797,22 @@ fn credential_relay_token(app_data_base: &Path) -> Option<String> {
 /// is the only place that links `election` + `sync` + `ipc-bridge`, which is why
 /// the loop abstracts them behind the trait.
 struct DesktopElectionDriver {
+    /// The engine this election loop was started for.
     engine: Arc<SyncEngine>,
+    runtime: Arc<Mutex<Runtime>>,
     chat_handles: ChatHandles,
     /// This host's identity (the endpoint id) — the lowest-`HostRef` tiebreak key.
     host: HostRef,
+}
+
+impl DesktopElectionDriver {
+    /// The engine to reach peers through: the bound one, since a meeting that
+    /// finishes after a sign-out and a new sign-in belongs to that engine's
+    /// peers too. The loop's own engine is used until the bind is recorded.
+    async fn current_engine(&self) -> Arc<SyncEngine> {
+        let bound = self.runtime.lock().await.engine.clone();
+        bound.unwrap_or_else(|| Arc::clone(&self.engine))
+    }
 }
 
 #[async_trait]
@@ -806,7 +825,7 @@ impl ElectionDriver for DesktopElectionDriver {
         // Propagate our lifecycle state (the fresh Claimed / Processed) to every
         // paired peer over the discovery exchange. Best-effort: on failure the
         // state re-advertises on the next loop tick / sync.
-        if let Err(e) = self.engine.discover_all().await {
+        if let Err(e) = self.current_engine().await.discover_all().await {
             tracing::warn!(target: "app-main", error = %e, "election: advertise (discover_all) failed");
         }
     }
@@ -870,12 +889,13 @@ impl ElectionDriver for DesktopElectionDriver {
         // skipped meeting's artifacts are not re-pushed by this path (it fires
         // once per forward `Processed`); they converge when the peer reconnects
         // and pulls, via the `discover_all` backstop, once its backoff clears.
-        for peer in self.engine.peer_ids() {
-            if self.engine.is_suppressed(&peer) {
+        let engine = self.current_engine().await;
+        for peer in engine.peer_ids() {
+            if engine.is_suppressed(&peer) {
                 tracing::debug!(target: "app-main", peer = %peer, "election: skipping artifact push to a dial-suppressed peer");
                 continue;
             }
-            if let Err(e) = self.engine.sync_artifacts_to_peer(&peer, meeting_id).await {
+            if let Err(e) = engine.sync_artifacts_to_peer(&peer, meeting_id).await {
                 tracing::warn!(target: "app-main", peer = %peer, error = %e, "election: pushing artifacts to a peer failed");
             }
         }
@@ -1768,6 +1788,7 @@ mod tests {
         let driver: std::sync::Arc<dyn election::ElectionDriver> =
             std::sync::Arc::new(DesktopElectionDriver {
                 engine: std::sync::Arc::clone(&engine),
+                runtime: std::sync::Arc::new(Mutex::new(Runtime::disabled())),
                 chat_handles,
                 host: minutist_common::HostRef(engine.endpoint_id().to_string()),
             });

@@ -127,6 +127,9 @@ pub mod voiceprint_math;
 /// than each re-deriving the tmp-file + fsync + rename discipline.
 pub mod fs;
 
+/// Panics that are caught and handled, which the crash report must ignore.
+pub mod caught_panic;
+
 // ---------------------------------------------------------------------------
 // Identifiers
 // ---------------------------------------------------------------------------

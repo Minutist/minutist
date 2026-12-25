@@ -140,8 +140,9 @@ identifiers and records, the event bus `AppEvent`, the error type
 `AppError`), the architecture's trait definitions (`AsrBackend`,
 `Summariser`, `DocVlm`, `Embedder`), pure cross-cutting logic (GPU VRAM
 placement, the live-agent gate, ASR-engine selection, voiceprint vector
-maths), and the shared atomic-write (`fs::write_atomic`) and
-process-wide-`LlamaBackend` primitives other crates build on.
+maths), and the shared atomic-write (`fs::write_atomic`), handled-panic
+(`caught_panic::catch`) and process-wide-`LlamaBackend` primitives other
+crates build on.
 
 **Model catalogue:** `resources/models.json` owns model IDs, semantic purposes,
 runtime formats, exact weights/projector filenames, immutable download URLs,

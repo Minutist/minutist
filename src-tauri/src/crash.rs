@@ -185,11 +185,15 @@ impl Visit for LineVisitor {
 /// Chains the previous hook so the default abort/print behaviour is preserved.
 /// `version`, `platform`, and `gpu` are resolved by the caller (app-main has the
 /// app version + GPU probe); they are formatted into the file header. The file
-/// is overwritten on each panic (only the most recent crash is retained).
+/// is overwritten on each panic (only the most recent crash is retained). A panic
+/// that its caller handles ([`minutist_common::caught_panic`]) is not a crash.
 pub fn install_panic_hook(logs_dir: &Path, version: String, platform: String, gpu: String) {
     let crash_path = logs_dir.join(LAST_CRASH_FILE);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if minutist_common::caught_panic::is_expected() {
+            return;
+        }
         let backtrace = std::backtrace::Backtrace::force_capture();
         let body = render_crash_report(
             &version,

@@ -15,34 +15,6 @@
   },
   "models": [
     {
-      "id": "qwen3-asr-0.6b-q8_0",
-      "kind": "asr",
-      "purpose": "qwen_06b",
-      "languages": [
-        "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it",
-        "ko", "ru", "th", "vi", "ja", "tr", "hi", "ms", "nl", "sv",
-        "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk"
-      ],
-      "gpu_memory_bytes": 2147483648,
-      "role_label": "Speech, other languages (Qwen)",
-      "description": "Chinese, Japanese, Korean, Arabic & more",
-      "runtime": {
-        "format": "transcribe_gguf",
-        "weights": "Qwen3-ASR-0.6B-Q8_0.gguf"
-      },
-      "display_name": "Qwen3-ASR 0.6B (Q8_0)",
-      "license": "apache-2.0",
-      "total_size_bytes": 850423456,
-      "files": [
-        {
-          "filename": "Qwen3-ASR-0.6B-Q8_0.gguf",
-          "url": "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/c9a6d2d538318cb7c035c50c72b3c26b892873dd/Qwen3-ASR-0.6B-Q8_0.gguf",
-          "size": 850423456,
-          "sha256": "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8"
-        }
-      ]
-    },
-    {
       "id": "parakeet-tdt-0.6b-v3-int8",
       "kind": "asr",
       "display_name": "Parakeet TDT 0.6B v3 (int8)",
@@ -134,33 +106,6 @@
       ]
     },
     {
-      "id": "qwen3-asr-1.7b-q8_0",
-      "kind": "asr",
-      "purpose": "qwen_17b",
-      "languages": [
-        "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it",
-        "ko", "ru", "th", "vi", "ja", "tr", "hi", "ms", "nl", "sv",
-        "da", "fi", "pl", "cs", "fil", "fa", "el", "ro", "hu", "mk"
-      ],
-      "gpu_memory_bytes": 3758096384,
-      "role_label": "Speech, other languages (Qwen)",
-      "runtime": {
-        "format": "transcribe_gguf",
-        "weights": "Qwen3-ASR-1.7B-Q8_0.gguf"
-      },
-      "display_name": "Qwen3-ASR 1.7B (Q8_0)",
-      "license": "apache-2.0",
-      "total_size_bytes": 2185030624,
-      "files": [
-        {
-          "filename": "Qwen3-ASR-1.7B-Q8_0.gguf",
-          "url": "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/25e6f7ee38455789332ff6636679d833174e0bd3/Qwen3-ASR-1.7B-Q8_0.gguf",
-          "size": 2185030624,
-          "sha256": "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7"
-        }
-      ]
-    },
-    {
       "id": "cohere-transcribe-2.0-nano-q8_0",
       "kind": "asr",
       "purpose": "cohere_nano",
@@ -168,6 +113,7 @@
         "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh",
         "ja", "ko", "vi", "ar"
       ],
+      "gpu_memory_bytes": 2147483648,
       "role_label": "Speech (Cohere)",
       "description": "Multilingual, word-level timings",
       "runtime": {

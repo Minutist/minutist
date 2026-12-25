@@ -349,7 +349,6 @@ impl IpcState {
                 mode = ?s.gpu_acceleration,
                 summariser_gpu = plan.summariser_gpu,
                 asr_gpu = plan.asr_gpu,
-                effective_prefer_large = plan.effective_prefer_large,
                 "GPU probe + resolved plan"
             ),
             None => tracing::info!(

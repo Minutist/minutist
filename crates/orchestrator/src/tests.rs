@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use audio_capture::test_source::DummyAudioSource;
-use minutist_common::{AppError, AppEvent, AsrProvenance, RecordingState};
+use minutist_common::{AppError, AppEvent, RecordingState};
 use tempfile::TempDir;
 
 use crate::test_support::test_orchestrator;
@@ -53,7 +53,7 @@ fn prewarmed_backend_is_not_reused_after_language_or_model_changes() {
     }
     let (orch, _dir) = make_orchestrator();
     let mut original = orch.asr_config();
-    original.engine = minutist_common::AsrEngine::Qwen17B;
+    original.engine = minutist_common::AsrEngine::CohereFull;
     original.language = Some("en".into());
     for language in [Some("ja"), None] {
         *orch.prewarmed_asr.lock() = Some((original.clone(), Box::new(UnusedBackend)));
@@ -67,7 +67,7 @@ fn prewarmed_backend_is_not_reused_after_language_or_model_changes() {
     }
     *orch.prewarmed_asr.lock() = Some((original.clone(), Box::new(UnusedBackend)));
     let mut changed = original.clone();
-    changed.engine = minutist_common::AsrEngine::Qwen06B;
+    changed.engine = minutist_common::AsrEngine::CohereNano;
     assert!(orch.take_prewarmed_asr(&changed).is_none());
     assert!(orch.take_prewarmed_asr(&original).is_none());
     *orch.prewarmed_asr.lock() = Some((original.clone(), Box::new(UnusedBackend)));
@@ -525,59 +525,21 @@ async fn audio_meter_events_arrive_within_one_second() {
 // ---------------------------------------------------------------------------
 // Phase 6 — diarization wiring (DEFAULT suite, no model)
 //
-// The model-free `rediarize_with_split_inputs` seam supplies synthetic
-// `SpeakerTurn`s + a stub `AsrBackend` to drive the re-diarize + #0015-phase-4
-// re-ASR split over a synthetic meeting folder, and a toggle-OFF `stop()` test
-// proves the on-stop pass is gated. No sherpa model, no Qwen GGUF.
+// The model-free `rediarize_with_turns` seam supplies synthetic `SpeakerTurn`s
+// to drive the re-diarize pass over a synthetic meeting folder, and a toggle-OFF
+// `stop()` test proves the on-stop pass is gated. No sherpa model, no ASR model.
 // ---------------------------------------------------------------------------
 
 mod diarization {
     use super::*;
     use diarizer::{DiarizerConfig, SpeakerTurn};
-    use minutist_common::{
-        AppResult, AsrBackend, AudioChunk, AudioFormat, MeetingId, MeetingMeta, Segment,
-        WordTimestamp,
-    };
+    use minutist_common::{AudioFormat, MeetingId, MeetingMeta, Segment};
     use persistence::{MeetingIndex, MeetingWriter};
-
-    /// A model-free [`AsrBackend`]: returns one segment per chunk whose text
-    /// encodes the chunk's INCLUDING-clock window, so a split test can assert each
-    /// sub-clip was re-ASR'd over the expected audio slice. Records every chunk it
-    /// was handed so a test can count the re-ASR passes.
-    struct RecordingStubBackend {
-        chunks: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
-    }
-
-    impl AsrBackend for RecordingStubBackend {
-        fn transcribe_chunk(&mut self, chunk: &AudioChunk) -> AppResult<Vec<Segment>> {
-            self.chunks
-                .lock()
-                .unwrap()
-                .push((chunk.start_ms, chunk.end_ms));
-            Ok(vec![Segment {
-                start_ms: chunk.start_ms,
-                end_ms: chunk.end_ms,
-                text: format!("reasr[{}-{}]", chunk.start_ms, chunk.end_ms),
-                speaker_id: None,
-                confidence: None,
-                words: Vec::new(),
-                shared_speakers: Vec::new(),
-                asr: Some(AsrProvenance {
-                    model_id: "recording-stub".into(),
-                    user_language: None,
-                    routing_language: None,
-                    requested_language: None,
-                    detected_language: None,
-                }),
-            }])
-        }
-    }
 
     /// A `DiarizerConfig` whose multi-speaker flag is the only post-processing
     /// active: no prune, no cap, flag a segment as mixed when a second cluster
-    /// covers ≥ 30% of it. This makes `overlay_speakers` flag a two-cluster Qwen
-    /// segment without folding away a small cluster the split needs.
-    fn split_config() -> DiarizerConfig {
+    /// covers ≥ 30% of it.
+    fn mixed_config() -> DiarizerConfig {
         DiarizerConfig {
             num_clusters: None,
             cluster_threshold: 0.75,
@@ -641,8 +603,8 @@ mod diarization {
         meeting_id
     }
 
-    /// A single ASR segment with no words (the Qwen shape) covering `[s, e)`.
-    fn qwen_seg(s: u64, e: u64, text: &str) -> Segment {
+    /// A single ASR segment with no words covering `[s, e)`.
+    fn untimed_seg(s: u64, e: u64, text: &str) -> Segment {
         Segment {
             start_ms: s,
             end_ms: e,
@@ -655,28 +617,11 @@ mod diarization {
         }
     }
 
-    /// Two-speaker speech buffer with a low-energy gap at the boundary so the
-    /// energy-snap finds a clear minimum: `[0, gap_ms)` loud, `[gap_ms-pad,
-    /// gap_ms+pad)` near-silent, `[gap_ms, total_ms)` loud. No ≥4 s pause, so the
-    /// whole buffer is one kept region (excluding clock == including clock).
-    fn two_speaker_pcm(gap_ms: u64, total_ms: u64) -> Vec<f32> {
-        let n = (total_ms as usize * 16_000) / 1000;
-        let gap = (gap_ms as usize * 16_000) / 1000;
-        let pad = (20 * 16_000) / 1000; // ±20 ms quiet around the boundary
-        let mut pcm = vec![0.5f32; n];
-        let lo = gap.saturating_sub(pad);
-        let hi = (gap + pad).min(n);
-        for s in pcm.iter_mut().take(hi).skip(lo) {
-            *s = 0.0;
-        }
-        pcm
-    }
-
-    /// The re-diarize + split inner path (driven via the
-    /// `rediarize_with_split_inputs` seam) overlays first-seen labels onto
-    /// single-speaker Qwen segments, rewrites `transcript.json`, updates
-    /// `metadata.json`'s `speaker_count` + `diarizer`, refreshes the index row,
-    /// and emits `DiarizationComplete` — all without a sherpa model.
+    /// The re-diarize inner path (driven via the `rediarize_with_turns` seam)
+    /// overlays first-seen labels onto single-speaker segments, rewrites
+    /// `transcript.json`, updates `metadata.json`'s `speaker_count` + `diarizer`,
+    /// refreshes the index row, and emits `DiarizationComplete`, all without a
+    /// sherpa model.
     #[tokio::test]
     async fn rediarize_with_stub_writes_speaker_ids_and_emits() {
         let _ = tracing_subscriber::fmt::try_init();
@@ -685,12 +630,12 @@ mod diarization {
         let orch = test_orchestrator(root.clone());
         let mut event_rx = orch.subscribe_events();
 
-        // 3 s of loud PCM; three single-speaker Qwen segments, one per second.
+        // 3 s of loud PCM; three single-speaker segments, one per second.
         let samples = vec![0.5f32; 16_000 * 3];
         let segs = vec![
-            qwen_seg(0, 900, "hello"),
-            qwen_seg(1_000, 1_900, "there"),
-            qwen_seg(2_000, 2_900, "again"),
+            untimed_seg(0, 900, "hello"),
+            untimed_seg(1_000, 1_900, "there"),
+            untimed_seg(2_000, 2_900, "again"),
         ];
         let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
         let meeting_dir = root.join(meeting_id.0.to_string());
@@ -728,19 +673,9 @@ mod diarization {
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
-        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend {
-            chunks: chunks.clone(),
-        });
-        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
+        orch.rediarize_with_turns(&index, meeting_id, turns, mixed_config())
             .await
-            .expect("rediarize_with_split_inputs must succeed");
-
-        // No mixed Qwen segment → the re-ASR backend is never invoked.
-        assert!(
-            chunks.lock().unwrap().is_empty(),
-            "single-speaker segments must not be re-ASR'd"
-        );
+            .expect("rediarize_with_turns must succeed");
 
         // 1. transcript.json rewritten with first-seen speaker_ids (7→A, 3→B).
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
@@ -789,310 +724,35 @@ mod diarization {
         assert!(got, "DiarizationComplete must be emitted");
     }
 
-    /// A mixed Qwen segment (two clusters, no words) is split at the
-    /// speaker-change boundary: each single-speaker sub-clip is re-ASR'd, lettered
-    /// from the cluster→letter map, carries an EXCLUDING-clock `start_ms`, and has
-    /// empty `shared_speakers`.
+    /// A mixed segment (two clusters, no words) stays one segment with its text
+    /// and bounds, on its dominant speaker, with the other speaker recorded in
+    /// `shared_speakers`.
     #[tokio::test]
-    async fn rediarize_splits_mixed_qwen_segment_via_stub_backend() {
+    async fn rediarize_keeps_mixed_untimed_segment_whole() {
         let _ = tracing_subscriber::fmt::try_init();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let orch = test_orchestrator(root.clone());
 
-        // 6 s buffer with a gap at 2 s (the mixed segment's interior cut). A mixed
-        // Qwen segment over [0, 4000) plus a solo speaker-9 segment near the end,
-        // so cluster 9 is a primary somewhere and earns letter B in the map.
-        let samples = two_speaker_pcm(2_000, 6_000);
-        let segs = vec![
-            qwen_seg(0, 4_000, "alpha beta"),
-            qwen_seg(5_600, 6_000, "tail"),
-        ];
-        let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
-        let meeting_dir = root.join(meeting_id.0.to_string());
-
-        // Turns: cluster 5 on [0, 2000), cluster 9 on [2000, 6000). The mixed
-        // segment overlaps both ≥ 30%, so `overlay_speakers` flags it mixed; the
-        // interior cut is at 2000 ms. First-seen order 5→A, 9→B.
-        let turns = vec![
-            SpeakerTurn {
-                start_ms: 0,
-                end_ms: 2_000,
-                cluster: 5,
-            },
-            SpeakerTurn {
-                start_ms: 2_000,
-                end_ms: 6_000,
-                cluster: 9,
-            },
-        ];
-
-        let index = MeetingIndex::open(":memory:").await.expect("open index");
-        index.rebuild_from_disk(&root).await.expect("seed index");
-
-        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend {
-            chunks: chunks.clone(),
-        });
-        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
-            .await
-            .expect("split must succeed");
-
-        // The mixed segment splits into A then B; the trailing solo-B row stays
-        // separate (gap > MERGE_GAP_MS) → three rows A, B, B.
-        let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
-        assert_eq!(
-            after.len(),
-            3,
-            "mixed segment splits; trailing solo-B is kept"
-        );
-        assert_eq!(after[0].speaker_id.as_deref(), Some("A"));
-        assert_eq!(after[1].speaker_id.as_deref(), Some("B"));
-        assert_eq!(after[2].speaker_id.as_deref(), Some("B"));
-        // The two split sub-clips have empty shared_speakers (no longer mixed) and
-        // are re-ASR'd text.
-        assert!(after[0].shared_speakers.is_empty());
-        assert!(after[1].shared_speakers.is_empty());
-        assert!(after[0].text.starts_with("reasr["));
-        assert!(after[1].text.starts_with("reasr["));
-        // Re-ASR'd sub-clips carry the backend's provenance into the transcript.
-        for sub in &after[..2] {
-            assert_eq!(
-                sub.asr.as_ref().map(|a| a.model_id.as_str()),
-                Some("recording-stub")
-            );
-        }
-
-        // Two re-ASR passes, one per split sub-clip (the solo-B row is untouched).
-        assert_eq!(chunks.lock().unwrap().len(), 2);
-
-        // EXCLUDING-clock start_ms: no ≥4 s pause, so excluding == including. The
-        // first sub-clip starts at 0; the second at the snapped ~2000 ms boundary.
-        assert_eq!(after[0].start_ms, 0);
-        assert!(
-            (1_800..=2_050).contains(&after[1].start_ms),
-            "second sub-clip starts at the snapped boundary (~2000 ms; the Opus \
-             round-trip shifts the energy valley earlier), got {}",
-            after[1].start_ms
-        );
-
-        assert_eq!(meta_speaker_count(&meeting_dir), 2);
-    }
-
-    /// Returns two segments per chunk, split at the chunk midpoint. Each carries its
-    /// own provenance and one word on the chunk's INCLUDING clock, so a split test can
-    /// check each output keeps its own text, model and word times.
-    struct TwoSegmentStubBackend;
-
-    impl AsrBackend for TwoSegmentStubBackend {
-        fn transcribe_chunk(&mut self, chunk: &AudioChunk) -> AppResult<Vec<Segment>> {
-            let (s, e) = (chunk.start_ms, chunk.end_ms);
-            let m = (s + e) / 2;
-            let provenance = |model: &str| {
-                Some(AsrProvenance {
-                    model_id: model.into(),
-                    user_language: None,
-                    routing_language: None,
-                    requested_language: None,
-                    detected_language: None,
-                })
-            };
-            Ok(vec![
-                Segment {
-                    start_ms: s,
-                    end_ms: m,
-                    text: format!("first[{s}-{m}]"),
-                    speaker_id: None,
-                    confidence: None,
-                    words: vec![WordTimestamp {
-                        start_ms: s,
-                        end_ms: m,
-                        text: "first".into(),
-                    }],
-                    shared_speakers: Vec::new(),
-                    asr: provenance("model-first"),
-                },
-                Segment {
-                    start_ms: m,
-                    end_ms: e,
-                    text: format!("second[{m}-{e}]"),
-                    speaker_id: None,
-                    confidence: None,
-                    words: vec![WordTimestamp {
-                        start_ms: m,
-                        end_ms: e,
-                        text: "second".into(),
-                    }],
-                    shared_speakers: Vec::new(),
-                    asr: provenance("model-second"),
-                },
-            ])
-        }
-    }
-
-    /// Each re-ASR segment of a split sub-clip becomes its own row: its text, its
-    /// provenance and its word times stay together, and every row keeps the
-    /// sub-clip's speaker. Rows are never stamped from the first segment.
-    #[tokio::test]
-    async fn rediarize_split_attributes_each_reasr_segment_to_its_own_row() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_path_buf();
-        let orch = test_orchestrator(root.clone());
-
-        let samples = two_speaker_pcm(2_000, 6_000);
-        let segs = vec![
-            qwen_seg(0, 4_000, "alpha beta"),
-            qwen_seg(5_600, 6_000, "tail"),
-        ];
-        let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
-        let meeting_dir = root.join(meeting_id.0.to_string());
-        let turns = vec![
-            SpeakerTurn {
-                start_ms: 0,
-                end_ms: 2_000,
-                cluster: 5,
-            },
-            SpeakerTurn {
-                start_ms: 2_000,
-                end_ms: 6_000,
-                cluster: 9,
-            },
-        ];
-
-        let index = MeetingIndex::open(":memory:").await.expect("open index");
-        index.rebuild_from_disk(&root).await.expect("seed index");
-
-        let backend = Box::new(TwoSegmentStubBackend);
-        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
-            .await
-            .expect("split must succeed");
-
-        // Two sub-clips, each yielding a `first` and a `second` row, plus the solo-B
-        // tail: first-half A, second-half A, then B, B, B.
-        let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
-        let speakers: Vec<_> = after.iter().map(|s| s.speaker_id.as_deref()).collect();
-        assert_eq!(
-            speakers,
-            [Some("A"), Some("A"), Some("B"), Some("B"), Some("B")]
-        );
-
-        assert!(after[0].text.starts_with("first["));
-        assert!(after[1].text.starts_with("second["));
-        assert!(after[2].text.starts_with("first["));
-        assert!(after[3].text.starts_with("second["));
-        assert_eq!(
-            after[0].asr.as_ref().map(|a| a.model_id.as_str()),
-            Some("model-first")
-        );
-        assert_eq!(
-            after[1].asr.as_ref().map(|a| a.model_id.as_str()),
-            Some("model-second")
-        );
-        assert_eq!(
-            after[2].asr.as_ref().map(|a| a.model_id.as_str()),
-            Some("model-first")
-        );
-        assert_eq!(
-            after[3].asr.as_ref().map(|a| a.model_id.as_str()),
-            Some("model-second")
-        );
-
-        // Word times ride with their own segment: the single word of each row spans
-        // exactly that row, and the two halves of a sub-clip meet at the midpoint.
-        for row in &after[..4] {
-            assert_eq!(row.words.len(), 1, "one word per returned segment");
-            assert_eq!(row.words[0].start_ms, row.start_ms);
-            assert_eq!(row.words[0].end_ms, row.end_ms);
-        }
-        assert_eq!(after[0].end_ms, after[1].start_ms);
-        assert_eq!(after[2].end_ms, after[3].start_ms);
-        assert_eq!(after[0].words[0].text, "first");
-        assert_eq!(after[1].words[0].text, "second");
-    }
-
-    /// Keep-whole when the backend is `None` (no re-ASR model): the mixed Qwen
-    /// segment stays one segment on its dominant label with `shared_speakers`
-    /// retained — the documented no-regression degrade.
-    #[tokio::test]
-    async fn rediarize_keeps_mixed_segment_whole_when_backend_absent() {
-        let _ = tracing_subscriber::fmt::try_init();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_path_buf();
-        let orch = test_orchestrator(root.clone());
-
-        // The mixed [0,4000) segment needs the secondary cluster 9 to be a
-        // survivor, so add a trailing solo-9 segment (mirroring the split test);
-        // otherwise the segment is never flagged mixed and never reaches the
-        // keep-whole branch.
-        let samples = two_speaker_pcm(2_000, 6_000);
-        let segs = vec![
-            qwen_seg(0, 4_000, "alpha beta"),
-            qwen_seg(5_600, 6_000, "tail"),
-        ];
-        let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
-        let meeting_dir = root.join(meeting_id.0.to_string());
-
-        let turns = vec![
-            SpeakerTurn {
-                start_ms: 0,
-                end_ms: 2_000,
-                cluster: 5,
-            },
-            SpeakerTurn {
-                start_ms: 2_000,
-                end_ms: 6_000,
-                cluster: 9,
-            },
-        ];
-
-        let index = MeetingIndex::open(":memory:").await.expect("open index");
-        index.rebuild_from_disk(&root).await.expect("seed index");
-
-        orch.rediarize_with_split_inputs(&index, meeting_id, turns, None, split_config())
-            .await
-            .expect("keep-whole must succeed");
-
-        // backend None → the mixed [0,4000) is kept whole (dominant A + the B
-        // shared flag); the trailing solo-B stays its own row → two rows.
-        let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
-        assert_eq!(after.len(), 2, "backend None → keep-whole, no split");
-        assert_eq!(after[0].speaker_id.as_deref(), Some("A"));
-        assert!(
-            !after[0].shared_speakers.is_empty(),
-            "the mixed flag is retained when kept whole"
-        );
-    }
-
-    /// Keep-whole when the energy-snap finds no clear minimum: a constant-energy
-    /// buffer at the boundary means no real gap, so the split is abandoned and the
-    /// mixed segment stays whole even with a backend present.
-    #[tokio::test]
-    async fn rediarize_keeps_mixed_segment_whole_when_snap_finds_no_minimum() {
-        let _ = tracing_subscriber::fmt::try_init();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_path_buf();
-        let orch = test_orchestrator(root.clone());
-
-        // Constant-energy buffer (no gap) → snap_to_energy_min returns None. The
-        // trailing solo-9 segment makes cluster 9 a survivor so [0,4000) is
-        // genuinely flagged mixed and reaches the split branch (where snap then
-        // abandons it).
+        // The trailing solo segment makes cluster 9 a primary somewhere, so it
+        // earns a letter and can flag the first segment as mixed.
         let samples = vec![0.5f32; 16_000 * 6];
         let segs = vec![
-            qwen_seg(0, 4_000, "alpha beta"),
-            qwen_seg(5_600, 6_000, "tail"),
+            untimed_seg(0, 4_000, "alpha beta"),
+            untimed_seg(5_600, 6_000, "tail"),
         ];
         let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
         let meeting_dir = root.join(meeting_id.0.to_string());
 
+        // Cluster 5 covers 2.5 s of the first segment and cluster 9 covers 1.5 s.
         let turns = vec![
             SpeakerTurn {
                 start_ms: 0,
-                end_ms: 2_000,
+                end_ms: 2_500,
                 cluster: 5,
             },
             SpeakerTurn {
-                start_ms: 2_000,
+                start_ms: 2_500,
                 end_ms: 6_000,
                 cluster: 9,
             },
@@ -1101,104 +761,16 @@ mod diarization {
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
-        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend {
-            chunks: chunks.clone(),
-        });
-        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
+        orch.rediarize_with_turns(&index, meeting_id, turns, mixed_config())
             .await
-            .expect("keep-whole must succeed");
-
-        // snap None at the interior cut abandons the split BEFORE any re-ASR; the
-        // mixed [0,4000) stays whole + flagged, the trailing solo-B is its own row.
-        let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
-        assert_eq!(after.len(), 2, "no clear energy minimum → keep-whole");
-        assert!(
-            chunks.lock().unwrap().is_empty(),
-            "an abandoned split must not re-ASR anything"
-        );
-        assert!(!after[0].shared_speakers.is_empty());
-    }
-
-    /// The post-split re-merge collapses an adjacent SAME-speaker pair but never
-    /// bridges the NEW speaker-change boundary the split introduced.
-    ///
-    /// Layout: a leading A segment immediately before a mixed A/B Qwen segment.
-    /// The split turns the mixed segment into A then B; the re-merge folds the
-    /// leading A into the split's leading A (same label, sub-`MERGE_GAP_MS` gap)
-    /// but leaves the A|B boundary intact → exactly two rows, A then B.
-    #[tokio::test]
-    async fn merge_after_split_does_not_bridge_the_new_boundary() {
-        let _ = tracing_subscriber::fmt::try_init();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_path_buf();
-        let orch = test_orchestrator(root.clone());
-
-        // 8 s buffer: a clear gap at 4 s (the mixed segment's interior cut). The
-        // 0-2 s leading-A region and the 2-4 s first half of the mixed segment are
-        // the same speaker, so they re-merge. A trailing solo-9 segment makes
-        // cluster 9 a primary so it earns letter B in the cluster→letter map.
-        let samples = two_speaker_pcm(4_000, 8_000);
-        let segs = vec![
-            // Leading single-speaker A segment [0, 2000).
-            qwen_seg(0, 2_000, "intro"),
-            // Mixed A/B Qwen segment [2000, 6000), cut at 4000.
-            qwen_seg(2_000, 6_000, "alpha beta"),
-            // Trailing solo-B segment, far enough not to re-merge.
-            qwen_seg(7_600, 8_000, "tail"),
-        ];
-        let meeting_id = build_meeting_with_segments(&root, &samples, &segs);
-        let meeting_dir = root.join(meeting_id.0.to_string());
-
-        // Cluster 5 (→A) spans [0, 4000); cluster 9 (→B) spans [4000, 8000).
-        let turns = vec![
-            SpeakerTurn {
-                start_ms: 0,
-                end_ms: 4_000,
-                cluster: 5,
-            },
-            SpeakerTurn {
-                start_ms: 4_000,
-                end_ms: 8_000,
-                cluster: 9,
-            },
-        ];
-
-        let index = MeetingIndex::open(":memory:").await.expect("open index");
-        index.rebuild_from_disk(&root).await.expect("seed index");
-
-        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let backend = Box::new(RecordingStubBackend {
-            chunks: chunks.clone(),
-        });
-        orch.rediarize_with_split_inputs(&index, meeting_id, turns, Some(backend), split_config())
-            .await
-            .expect("split + merge must succeed");
+            .expect("rediarize_with_turns must succeed");
 
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
-        // Rows: A (leading A folded into the split's leading A) | B (split's
-        // second half) | B (trailing solo, gap > MERGE_GAP_MS so not folded). The
-        // A|B boundary the split introduced is never bridged.
-        assert_eq!(after.len(), 3);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].text, "alpha beta");
+        assert_eq!((after[0].start_ms, after[0].end_ms), (0, 4_000));
         assert_eq!(after[0].speaker_id.as_deref(), Some("A"));
-        assert_eq!(after[1].speaker_id.as_deref(), Some("B"));
-        assert_eq!(after[2].speaker_id.as_deref(), Some("B"));
-        // The leading A row spans [0, ~4000): the leading-A segment merged with
-        // the split's leading-A sub-clip (no boundary between them).
-        assert_eq!(after[0].start_ms, 0);
-        assert!(
-            after[0].end_ms >= 3_700,
-            "leading A must extend through the split's first sub-clip (~4000 ms; \
-             Opus smear pulls the snapped boundary earlier), got {}",
-            after[0].end_ms
-        );
-    }
-
-    /// Read `metadata.json`'s `speaker_count`.
-    fn meta_speaker_count(meeting_dir: &std::path::Path) -> u32 {
-        persistence::read_metadata(meeting_dir)
-            .expect("read metadata")
-            .speaker_count
+        assert_eq!(after[0].shared_speakers, ["B"]);
     }
 
     /// With `diarization_enabled = true`, `stop()` is now DECOUPLED from
@@ -1728,7 +1300,7 @@ mod voiceprint_selection {
         }
     }
 
-    /// A segment carrying `shared_speakers` (the no-word/Qwen mixed case).
+    /// A segment carrying `shared_speakers` (the mixed case).
     fn shared_seg(
         start_ms: u64,
         end_ms: u64,

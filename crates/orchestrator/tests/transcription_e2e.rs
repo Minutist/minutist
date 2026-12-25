@@ -3,11 +3,9 @@
 //! Exercises the full path:
 //!   → `asr-transcribe-cpp` → transcript events → persistence::transcript.json
 //!
-//! Gated on real model GGUFs: `MINUTIST_TC_QWEN_PATH` (legacy Qwen) and/or
-//! `MINUTIST_TC_COHERE_NANO_PATH` (Cohere Nano via the production Auto
-//! route). Each set env var runs the pipeline against that model with its own
-//! isolated cache; when none is set the test emits a diagnostic and returns
-//! (the no-op path CI runs).
+//! Gated on a real model GGUF: `MINUTIST_TC_COHERE_NANO_PATH` (Cohere Nano via
+//! the production Auto route). When it is unset the test emits a diagnostic and
+//! returns (the no-op path CI runs).
 //!
 //! The `ModelRegistry` is pointed at a tempdir; see `asr::stage_model` for how
 //! the bundled catalogue entry is staged with the env-var GGUF.
@@ -19,7 +17,7 @@ use minutist_common::{AppEvent, Segment};
 use orchestrator::test_support::load_fixture_wav;
 use tokio::sync::mpsc;
 
-use asr::{e2e_orchestrator, model_env_vars, stage_model};
+use asr::{e2e_orchestrator, model_id, model_path, stage_model};
 
 #[path = "support/asr.rs"]
 mod asr;
@@ -73,7 +71,7 @@ fn samples_to_streams(
 // ---------------------------------------------------------------------------
 
 /// Full pipeline: real-speech streams → orchestrator → VAD → ASR → transcript,
-/// run once per gated real model. Verifies, per model:
+/// against the real model. Verifies:
 /// 1. At least one `AppEvent::TranscriptSegment` within 90 s.
 /// 2. The meeting folder contains `audio.opus`, `metadata.json`, and
 ///    `transcript.json` after stop.
@@ -81,47 +79,31 @@ fn samples_to_streams(
 ///    monotonically-increasing `start_ms` and non-empty text.
 /// 4. Every text-bearing segment carries provenance for the staged model id —
 ///    live and after a fresh reload from disk.
-/// 5. For Cohere Nano, at least one segment surviving the final flush carries
-///    native word timing (`words` non-empty, `end_ms >= start_ms`).
+/// 5. At least one segment surviving the final flush carries native word
+///    timing (`words` non-empty, `end_ms >= start_ms`).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "model-gated: set MINUTIST_TC_QWEN_PATH and/or MINUTIST_TC_COHERE_NANO_PATH"]
+#[ignore = "model-gated: set MINUTIST_TC_COHERE_NANO_PATH"]
 async fn live_pipeline_emits_transcript_segment_and_writes_transcript_json() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let models = model_env_vars();
-    if models.is_empty() {
-        eprintln!(
-            "skipping transcription_e2e; neither MINUTIST_TC_QWEN_PATH nor \
-             MINUTIST_TC_COHERE_NANO_PATH is set"
-        );
+    let Some(model_path) = model_path() else {
+        eprintln!("skipping transcription_e2e; MINUTIST_TC_COHERE_NANO_PATH is not set");
         return;
-    }
-
-    for model in models {
-        run_live_pipeline_for_model(&model).await;
-    }
-}
-
-async fn run_live_pipeline_for_model(model: &asr::GatedModel) {
-    let model_id = model.id();
+    };
+    let model_id = model_id();
     eprintln!("running live-pipeline e2e against {model_id:?}");
 
-    assert!(model.path.exists(), "model GGUF missing: {:?}", model.path);
+    assert!(model_path.exists(), "model GGUF missing: {model_path:?}");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let persistence_root = dir.path().join("meetings");
     std::fs::create_dir_all(&persistence_root).expect("create persistence root");
     let model_cache = dir.path().join("models");
 
-    let manifest_entry = stage_model(model, &model_cache);
+    let manifest_entry = stage_model(&model_path, &model_cache);
 
-    let (orch, mut event_rx) = e2e_orchestrator(
-        persistence_root.clone(),
-        model_cache,
-        manifest_entry,
-        model.selection,
-    )
-    .await;
+    let (orch, mut event_rx) =
+        e2e_orchestrator(persistence_root.clone(), model_cache, manifest_entry);
 
     // Fast path: files present + hash verified, so ensure never downloads.
     orch.ensure_model(&model_id)
@@ -256,23 +238,21 @@ async fn run_live_pipeline_for_model(model: &asr::GatedModel) {
         );
     }
 
-    // -- Native timing survives the final flush (Cohere Nano only). --
-    if model.emits_native_word_timing() {
-        assert!(
-            segments.iter().any(|s| !s.words.is_empty()),
-            "Cohere Nano emits word-level timestamps; transcript.json must \
-             contain at least one segment with native word timing after the \
-             final flush"
-        );
-        for (i, seg) in segments.iter().enumerate() {
-            for (j, word) in seg.words.iter().enumerate() {
-                assert!(
-                    word.end_ms >= word.start_ms,
-                    "segment[{i}].words[{j}] has end_ms ({}) < start_ms ({})",
-                    word.end_ms,
-                    word.start_ms
-                );
-            }
+    // -- Native timing survives the final flush. --
+    assert!(
+        segments.iter().any(|s| !s.words.is_empty()),
+        "Cohere Nano emits word-level timestamps; transcript.json must \
+         contain at least one segment with native word timing after the \
+         final flush"
+    );
+    for (i, seg) in segments.iter().enumerate() {
+        for (j, word) in seg.words.iter().enumerate() {
+            assert!(
+                word.end_ms >= word.start_ms,
+                "segment[{i}].words[{j}] has end_ms ({}) < start_ms ({})",
+                word.end_ms,
+                word.start_ms
+            );
         }
     }
 

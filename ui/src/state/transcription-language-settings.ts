@@ -3,9 +3,8 @@
  *
  * The hint is the `settings.transcription_language` field (a full English
  * language name, e.g. "English", "Spanish", "Japanese", or the sentinel "auto").
- * A real name forces that language via the Qwen3-ASR assistant-turn prefix; the
- * sentinel "auto" disables forcing (auto-detect, the pre-feature behaviour). It
- * defaults to "English" (fixes the spurious-Chinese auto-detect bug).
+ * A real name forces the ASR engine to that language; the sentinel "auto"
+ * selects auto-detection. It defaults to "English".
  *
  * The field is owned/validated by the `settings` + `asr-runtime` crates (a
  * String, not an enum, so the supported language list lives outside the wire

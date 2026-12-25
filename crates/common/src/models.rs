@@ -175,17 +175,9 @@ pub fn parakeet_ultra_supports(code: &str) -> bool {
     purpose_supports_language(ModelPurpose::ParakeetUltra, code)
 }
 
-/// Whether Qwen3-ASR 1.7B accepts `code` (ISO code or catalogue name).
-pub fn qwen_supports(code: &str) -> bool {
-    purpose_supports_language(ModelPurpose::Qwen17b, code)
-}
-
 #[cfg(test)]
 mod language_tests {
-    use super::{
-        asr_language_code, cohere_supports, model_for_purpose, parakeet_ultra_supports,
-        qwen_supports,
-    };
+    use super::{asr_language_code, cohere_supports, model_for_purpose, parakeet_ultra_supports};
     use crate::ModelPurpose;
 
     #[test]
@@ -200,10 +192,9 @@ mod language_tests {
     }
 
     #[test]
-    fn blank_and_auto_are_never_supported_by_cohere_qwen_or_ultra() {
+    fn blank_and_auto_are_never_supported_by_cohere_or_ultra() {
         for language in ["", " ", "auto", " AUTO "] {
             assert!(!cohere_supports(language));
-            assert!(!qwen_supports(language));
             assert!(!parakeet_ultra_supports(language));
         }
     }
@@ -212,9 +203,6 @@ mod language_tests {
     fn catalogued_languages_are_supported_by_their_own_model() {
         for language in &model_for_purpose(ModelPurpose::CohereNano).languages {
             assert!(cohere_supports(language), "{language} should be Cohere");
-        }
-        for language in &model_for_purpose(ModelPurpose::Qwen17b).languages {
-            assert!(qwen_supports(language), "{language} should be Qwen 1.7B");
         }
         for language in &model_for_purpose(ModelPurpose::ParakeetUltra).languages {
             assert!(

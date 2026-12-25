@@ -381,20 +381,19 @@ rate, n=260). The accumulator therefore suppresses the size-triggered flush
 while `continues` was set, yielding at `MAX_FLUSH_SECS` so an unbroken monologue
 cannot defer indefinitely.
 
-The chunking rules are independent of the ASR runtime. A prior llama.cpp mtmd
-investigation showed that Qwen3-ASR accepts much longer input, however the live
+The chunking rules are independent of the ASR runtime. The live
 pipeline keeps bounded batches for transcript latency and predictable memory.
 `transcribe.cpp` validates input length at decode time; an over-long direct
 caller receives `AppError::InvalidInput` rather than a truncated transcript.
 Silence preservation below remains mandatory.
 
 Very short / low-content segments (breaths, single fillers) can still misfire.
-For Qwen, an explicit transcription language forces the official assistant prefix
-`language {Name}<asr_text>` on every decode. The shared catalogue maps settings
-names to native BCP-47 codes (`English` → `en`); `auto` / empty leaves detection
-enabled. This applies to live transcription, offline reprocessing and re-listen /
-speaker-boundary re-ASR. Re-listen's explicit language overrides Settings, including
-`auto`. Unsupported explicit languages are not silently dropped.
+The shared catalogue maps settings language names to native codes
+(`English` → `en`); `auto` / empty leaves detection enabled. Only Cohere receives
+a native language hint; Parakeet v3 and Ultra always detect. This applies to live
+transcription, offline reprocessing and re-listen. Re-listen's explicit language
+overrides Settings, including `auto`. Unsupported explicit languages are not
+silently dropped.
 
 **Preserve original-timeline silences.** Concatenating VAD-trimmed utterances
 back-to-back can cause greedy-decode loops after the first few words.
@@ -409,28 +408,27 @@ profile is unacceptable.
 
 ## ASR engine routing
 
-Four ASR model families sit behind `common::AsrBackend`. `asr-transcribe-cpp` runs all of them through `transcribe.cpp`, each model from one self-contained single-file GGUF:
+Three ASR model families sit behind `common::AsrBackend`. `asr-transcribe-cpp` runs all of them through `transcribe.cpp`, each model from one self-contained single-file GGUF:
 
 - **NVIDIA Parakeet TDT v3** (legacy, installed explicit/offline only): English and 24 European languages, with native word timestamps.
 - **Parakeet Ultra** (the current Parakeet route): the same 25 European languages and native word timestamps as v3, with one behavioural difference — Ultra never receives a recogniser language hint (it fails natively with status 10 on any hint, including `"auto"`), so the user's choice reaches provenance only. v3 and Ultra share one catalogue language list (`parakeet_ultra_supports`).
 - **Cohere Transcribe 2 Nano** (default) and **Full** (optional): `en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`, `vi`, `ar`. Verbatim output with native word timing.
-- **Qwen3-ASR 0.6B and 1.7B** (legacy, installed explicit/offline only): broad-language auto-detect. Qwen produces text for Arabic, but it has no word timing for any language.
 
 `asr-parakeet` is the legacy sherpa-onnx int8 Parakeet crate, pending A5 deletion. It is not selectable; the selectable `parakeet_tdt_v3` route runs on transcribe.cpp's v3 GGUF, not on the legacy crate.
 
 VoxLingua107 ECAPA (`lang-id-voxlingua107-ecapa-q8_0`) is a language-identification model, not a recogniser. Its output is a routing estimate only and is never reported as a detected language.
 
-`settings.asr_model_selection: AsrModelSelection` is the persistent model contract. Its variants are Auto, Parakeet TDT v3, Parakeet Ultra, Qwen 0.6B, Qwen 1.7B, Cohere Nano, Cohere Full, Routed Nano, and Routed Full. The Qwen variants have explicit Serde names to match the frontend bindings, since automatic snake_case conversion produces different names around the tier digits. It is resolved once at recording start and for every offline ASR entry point by `runner::resolve_asr_config`; its pure route is `common::asr_engine_for_selection`:
+`settings.asr_model_selection: AsrModelSelection` is the persistent model contract. Its variants are Auto, Parakeet TDT v3, Parakeet Ultra, Cohere Nano, Cohere Full, Routed Nano, and Routed Full. A settings file holding `qwen_06b` or `qwen_17b` loads as Auto with its other settings kept. The selection is resolved once at recording start and for every offline ASR entry point by `runner::resolve_asr_config`; its pure route is `common::asr_engine_for_selection(language, selection)`:
 
-- **Auto** (default): language-first. An explicitly selected language Cohere supports (or `Auto-detect`/blank) routes to Cohere Nano; an explicit language only Parakeet Ultra supports (e.g. Russian) routes to Parakeet Ultra. Auto never resolves to a Qwen tier, and GPU availability never changes the engine.
-- **Parakeet TDT v3**, **Parakeet Ultra**, **Cohere Nano**, **Cohere Full**, **Qwen 0.6B**, and **Qwen 1.7B** force that engine and never switch. A forced engine outside its language set remains selected and the UI warns; it is not silently replaced.
-- **Routed Nano** and **Routed Full** pair the matching Cohere size with Parakeet Ultra and VoxLingua107. With Auto language the router identifies per six-second voiced window and switches engine only at speech boundaries, on two consecutive confident windows (top candidate ≥ 0.9 probability, leading the unrestricted runner-up by ≥ 0.8); a language neither engine supports is an actionable `AppError::Unsupported`, never a silent substitution. An explicit transcription language bypasses identification and never switches on routing evidence; a manual language the resolved engine cannot transcribe is rejected, not substituted. Routed never resolves to Qwen.
+- **Auto** (default): language-first. An explicitly selected language Cohere supports (or `Auto-detect`/blank) routes to Cohere Nano; an explicit language only Parakeet Ultra supports (e.g. Russian) routes to Parakeet Ultra. GPU availability never changes the engine.
+- **Parakeet TDT v3**, **Parakeet Ultra**, **Cohere Nano**, and **Cohere Full** force that engine and never switch. A forced engine outside its language set remains selected and the UI warns; it is not silently replaced.
+- **Routed Nano** and **Routed Full** pair the matching Cohere size with Parakeet Ultra and VoxLingua107. With Auto language the router identifies per six-second voiced window and switches engine only at speech boundaries, on two consecutive confident windows (top candidate ≥ 0.9 probability, leading the unrestricted runner-up by ≥ 0.8); a language neither engine supports is an actionable `AppError::Unsupported`, never a silent substitution. An explicit transcription language bypasses identification and never switches on routing evidence; a manual language the resolved engine cannot transcribe is rejected, not substituted.
 
 Each segment carries `Segment.asr: Option<AsrProvenance>`, with `model_id`, `user_language`, `routing_language`, `requested_language`, and `detected_language`. Each language field is an `Option<String>`. An unknown field is absent, never guessed. `detected_language` is set only from the language the recogniser returned when detection was requested (no hint sent); the VoxLingua107 estimate goes only to `routing_language`, and Ultra's `requested_language` stays absent because no hint is sent.
 
-Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet (v3 and Ultra) and Cohere to transcribe.cpp's CPU backend and places the legacy Qwen models on CPU. `On` requests transcribe.cpp's automatic GPU backend. In `Auto`, Cohere/Qwen use GPU only when `GpuPlan::asr_gpu` permits it, while Parakeet requests it whenever the shared probe found a GPU. GPU availability never changes a language-supported Auto route between Cohere and Ultra.
+Selection and placement are separate. `GpuAcceleration::Off` sends Parakeet (v3 and Ultra) and Cohere to transcribe.cpp's CPU backend. `On` requests transcribe.cpp's automatic GPU backend. In `Auto`, Cohere uses GPU only when `GpuPlan::asr_gpu` permits it, while Parakeet requests it whenever the shared probe found a GPU. GPU availability never changes a language-supported Auto route between Cohere and Ultra.
 
-The UI checks local availability before enabling Start. Auto can fall back to an installed compatible Parakeet v3, Qwen 0.6B or Qwen 1.7B, in that order. Forced choices require the selected model. Routed auto-detection needs the chosen Cohere size, Ultra and VoxLingua107. A manual language bypasses identification and requires only the matching engine. The UI offers downloads only for current models. If all permitted models disappear after recording starts, the worker reports the error once and retries on later flushes.
+The UI checks local availability before enabling Start. Auto's only installed fallback is Parakeet v3, for the languages it covers. Forced choices require the selected model. Routed auto-detection needs the chosen Cohere size, Ultra and VoxLingua107. A manual language bypasses identification and requires only the matching engine. The UI offers downloads only for current models. If all permitted models disappear after recording starts, the worker reports the error once and retries on later flushes.
 
 Once the permitted models are cached, recognition runs on-device without network access. No recognition of every language is guaranteed: each engine has its own language list, and audio outside all of them is not guaranteed to be recognised.
 
@@ -512,25 +510,12 @@ by the pause). Limitation: a ≥ 4 s run of genuinely-silent *input* would be
 misclassified; a persisted pause-interval map (a `common`/schema change) would
 make this exact rather than heuristic — not implemented.
 
-**Re-diarize re-ASR split must stay on a single clock.** The
-offline re-diarize pass re-ASRs each kept mixed Qwen segment into single-speaker
-sub-clips at its speaker-change boundaries. The two clocks must never be
-compared directly: `SherpaDiarizer::compute_turns` runs over the pause-INCLUDING
-PCM, so `SpeakerTurn` ms are pause-INCLUDING, whereas `Segment::start_ms` is
-pause-EXCLUDING. The split therefore (1) maps the segment's pause-EXCLUDING
-`[start_ms,end_ms)` to a pause-INCLUDING PCM range via
-`runner::pcm_window_for_excluding_range`, (2) takes
-`diarizer::turn_boundaries_within` cuts on the SAME pause-INCLUDING clock the
-turns + PCM share, energy-snaps each cut (`runner::snap_to_energy_min`), slices
-the PCM, and re-ASRs each sub-clip, then (3) stamps each sub-clip's `start_ms`
-back onto the pause-EXCLUDING transcript clock via the inverse
-`runner::excluding_ms_for_pcm_sample` (the forward map is one-way). Without the
-inverse, a post-pause sub-clip would inherit the cumulative pre-segment pause
-padding and drift forward by every pause before it — breaking the FR-22/23
-cross-reference and the notes-anchor join the same way an unconverted
-re-transcribe would. The `≥4 s-pause` clock-regression unit test
-(`runner::tests::inverse_round_trips_across_a_long_pause`) guards the
-forward↔inverse round-trip.
+**Diarization makes no ASR pass.** The offline pass labels the stored
+transcript from the speaker turns. A mixed segment with word timestamps is split
+at word boundaries into one sub-segment per contiguous same-speaker run. A
+segment stored without words stays whole on its dominant speaker and lists the
+others in `shared_speakers`. Such transcripts load and show their stored model
+name.
 
 **Offline ops are serialized — but a new recording preempts them.**
 `re_transcribe`, `rediarize`, and the merged `reprocess` atomically CLAIM an
@@ -543,7 +528,7 @@ pass.** It merges `re_transcribe` and `rediarize` into a single offline op under
 ONE `claim_offline`/`release_offline`, never re-claiming between the two
 sub-steps: it drives their CLAIMED bodies (the post-claim logic, factored out so
 the standalone commands and `reprocess` share it) so NO `Idle` window opens
-mid-pass. The internal order is **re-transcribe FIRST, then diarize/split/merge
+mid-pass. The internal order is **re-transcribe FIRST, then diarize and merge
 over the fresh transcript, then finalise ONCE** with `finalise_diarization`
 semantics (write transcript + `speaker_count` + diarizer descriptor +
 `speaker_names` clear). Order matters: a diarize-first order is a guaranteed
@@ -553,7 +538,7 @@ the diarize funnel (`run_diarization_blocking`) re-reads `transcript.json` from
 disk; that intermediate write is overwritten by the single diarize finalise, so
 the re-transcribe is never separately finalised. The timeout budget is NOT
 collapsed into one watchdog: each sub-step keeps its own
-`retranscribe_timeout(duration_ms)` bound (the ASR run, and the diarize+split
+`retranscribe_timeout(duration_ms)` bound (the ASR run, and the diarize
 run), and because the two run serially the budgets compose additively — neither
 blocking pass is cut off mid-run. `reprocess` does NOT summarise (parity with
 the standalone ops; `Summarise` stays a separate post-stop pass gated by
@@ -587,7 +572,7 @@ Binding on `summariser`: long transcript + notes prompts will exceed
 easily reach 8000+ tokens). The summariser MUST implement
 chunked-prefill.
 
-`transcribe.cpp` owns Qwen3-ASR's audio batching internally.
+`transcribe.cpp` owns ASR audio batching internally.
 
 ## Summarisation decoding policy
 
@@ -705,18 +690,17 @@ the webview imports that JSON asset. The registry downloads and verifies only
 the declared files, and inference opens the declared runtime paths. Cache
 directory order and filename prefixes have no role in model selection.
 
-Files left by older runtimes are ignored, not automatically deleted. A legacy
-Qwen projector alongside the current single-file transcribe.cpp weights cannot
-be selected as ASR weights. If the declared weights are absent or the wrong
-size, the model remains missing and the download prompt provisions the current
-catalogue entry.
+Files left by older runtimes are ignored, not automatically deleted. This
+includes Qwen3-ASR weights and projectors already in a user's cache. If the
+declared weights are absent or the wrong size, the model remains missing and the
+download prompt provisions the current catalogue entry.
 
 **Legacy availability.** The catalogue distinguishes downloadable routes from
 legacy entries kept only for existing installs. Parakeet Ultra, Cohere
 Transcribe 2 Nano/full, and VoxLingua107 are the current downloadable routes.
-Parakeet TDT v3 and both Qwen tiers are legacy: they remain selectable when
-already installed (explicit/offline), are never offered as new downloads, and
-never appear as Auto fallback targets. There are no automatic downloads
+Parakeet TDT v3 is legacy: it remains selectable when already installed
+(explicit/offline), is never offered as a new download, and is Auto's only
+installed fallback, for the languages it covers. There are no automatic downloads
 anywhere in the pipeline — see "ASR engine routing" and `components.md`:
 `model-registry::ensure` runs only from an explicit user action (onboarding or
 the Models download surface).
@@ -726,7 +710,7 @@ Norwegian Bokmål routing window is an actionable unsupported-language error
 until it is wired.
 
 - A model is identified by a stable `ModelId` (e.g.
-  `qwen3-asr-0.6b-q8_0`).
+  `cohere-transcribe-2.0-nano-q8_0`).
 - `model-registry::ensure(model_id)` resolves to a local path; downloads
   if absent; verifies hash.
 - **First-run provisioning.** The onboarding wizard's model step offers BOTH
@@ -2006,7 +1990,7 @@ the pass (before `run_diarization_blocking` overwrites `transcript.json`).
 accumulated pause durations at that point). `read_audio_pcm` returns
 **pause-INCLUDING** PCM (raw device samples). `enrol_voiceprint_claimed` maps each
 eligible word clip's excluding-clock interval through
-`runner::excluding_range_to_pcm_slice` — the same mapper used by re-ASR — to the
+`runner::excluding_range_to_pcm_slice` — the same mapper used by re-listen — to the
 correct PCM byte range. The W1 clamping decision is inherited: a clip whose
 start falls inside a pause region is silently discarded (returns `None`), not
 panicked; the enrolment loop skips `None` windows.
@@ -2034,12 +2018,12 @@ list and passes it in as `veto_ids: &[i32]`.
 to also detect when ≥2 diarizer clusters both match the same enrolled identity
 and unify them before the prune/cap. The merge is computed in `compute_prune_veto_verdicts`
 alongside the veto; a `merge_map: Vec<(i32, i32)>` (source → canonical pairs) is
-threaded through `diarize_split_merge` → `overlay_speakers`. An empty `merge_map`
+threaded through `overlay_and_merge` → `overlay_speakers`. An empty `merge_map`
 leaves behaviour bit-identical to a call with no merge. Gated on `voiceprint_enrolment_enabled`.
 
 **Orchestrator flow (inside `run_diarization_blocking`):**
 
-1. Before the split-backend enters, `compute_prune_veto_verdicts` embeds every
+1. Before the overlay, `compute_prune_veto_verdicts` embeds every
    cluster from the raw `SpeakerTurn` tally (not only low-share ones — the merge
    pass needs centroids for all clusters). It runs `matcher::match_each_cluster`
    (per-cluster independent argmax, collisions allowed) against the gallery.
@@ -2054,10 +2038,10 @@ leaves behaviour bit-identical to a call with no merge. Gated on `voiceprint_enr
 
    Both outputs come from the same single extractor pass — no third pass is added.
 
-2. The `VoiceprintExtractor` is consumed (dropped) before `diarize_split_merge`
-   starts the Qwen split backend. Peak VRAM never includes both.
+2. The `VoiceprintExtractor` is consumed (dropped) before `overlay_and_merge`
+   runs.
 
-3. `diarize_split_merge` extracts `veto_ids` from the verdict list, receives
+3. `overlay_and_merge` extracts `veto_ids` from the verdict list, receives
    `merge_map`, and passes both into `diarizer::overlay_speakers`. After the
    overlay it resolves vetoed cluster ids back to their first-seen letters via
    the returned cluster→letter map and assembles `veto_names: Vec<(String, String)>`
@@ -2212,7 +2196,7 @@ plays that clip start-to-finish (no seeking).
   so a browser `<audio>` seek to a transcript timestamp would
   land at the wrong place regardless of container conformance. Cutting the slice
   server-side reuses `orchestrator::runner::pcm_window_for_excluding_range` (the
-  same pause-aware mapping the re-listen / re-ASR paths use, including the
+  same pause-aware mapping the re-listen path uses, including the
   clamp-across-a-pause rule) and emits a WAV, so the two-clock drift never reaches
   the playback path and the webview plays the clip start-to-finish.
 
@@ -2485,7 +2469,7 @@ demonstrated.
   package's `vitest run` script) must pass on a machine with no model
   files, GPU, or microphone. Tests that need a real
   model, GPU, or native build are **gated behind env vars** (for example
-  `MINUTIST_TC_QWEN_PATH`) with a no-op skip path. They are run on
+  `MINUTIST_TC_COHERE_NANO_PATH`) with a no-op skip path. They are run on
   demand either via `scripts/run-tests-windows.ps1` OR directly with
   `make test-integration` (and `-summary`/`-asr`/`-diarize`), which sources a
   git-excluded `tests-local.env` (copied from `tests-local.env.example`) holding
@@ -2518,7 +2502,7 @@ hardware:
   do not assert on VAD output.
 - **Event-collection deadlines must tolerate a saturated scheduler.** Cargo
   runs test *binaries* in parallel. When a model-loading test (gated on
-  `MINUTIST_TC_QWEN_PATH`) runs alongside a timing-sensitive one, CPU
+  `MINUTIST_TC_COHERE_NANO_PATH`) runs alongside a timing-sensitive one, CPU
   saturation can starve a tight broadcast-drain loop. Size such deadlines in
   seconds, not hundreds of milliseconds.
 - **Wall-clock duration assertions compare against the *measured* elapsed, not
@@ -2582,7 +2566,7 @@ SDK installed. Feature names match the backend they enable:
 
 - `vulkan` / `metal` / `cuda` / `rocm` forward to
   `llama-cpp-2/<backend>` (summariser, chat, embeddings, and document VLM), plus
-  `asr-transcribe-cpp/<backend>` (Parakeet, Cohere and Qwen ASR).
+  `asr-transcribe-cpp/<backend>` (Parakeet and Cohere ASR).
 - `cuda` also forwards to `diarizer/cuda`. There is no Vulkan/Metal
   diarization backend, so diarization stays on the ONNX Runtime CPU EP on those
   platforms. No `directml` feature is exposed until diarizer provider selection
@@ -2592,9 +2576,8 @@ Enabling a feature makes a GPU backend available, but runtime placement is
 selected by the tri-state `settings.gpu_acceleration: GpuAcceleration` (default
 `Auto`):
 
-- **`Auto`** (default) uses `GpuPlan::asr_gpu` for Cohere and the legacy Qwen
-  tiers and a successful shared GPU probe for Parakeet (v3 and Ultra);
-  otherwise each runs on CPU.
+- **`Auto`** (default) uses `GpuPlan::asr_gpu` for Cohere and a successful shared
+  GPU probe for Parakeet (v3 and Ultra); otherwise each runs on CPU.
 - **`On`** requests transcribe.cpp's automatic GPU backend for either engine.
 - **`Off`** explicitly configures transcribe.cpp's CPU backend for either
   engine, without probing.
@@ -2613,40 +2596,33 @@ build CPU-only):
   loads the GGUFs and reports `{ total_bytes, free_bytes, is_integrated, name }`
   for the primary device (first discrete GPU, else the integrated one — multi-GPU
   is out of scope).
-- `resolve_gpu_plan(probe, mode, prefer_large_asr) -> GpuPlan` is **pure** (the
-  probe is an input, so it unit-tests without a GPU) and returns
-  `{ summariser_gpu, asr_gpu, effective_prefer_large }`.
+- `resolve_gpu_plan(probe, mode) -> GpuPlan` is **pure** (the probe is an input,
+  so it unit-tests without a GPU) and returns `{ summariser_gpu, asr_gpu }`.
 - `probe_and_resolve_gpu_plan(gpu_acceleration) -> (Option<GpuProbe>, GpuPlan)`
-  composes both (always passing `prefer_large_asr = true`) — the one call every
-  model-load decision site uses, so a decision never probes twice.
+  composes both — the one call every model-load decision site uses, so a decision
+  never probes twice.
 
-**Policy.** `GpuPlan` budgets the summariser first, then the ASR tier against
-remaining headroom. `effective_prefer_large` selects Qwen 1.7B only when that
-tier fits; otherwise it resolves to Qwen 0.6B. Today no engine route consumes
-that flag — Auto resolves through `asr_engine_for_selection` to Cohere/Ultra
-regardless — but the plan still carries it so the legacy Qwen tiers keep their
-documented tier policy when explicitly selected. Explicit Qwen 1.7B selection
-does not change to Qwen 0.6B when CPU placement is selected, because model choice
-and placement are separate contracts. The decision base is `total_bytes ×
-headroom` (0.90 discrete, 0.50 integrated), **not `free_bytes`**: a Vulkan
-device without `VK_EXT_memory_budget` reports `free == total`, so `free` is
-trusted only to *tighten* the budget when it is a credible smaller number. A
-`None` probe fails safe to CPU in Auto: a false fit risks an out-of-memory load
-or a silent host-memory spill.
+**Policy.** `GpuPlan` budgets the summariser first, then ASR against the
+remaining headroom: in Auto, ASR goes on the GPU when 2 GiB (Cohere Nano's
+`gpu_memory_bytes`) remains. The decision base is `total_bytes × headroom`
+(0.90 discrete, 0.50 integrated), **not `free_bytes`**: a Vulkan device without
+`VK_EXT_memory_budget` reports `free == total`, so `free` is trusted only to
+*tighten* the budget when it is a credible smaller number. A `None` probe fails
+safe to CPU in Auto: a false fit risks an out-of-memory load or a silent
+host-memory spill.
 
 **The VRAM thresholds are PROVISIONAL ESTIMATES pending live-hardware
 validation.** The per-model memory estimates live in the shared catalogue
 (`resources/models.json` → `gpu_memory_bytes`, read by `common`'s
 `model_for_purpose`): the summariser LLM (the load-bearing one — Gemma-4-E4B
-Q4 weights + KV @ 32K + headroom, ≈ 8 GiB), Qwen 0.6B (≈ 2 GiB) and Qwen 1.7B
-(≈ 3.5 GiB). Parakeet v3/Ultra, Cohere and VoxLingua107 declare no estimate —
-they are placed by the shared GPU probe, not the tiered budget — alongside the
-`DISCRETE_HEADROOM` / `IGPU_HEADROOM` fractions.
+Q4 weights + KV @ 32K + headroom, ≈ 8 GiB) and Cohere Nano (2 GiB). Parakeet
+v3/Ultra, Cohere Full and VoxLingua107 declare no estimate. The estimates sit
+alongside the `DISCRETE_HEADROOM` / `IGPU_HEADROOM` fractions.
 They were derived from model file sizes, NOT measured — in particular Gemma's KV
 footprint at the 32K context (and its interleaved sliding-window attention) is
 calculated. **To tune:** run the app on the target GPU and read the one-shot
 startup log line `IpcState::log_gpu_probe` (`target: "ipc-bridge"`, fields
-`gpu`/`total_mb`/`free_mb`/`integrated`/`summariser_gpu`/`asr_gpu`/`effective_prefer_large`),
+`gpu`/`total_mb`/`free_mb`/`integrated`/`summariser_gpu`/`asr_gpu`),
 compare the reported VRAM against what the model actually needs (e.g. llama.cpp's
 reported KV/compute-buffer sizes on load), and adjust the consts. `resolve_gpu_plan`
 is pure, so the policy re-tests without a GPU after any change. KNOWN GAPS to
@@ -2657,7 +2633,7 @@ Wiring: `summariser::SummariserConfig` retains its `n_gpu_layers: u32` field.
 ASR uses transcribe.cpp's `Backend` enum instead: `runner::resolve_asr_config`
 maps `GpuAcceleration`, the one resolved `GpuPlan`, and probe presence to CPU
 or automatic backend placement. It applies that configuration at every live,
-offline re-transcribe, re-listen, split, and prewarm ASR entry point.
+offline re-transcribe, re-listen, and prewarm ASR entry point.
 `ipc-bridge` maps `plan.summariser_gpu` to
 `commands::resolve_summariser_gpu_layers`. A GPU-feature build remains safe on
 a CPU-only machine because the backend resolves to CPU when no device exists.

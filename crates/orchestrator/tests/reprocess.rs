@@ -4,11 +4,10 @@
 //! Model-free (DEFAULT suite): driven through the `reprocess_with_inputs`
 //! test-source seam, which composes the SAME re-transcribe → diarize/split/merge
 //! → finalise-once path the production `reprocess` uses, but with a stub ASR
-//! backend (for the re-transcribe step) and stub `SpeakerTurn`s + a stub split
-//! backend (for the diarize step). The real Silero VAD (vendored at
+//! backend (for the re-transcribe step) and stub `SpeakerTurn`s (for the
+//! diarize step). The real Silero VAD (vendored at
 //! `resources/silero/silero_vad_v4.onnx`) drives the re-transcribe segmentation
-//! over a committed real-speech fixture, so no ASR / sherpa / Qwen model is
-//! required.
+//! over a committed real-speech fixture, so no ASR or sherpa model is required.
 //!
 //! Coverage (WU3):
 //! 1. **One claim / release, no `Idle` window between the sub-steps.** While a
@@ -91,7 +90,7 @@ fn label_only_config() -> DiarizerConfig {
     }
 }
 
-/// A single stale ASR segment (Qwen shape: no words) covering `[s, e)`.
+/// A single stale ASR segment (no word timestamps) covering `[s, e)`.
 fn stale_seg(s: u64, e: u64, text: &str) -> Segment {
     Segment {
         start_ms: s,
@@ -171,7 +170,6 @@ async fn reprocess_holds_one_claim_with_no_idle_window() {
                 delay_ms: 50,
             }),
             single_cluster_turns(&s1),
-            None,
             label_only_config(),
             ReprocessMode::Explicit,
         )
@@ -189,7 +187,6 @@ async fn reprocess_holds_one_claim_with_no_idle_window() {
                 delay_ms: 50,
             }),
             single_cluster_turns(&s2),
-            None,
             label_only_config(),
             ReprocessMode::Explicit,
         )
@@ -223,7 +220,6 @@ async fn reprocess_holds_one_claim_with_no_idle_window() {
             delay_ms: 0,
         }),
         single_cluster_turns(&samples),
-        None,
         label_only_config(),
         ReprocessMode::Explicit,
     )
@@ -268,7 +264,6 @@ async fn reprocess_retranscribes_then_labels_not_diarize_first() {
         meeting_id,
         asr,
         single_cluster_turns(&samples),
-        None,
         label_only_config(),
         ReprocessMode::Explicit,
     )
@@ -349,7 +344,6 @@ async fn reprocess_clears_speaker_names() {
             delay_ms: 0,
         }),
         single_cluster_turns(&samples),
-        None,
         label_only_config(),
         ReprocessMode::Explicit,
     )
@@ -416,7 +410,6 @@ async fn automatic_normal_fresh_replaces_and_reports_fresh() {
                 delay_ms: 0,
             }),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -475,7 +468,6 @@ async fn automatic_drastically_shorter_fresh_preserves_live_text() {
             meeting_id,
             Box::new(SingleTextBackend(Some("um".into()))),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -541,7 +533,6 @@ async fn automatic_threshold_boundary_decides_preserve_or_replace() {
             below_id,
             Box::new(SingleTextBackend(Some("abcde".into()))),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -573,7 +564,6 @@ async fn automatic_threshold_boundary_decides_preserve_or_replace() {
             at_id,
             Box::new(SingleTextBackend(Some("abcdef".into()))),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -627,7 +617,6 @@ async fn automatic_empty_fresh_preserves_live_text() {
                 delay_ms: 0,
             }),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -682,7 +671,6 @@ async fn automatic_cjk_live_text_is_preserved_not_word_counted() {
                 delay_ms: 0,
             }),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -730,7 +718,6 @@ async fn automatic_very_short_live_text_is_still_protected() {
                 delay_ms: 0,
             }),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -786,7 +773,6 @@ async fn automatic_unreadable_live_transcript_errors_without_overwriting() {
                 delay_ms: 0,
             }),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -817,7 +803,6 @@ async fn automatic_unreadable_live_transcript_errors_without_overwriting() {
                 delay_ms: 0,
             }),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Automatic,
         )
@@ -854,7 +839,6 @@ async fn explicit_drastically_shorter_fresh_replaces_and_reports_fresh() {
                 delay_ms: 0,
             }),
             single_cluster_turns(&samples),
-            None,
             label_only_config(),
             ReprocessMode::Explicit,
         )

@@ -15,7 +15,6 @@ fn cpu_plan() -> GpuPlan {
     GpuPlan {
         summariser_gpu: false,
         asr_gpu: false,
-        effective_prefer_large: false,
     }
 }
 
@@ -28,7 +27,6 @@ fn asr_config_auto_routes_english_to_cohere_nano() {
         true,
         GpuPlan {
             asr_gpu: true,
-            effective_prefer_large: true,
             ..cpu_plan()
         },
     );
@@ -48,7 +46,6 @@ fn asr_config_auto_routes_russian_to_ultra_and_respects_gpu_off() {
         true,
         GpuPlan {
             asr_gpu: true,
-            effective_prefer_large: true,
             ..cpu_plan()
         },
     );
@@ -76,12 +73,12 @@ fn asr_config_auto_routes_russian_to_ultra_and_respects_gpu_off() {
 fn asr_config_explicit_selection_disables_cross_model_fallback() {
     let config = resolve_asr_config(
         "Arabic",
-        AsrModelSelection::Qwen17B,
+        AsrModelSelection::CohereFull,
         GpuAcceleration::Off,
         false,
         cpu_plan(),
     );
-    assert_eq!(config.engine, AsrEngine::Qwen17B);
+    assert_eq!(config.engine, AsrEngine::CohereFull);
     assert!(!config.allow_fallback);
     assert!(matches!(
         config.backend_for(config.engine),
@@ -129,17 +126,6 @@ fn asr_config_rejects_explicit_selections_that_cannot_transcribe_the_language() 
     );
     assert_eq!(v3_japanese.engine, AsrEngine::ParakeetEuV3);
     assert_eq!(v3_japanese.route, AsrRoute::Rejected);
-
-    // An installed Qwen tier covers Russian: Direct, no rejection.
-    let qwen_russian = resolve_asr_config(
-        "Russian",
-        AsrModelSelection::Qwen17B,
-        GpuAcceleration::Off,
-        false,
-        cpu_plan(),
-    );
-    assert_eq!(qwen_russian.engine, AsrEngine::Qwen17B);
-    assert_eq!(qwen_russian.route, AsrRoute::Direct);
 }
 
 #[test]
@@ -185,7 +171,7 @@ fn asr_fallback_never_crosses_to_a_model_that_cannot_transcribe_the_language() {
 }
 
 #[test]
-fn missing_model_context_limits_legacy_wording_to_v3_and_qwen() {
+fn missing_model_context_limits_legacy_wording_to_v3() {
     let v3 = resolve_asr_config(
         "English",
         AsrModelSelection::ParakeetTdtV3,
@@ -194,15 +180,6 @@ fn missing_model_context_limits_legacy_wording_to_v3_and_qwen() {
         cpu_plan(),
     );
     assert!(missing_model_context(&v3).contains("legacy"));
-
-    let qwen = resolve_asr_config(
-        "English",
-        AsrModelSelection::Qwen06B,
-        GpuAcceleration::Off,
-        false,
-        cpu_plan(),
-    );
-    assert!(missing_model_context(&qwen).contains("legacy"));
 
     // Ultra and Cohere are downloadable new routes: never labelled legacy.
     let ultra = resolve_asr_config(
@@ -411,29 +388,29 @@ fn stage_bundled_asr_model(
 /// Asserts concrete expected outcomes per installed set, plus the invariants
 /// that only an installed, language-compatible model is chosen, a clear
 /// missing/unsupported error is returned otherwise, no language is substituted,
-/// and nothing requests a download. The older two-file Qwen layout (weights at
-/// a size the stand-in manifest does not declare, plus an mmproj file) must not
-/// be treated as installed.
+/// and nothing requests a download. A cache holding only a removed model's
+/// files counts as nothing installed.
 #[test]
 fn offline_asr_resolution_matrix() {
-    use minutist_common::{ModelPurpose, ModelStatusState};
+    use minutist_common::ModelPurpose;
 
     let tmp = tempfile::tempdir().expect("tempdir");
 
     // Installed-model sets, each a list of purposes to stage.
-    let installed_sets: [(&str, &[ModelPurpose]); 4] = [
+    let installed_sets: [(&str, &[ModelPurpose]); 3] = [
         ("nothing", &[]),
         ("v3 only", &[ModelPurpose::ParakeetTdtV3]),
-        ("single-file Qwen only", &[ModelPurpose::Qwen06b]),
-        ("older two-file Qwen only", &[ModelPurpose::Qwen06b]),
+        ("removed model only", &[]),
     ];
 
     let selections = [
         AsrModelSelection::Auto,
         AsrModelSelection::RoutedNano,
+        AsrModelSelection::RoutedFull,
         AsrModelSelection::CohereNano,
-        AsrModelSelection::Qwen06B,
+        AsrModelSelection::CohereFull,
         AsrModelSelection::ParakeetTdtV3,
+        AsrModelSelection::ParakeetUltra,
     ];
 
     let languages = ["", "Auto", "English", "Japanese", "Russian", "Hindi"];
@@ -447,47 +424,17 @@ fn offline_asr_resolution_matrix() {
             manifest.push(stage_bundled_asr_model(&set_cache, *purpose));
         }
 
-        // The older two-file Qwen layout used the SAME weights filename plus
-        // an mmproj file and differed in size from the current single-file
-        // catalogue. Availability is size-based, so stage the weights at a size
-        // the stand-in manifest (1024) does not declare and add the mmproj file:
-        // the registry must report the model Missing, not Available.
-        if set_name == "older two-file Qwen only" {
-            let qwen_entry = minutist_common::model_for_purpose(ModelPurpose::Qwen06b);
-            let model_dir = set_cache.join("asr").join(&qwen_entry.id.0);
-            std::fs::create_dir_all(&model_dir).expect("create two-file dir");
-            // Remove the single-file weights staged above; replace with a
-            // weights+mmproj pair that does not match the declared file list.
-            for file in &qwen_entry.files {
-                let _ = std::fs::remove_file(model_dir.join(&file.filename));
+        if set_name == "removed model only" {
+            let model_dir = set_cache.join("asr").join("qwen3-asr-0.6b-q8_0");
+            std::fs::create_dir_all(&model_dir).expect("create removed model dir");
+            for filename in ["model.gguf", "mmproj.gguf"] {
+                std::fs::write(model_dir.join(filename), vec![0u8; 1024])
+                    .expect("stage removed model file");
             }
-            std::fs::write(model_dir.join("Qwen3-ASR-0.6B-Q8_0.gguf"), vec![0u8; 2048])
-                .expect("stage weights");
-            std::fs::write(
-                model_dir.join("mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"),
-                vec![0u8; 1024],
-            )
-            .expect("stage mmproj");
         }
 
-        let (event_tx, _event_rx) = broadcast::channel::<AppEvent>(16);
+        let (event_tx, mut event_rx) = broadcast::channel::<AppEvent>(16);
         let registry = ModelRegistry::new(set_cache.clone(), manifest, event_tx).expect("registry");
-
-        // The older two-file layout must not be reported installed: the
-        // declared weights file is 1024 bytes but the staged file is 2048, so
-        // the size-based availability check reports Missing.
-        if set_name == "older two-file Qwen only" {
-            let qwen_id = minutist_common::model_for_purpose(ModelPurpose::Qwen06b)
-                .id
-                .clone();
-            assert!(
-                !matches!(
-                    registry.get_status(&qwen_id).expect("status").status,
-                    ModelStatusState::Available { .. }
-                ),
-                "{set_name}: a same-filename two-file layout at an undeclared size must not be reported installed"
-            );
-        }
 
         for selection in selections {
             for language in languages {
@@ -527,12 +474,9 @@ fn offline_asr_resolution_matrix() {
                         !context.is_empty(),
                         "{label}: missing model must yield a clear error"
                     );
-                    // Legacy v3/Qwen are installed-only: never suggest a
-                    // download for them.
-                    if matches!(
-                        config.engine,
-                        AsrEngine::ParakeetEuV3 | AsrEngine::Qwen06B | AsrEngine::Qwen17B
-                    ) {
+                    // Legacy v3 is installed-only: never suggest a download
+                    // for it.
+                    if config.engine == AsrEngine::ParakeetEuV3 {
                         assert!(
                             !context.contains("download"),
                             "{label}: legacy engine must not suggest a download"
@@ -558,15 +502,14 @@ fn offline_asr_resolution_matrix() {
                 // fallback candidate must be installed and able to transcribe
                 // the configured language.
                 match set_name {
-                    // Nothing installed: every cell resolves to None.
-                    "nothing" => assert!(
+                    "nothing" | "removed model only" => assert!(
                         chosen.is_none(),
                         "{label}: no model is installed, nothing may resolve"
                     ),
                     // Only Parakeet v3 installed. v3 covers European
                     // languages (blank/auto stay eligible); Auto reaches it
                     // via fallback, forced v3 uses it directly. Japanese and
-                    // Hindi never resolve to v3, and no Cohere/Routed/Qwen
+                    // Hindi never resolve to v3, and no other forced or routed
                     // cell resolves because none of those engines is
                     // installed and fallback never crosses to them.
                     "v3 only" => {
@@ -588,40 +531,18 @@ fn offline_asr_resolution_matrix() {
                             );
                         }
                     }
-                    // Only a single-file Qwen 0.6B installed. Qwen covers
-                    // English/Japanese/Russian/Hindi (blank/auto stay
-                    // eligible), so Auto reaches it via fallback and forced
-                    // Qwen uses it directly. Cohere/Routed/v3 cells are None:
-                    // those engines are not installed and fallback never
-                    // crosses to them.
-                    "single-file Qwen only" => {
-                        // Auto rejects a language no new route covers
-                        // (Hindi); only the forced selection reaches Qwen.
-                        let expects_qwen = selection == AsrModelSelection::Qwen06B
-                            || (selection == AsrModelSelection::Auto && language != "Hindi");
-                        if expects_qwen {
-                            assert_eq!(
-                                chosen,
-                                Some(AsrEngine::Qwen06B),
-                                "{label}: installed Qwen must resolve for Auto/forced Qwen"
-                            );
-                        } else {
-                            assert_eq!(
-                                chosen, None,
-                                "{label}: nothing permitted resolves with Qwen alone"
-                            );
-                        }
-                    }
-                    // The older two-file Qwen layout: not installed, so every
-                    // cell resolves to None.
-                    "older two-file Qwen only" => assert!(
-                        chosen.is_none(),
-                        "{label}: the two-file layout is not installed, nothing may resolve"
-                    ),
                     other => unreachable!("unexpected installed set {other}"),
                 }
             }
         }
+
+        assert!(
+            matches!(
+                event_rx.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ),
+            "{set_name}: resolution must not request a download"
+        );
     }
 }
 
@@ -1363,8 +1284,8 @@ fn pcm_window_out_of_range_is_none() {
 /// which recomputes the region scan every call) for every one of several
 /// requests over the SAME meeting — including a request that straddles a
 /// pause and one that is out of range. Guards the B2 refactor: callers that
-/// switched from the recomputing form to the cached form (the per-segment /
-/// per-cut loops in `lib.rs`) must observe bit-identical windows.
+/// switched from the recomputing form to the cached form (the per-segment
+/// loops in `lib.rs`) must observe bit-identical windows.
 #[test]
 fn cached_region_path_matches_per_call_path_across_many_requests() {
     // 2 s speech, 6 s pause (> PAUSE_MIN_MS), 3 s speech, 5 s pause, 1 s speech.
@@ -1455,111 +1376,6 @@ fn pause_excluding_handles_leading_pause() {
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].src_start, pause, "leading pause must be skipped");
     assert_eq!(regions[0].excl_start_ms, 0);
-}
-
-// -----------------------------------------------------------------------
-// snap_to_energy_min (#0015 phase 4)
-// -----------------------------------------------------------------------
-
-/// A speech–silence–speech buffer snaps the cut into the silent valley: the
-/// returned argmin window sits inside the near-silent run, not in either
-/// speech burst.
-#[test]
-fn snap_finds_the_silence_valley() {
-    // 200 ms speech, 60 ms silence, 200 ms speech.
-    let a = ms_to_samples(200);
-    let gap = ms_to_samples(60);
-    let b = ms_to_samples(200);
-    let mut pcm = vec![0.5f32; a];
-    pcm.extend(std::iter::repeat_n(0.0f32, gap));
-    pcm.extend(std::iter::repeat_n(0.5f32, b));
-
-    // Cut nominally at the speech/silence boundary; search ±150 ms.
-    let cut = a;
-    let snapped = snap_to_energy_min(&pcm, cut, 150).expect("a clear minimum exists");
-    // The argmin window must fall within the silent run [a, a + gap).
-    assert!(
-        snapped >= a && snapped < a + gap,
-        "snap {snapped} must land in the silent valley [{a}, {})",
-        a + gap
-    );
-}
-
-/// Constant-energy audio has no clear minimum → `None` (keep-whole). The
-/// relative-RMS floor rejects a flat span as continuous/overlapping speech.
-#[test]
-fn snap_returns_none_on_constant_energy() {
-    let pcm = vec![0.5f32; ms_to_samples(500)];
-    let cut = ms_to_samples(250);
-    assert!(
-        snap_to_energy_min(&pcm, cut, 150).is_none(),
-        "a flat-energy span has no boundary to snap to"
-    );
-}
-
-/// A degenerate search span (window shorter than one RMS window) → `None`.
-#[test]
-fn snap_returns_none_on_tiny_span() {
-    let pcm = vec![0.5f32; ms_to_samples(100)];
-    // window_ms = 1 → ±1 ms span (16 samples each side), below the 5 ms RMS
-    // window, so there is no usable analysis window.
-    assert!(snap_to_energy_min(&pcm, ms_to_samples(50), 1).is_none());
-}
-
-// -----------------------------------------------------------------------
-// excluding_ms_for_pcm_sample_in_regions — the PCM→excluding-ms inverse
-// (#0015 phase 4)
-// -----------------------------------------------------------------------
-
-/// Inside a single kept region (no pause) the inverse is the straight
-/// sample→ms conversion: PCM sample N maps to N/16 ms on the excluding clock.
-#[test]
-fn inverse_maps_within_single_region() {
-    let pcm = vec![0.5f32; ms_to_samples(5000)];
-    let regions = pause_excluding_segments(&pcm);
-    assert_eq!(
-        excluding_ms_for_pcm_sample_in_regions(&regions, ms_to_samples(1500)),
-        1500
-    );
-    assert_eq!(excluding_ms_for_pcm_sample_in_regions(&regions, 0), 0);
-}
-
-/// CLOCK REGRESSION GUARD: with a ≥4 s pause, the forward map and the inverse
-/// round-trip. A post-pause excluding-ms maps to a pause-INCLUDING PCM sample
-/// (forward), and that sample maps back to the SAME excluding-ms (inverse) —
-/// proving a split sub-clip's `start_ms` lands on the transcript clock, not
-/// inflated by the skipped pause padding.
-#[test]
-fn inverse_round_trips_across_a_long_pause() {
-    // 2 s speech, 6 s pause (> PAUSE_MIN_MS = 4 s), 3 s speech.
-    let speech_a = ms_to_samples(2000);
-    let pause = ms_to_samples(6000);
-    let speech_b = ms_to_samples(3000);
-    let mut pcm = vec![0.5f32; speech_a];
-    pcm.extend(std::iter::repeat_n(0.0f32, pause));
-    pcm.extend(std::iter::repeat_n(0.5f32, speech_b));
-    let regions = pause_excluding_segments(&pcm);
-
-    // Post-pause excluding clock: region 2 starts at excluding 2000 ms. Pick a
-    // point 1000 ms into it → excluding 3000 ms.
-    let excl_ms = 3000u64;
-    let range =
-        pcm_window_for_excluding_range(&pcm, excl_ms, excl_ms + 100).expect("forward range");
-    // The forward map lands on pause-INCLUDING samples AFTER the pause.
-    assert_eq!(range.start, speech_a + pause + ms_to_samples(1000));
-    // The inverse takes that PCM sample back to the SAME excluding ms.
-    assert_eq!(
-        excluding_ms_for_pcm_sample_in_regions(&regions, range.start),
-        excl_ms
-    );
-
-    // A sample INSIDE the skipped pause clamps to the pre-pause region end
-    // (excluding 2000 ms — the instant the clock froze).
-    let mid_pause = speech_a + ms_to_samples(3000);
-    assert_eq!(
-        excluding_ms_for_pcm_sample_in_regions(&regions, mid_pause),
-        2000
-    );
 }
 
 // ---------------------------------------------------------------------------

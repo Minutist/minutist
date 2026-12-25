@@ -19,7 +19,7 @@
 //!
 //! ```text
 //! {cache_root}/          ← `{app-data}/models/`
-//!   asr/{model-id}/      ← ASR model files (e.g. Qwen3-ASR GGUFs)
+//!   asr/{model-id}/      ← ASR model files (e.g. Parakeet or Cohere GGUFs)
 //!   llm/{model-id}/      ← summarisation LLM files
 //!   diarize/{model-id}/  ← diarization model files
 //! ```

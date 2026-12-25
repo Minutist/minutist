@@ -5,54 +5,20 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use minutist_common::{
-    model_for_purpose, AppEvent, AsrModelSelection, ModelId, ModelManifestEntry, ModelPurpose,
-};
+use minutist_common::{model_for_purpose, AppEvent, ModelId, ModelManifestEntry, ModelPurpose};
 use model_registry::ModelRegistry;
 use orchestrator::Orchestrator;
 use settings::{JsonFileStore, SettingsHandle};
 use tokio::sync::broadcast;
 
-/// One real model the gated suite runs against: its bundled catalogue
-/// identity, the selection that drives the production route to it, and the
-/// GGUF path from the environment.
-pub struct GatedModel {
-    pub purpose: ModelPurpose,
-    /// Qwen runs force the legacy explicit selection; the Nano run uses the
-    /// production default — Auto resolves to Cohere Nano.
-    pub selection: AsrModelSelection,
-    pub path: std::path::PathBuf,
+/// The Cohere Nano GGUF named by the environment, if set (non-empty).
+pub fn model_path() -> Option<std::path::PathBuf> {
+    non_empty_env("MINUTIST_TC_COHERE_NANO_PATH").map(std::path::PathBuf::from)
 }
 
-impl GatedModel {
-    pub fn id(&self) -> ModelId {
-        model_for_purpose(self.purpose).id.clone()
-    }
-
-    /// Cohere requests `TimestampKind::Word`; Qwen requests `None`.
-    pub fn emits_native_word_timing(&self) -> bool {
-        matches!(self.purpose, ModelPurpose::CohereNano)
-    }
-}
-
-/// Every gated real model whose env var is set (non-empty), Qwen first.
-pub fn model_env_vars() -> Vec<GatedModel> {
-    let mut models = Vec::new();
-    if let Some(path) = non_empty_env("MINUTIST_TC_QWEN_PATH") {
-        models.push(GatedModel {
-            purpose: ModelPurpose::Qwen06b,
-            selection: AsrModelSelection::Qwen06B,
-            path: std::path::PathBuf::from(path),
-        });
-    }
-    if let Some(path) = non_empty_env("MINUTIST_TC_COHERE_NANO_PATH") {
-        models.push(GatedModel {
-            purpose: ModelPurpose::CohereNano,
-            selection: AsrModelSelection::Auto,
-            path: std::path::PathBuf::from(path),
-        });
-    }
-    models
+/// The bundled catalogue identity of the model the gated suite runs against.
+pub fn model_id() -> ModelId {
+    model_for_purpose(ModelPurpose::CohereNano).id.clone()
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -63,8 +29,8 @@ fn non_empty_env(name: &str) -> Option<String> {
 /// entry's id and weights filename. The external fixtures exactly match the
 /// pinned catalogue SHA-256 and sizes (verified centrally), so the bundled
 /// entry is staged as-is — no hashing, no metadata rewriting.
-pub fn stage_model(model: &GatedModel, cache_dir: &Path) -> ModelManifestEntry {
-    let entry = model_for_purpose(model.purpose).clone();
+pub fn stage_model(model_path: &Path, cache_dir: &Path) -> ModelManifestEntry {
+    let entry = model_for_purpose(ModelPurpose::CohereNano).clone();
     let weights = entry
         .runtime
         .as_ref()
@@ -73,7 +39,7 @@ pub fn stage_model(model: &GatedModel, cache_dir: &Path) -> ModelManifestEntry {
         .clone();
     let model_cache = cache_dir.join("asr").join(&entry.id.0);
     std::fs::create_dir_all(&model_cache).expect("create model cache dir");
-    link_or_copy(&model.path, &model_cache.join(&weights));
+    link_or_copy(model_path, &model_cache.join(&weights));
     entry
 }
 
@@ -97,20 +63,16 @@ fn link_or_copy(src: &Path, dst: &Path) {
 }
 
 /// Build an `Orchestrator` over `persistence_root` with a registry backed by
-/// `manifest_entry` in `model_cache`, configured with `selection`.
-pub async fn e2e_orchestrator(
+/// `manifest_entry` in `model_cache`. Default settings, so the `Auto` model
+/// selection resolves to Cohere Nano as it does in production.
+pub fn e2e_orchestrator(
     persistence_root: std::path::PathBuf,
     model_cache: std::path::PathBuf,
     manifest_entry: ModelManifestEntry,
-    selection: AsrModelSelection,
 ) -> (Orchestrator, broadcast::Receiver<AppEvent>) {
     let settings_path = persistence_root.join(".e2e_settings.json");
     let store = JsonFileStore::new(settings_path);
     let settings = SettingsHandle::new(store).expect("SettingsHandle construction");
-    settings
-        .update(|s| s.asr_model_selection = selection)
-        .await
-        .expect("persist ASR model selection");
 
     let (event_tx, event_rx) = broadcast::channel::<AppEvent>(512);
     let registry = ModelRegistry::new(model_cache, vec![manifest_entry], event_tx.clone())

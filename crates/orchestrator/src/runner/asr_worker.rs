@@ -4,8 +4,7 @@ use super::drain_loop::*;
 use super::*;
 
 use asr_transcribe_cpp::{
-    Backend, ParakeetBackend, ParakeetConfig, QwenBackend, QwenConfig, RoutingConfig,
-    SpeechBackend, SpeechConfig,
+    Backend, ParakeetBackend, ParakeetConfig, RoutingConfig, SpeechBackend, SpeechConfig,
 };
 
 /// How a resolved selection reaches its backend.
@@ -26,7 +25,7 @@ pub(crate) enum AsrRoute {
 pub(crate) struct ResolvedAsrConfig {
     pub(crate) engine: AsrEngine,
     pub(crate) route: AsrRoute,
-    large_backend: Backend,
+    cohere_backend: Backend,
     parakeet_backend: Backend,
     pub(crate) allow_fallback: bool,
     pub(crate) language: Option<String>,
@@ -36,12 +35,9 @@ impl ResolvedAsrConfig {
     pub(crate) fn backend_for(&self, engine: AsrEngine) -> Backend {
         match engine {
             // Parakeet (legacy v3 and Ultra) runs on its own provider, placed by
-            // the GPU probe rather than the llama.cpp ASR-tier budget.
+            // the GPU probe rather than the llama.cpp ASR budget.
             AsrEngine::ParakeetEuV3 | AsrEngine::ParakeetUltra => self.parakeet_backend.clone(),
-            AsrEngine::Qwen06B
-            | AsrEngine::Qwen17B
-            | AsrEngine::CohereNano
-            | AsrEngine::CohereFull => self.large_backend.clone(),
+            AsrEngine::CohereNano | AsrEngine::CohereFull => self.cohere_backend.clone(),
         }
     }
 }
@@ -57,15 +53,13 @@ fn placement(gpu: GpuAcceleration, available: bool) -> Backend {
 
 /// Whether `engine`'s catalogue language list accepts `code`.
 ///
-/// v3 and Ultra share one European language list; the Qwen tiers share the
-/// broad list; Cohere Nano and full share theirs. Blank and `auto` are never
-/// accepted by any of them.
+/// v3 and Ultra share one European language list; Cohere Nano and full share
+/// theirs. Blank and `auto` are never accepted by any of them.
 pub(crate) fn supports(engine: AsrEngine, code: &str) -> bool {
     match engine {
         AsrEngine::ParakeetEuV3 | AsrEngine::ParakeetUltra => {
             minutist_common::parakeet_ultra_supports(code)
         }
-        AsrEngine::Qwen06B | AsrEngine::Qwen17B => minutist_common::qwen_supports(code),
         AsrEngine::CohereNano | AsrEngine::CohereFull => minutist_common::cohere_supports(code),
     }
 }
@@ -103,18 +97,14 @@ pub(crate) fn resolve_asr_config(
     gpu_detected: bool,
     gpu_plan: GpuPlan,
 ) -> ResolvedAsrConfig {
-    let engine = minutist_common::asr_engine_for_selection(
-        transcription_language,
-        model_selection,
-        gpu_plan.effective_prefer_large,
-    );
+    let engine = minutist_common::asr_engine_for_selection(transcription_language, model_selection);
     let language = minutist_common::asr_language_code(transcription_language).map(str::to_owned);
     let route = resolve_route(model_selection, engine, language.as_deref());
 
     ResolvedAsrConfig {
         engine,
         route,
-        large_backend: placement(gpu_acceleration, gpu_plan.asr_gpu),
+        cohere_backend: placement(gpu_acceleration, gpu_plan.asr_gpu),
         parakeet_backend: placement(gpu_acceleration, gpu_detected),
         language,
         allow_fallback: model_selection == AsrModelSelection::Auto,
@@ -131,13 +121,12 @@ pub(crate) fn missing_model_context(config: &ResolvedAsrConfig) -> &'static str 
             "selected ASR model does not support the chosen language; pick a supported language or another model"
         }
         _ if config.allow_fallback => "no permitted Auto ASR model is downloaded",
-        // Legacy (installed-only) v3/Qwen models are never re-downloaded: point
-        // at an alternative instead of suggesting a download. Ultra and Cohere
-        // are downloadable new routes and keep the download suggestion.
-        _ if matches!(
-            config.engine,
-            AsrEngine::ParakeetEuV3 | AsrEngine::Qwen06B | AsrEngine::Qwen17B
-        ) => "selected legacy ASR model is not installed; choose another ASR model",
+        // The legacy (installed-only) v3 model is never re-downloaded: point at
+        // an alternative instead of suggesting a download. Ultra and Cohere are
+        // downloadable new routes and keep the download suggestion.
+        _ if config.engine == AsrEngine::ParakeetEuV3 => {
+            "selected legacy ASR model is not installed; choose another ASR model"
+        }
         _ => "selected ASR model is not installed; download it or choose another ASR model",
     }
 }
@@ -360,18 +349,14 @@ pub(crate) fn engine_model(engine: AsrEngine) -> &'static minutist_common::Model
     model_for_purpose(match engine {
         AsrEngine::ParakeetEuV3 => ModelPurpose::ParakeetTdtV3,
         AsrEngine::ParakeetUltra => ModelPurpose::ParakeetUltra,
-        AsrEngine::Qwen06B => ModelPurpose::Qwen06b,
-        AsrEngine::Qwen17B => ModelPurpose::Qwen17b,
         AsrEngine::CohereNano => ModelPurpose::CohereNano,
         AsrEngine::CohereFull => ModelPurpose::CohereFull,
     })
 }
 
 /// Resolve an available engine without changing the forced-selection contract.
-/// Auto preserves the legacy fallback order — installed Parakeet v3 then the
-/// installed Qwen tiers — so a missing Auto model never downloads a retired
-/// model and never crosses to another language family. Forced choices never
-/// cross to another model.
+/// Auto's only fallback is an installed Parakeet v3, so a missing Auto model
+/// never downloads a retired model. Forced choices never cross to another model.
 pub(crate) fn select_available_asr_engine(
     engine: AsrEngine,
     allow_fallback: bool,
@@ -384,16 +369,9 @@ pub(crate) fn select_available_asr_engine(
         return None;
     }
 
-    [
-        // Legacy order: Parakeet v3 first, then the Qwen tiers. Parakeet Ultra
-        // is deliberately absent — Auto reaches Ultra through
-        // `asr_engine_for_selection`, never as a fallback target.
-        AsrEngine::ParakeetEuV3,
-        AsrEngine::Qwen06B,
-        AsrEngine::Qwen17B,
-    ]
-    .into_iter()
-    .find(|candidate| *candidate != engine && is_available(*candidate))
+    // Parakeet Ultra is never a fallback target: Auto reaches it through
+    // `asr_engine_for_selection`.
+    is_available(AsrEngine::ParakeetEuV3).then_some(AsrEngine::ParakeetEuV3)
 }
 
 /// Pure offline resolution of which installed engine a flush may use.
@@ -511,12 +489,6 @@ pub(super) async fn init_asr_backend(
                     language: asr_config.language.clone(),
                     routing: None,
                 })?)
-            }
-            AsrEngine::Qwen06B | AsrEngine::Qwen17B => {
-                let mut config = QwenConfig::new(model_path, model_id.0.clone());
-                config.backend = asr_config.backend_for(engine);
-                config.language = asr_config.language.clone();
-                Box::new(QwenBackend::new(config)?)
             }
         }
     };

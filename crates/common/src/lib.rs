@@ -104,7 +104,7 @@ mod models;
 use models::purpose_supports_language;
 pub use models::{
     asr_language_code, bundled_model, bundled_models, cohere_supports, model_for_purpose,
-    parakeet_ultra_supports, qwen_supports, validate_model_manifest,
+    parakeet_ultra_supports, validate_model_manifest,
 };
 
 /// The process-wide shared `LlamaBackend` (feature-gated; enabled by the
@@ -326,7 +326,7 @@ pub struct VoiceprintSuggestion {
 
 /// Stable identifier for a model in the registry.
 ///
-/// Examples: `"qwen3-asr-1.7b-q8_0"`, `"qwen2.5-3b-instruct-q4_k_m"`,
+/// Examples: `"cohere-transcribe-2.0-nano-q8_0"`, `"qwen2.5-3b-instruct-q4_k_m"`,
 /// `"silero-vad-v4"`, `"sherpa-pyannote-segmentation-3-0"`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -396,7 +396,7 @@ pub struct Segment {
     /// substantially within this segment's time span — set by the offline
     /// diarization pass (#0002) when a segment overlaps more than one surviving
     /// speaker turn above the share threshold AND the segment cannot be split
-    /// (the no-word-timestamp / Qwen path). A mixed segment that carries per-word
+    /// (it has no word timestamps). A mixed segment that carries per-word
     /// timestamps is instead split at the turn boundary (#0015) into
     /// single-speaker segments, each with empty `shared_speakers`. Each label is
     /// one that appears as a `speaker_id` elsewhere in the transcript. Empty for
@@ -561,10 +561,6 @@ pub enum ModelKind {
 pub enum ModelPurpose {
     ParakeetTdtV3,
     ParakeetUltra,
-    #[serde(rename = "qwen_06b")]
-    Qwen06b,
-    #[serde(rename = "qwen_17b")]
-    Qwen17b,
     DefaultLlm,
     DefaultEmbed,
     DiarizeSegmentation,
@@ -1807,7 +1803,7 @@ pub trait AsrBackend: Send {
 ///
 /// `AsrEngine` is the resolved runtime engine. The user's persistent choice is
 /// [`AsrModelSelection`], which `asr_engine_for_selection` resolves together
-/// with the transcription-language hint and Qwen large-tier fit.
+/// with the transcription-language hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AsrEngine {
     /// Parakeet TDT 0.6B v3. Legacy route; installed explicit/offline only.
@@ -1815,10 +1811,6 @@ pub enum AsrEngine {
     /// Parakeet Ultra. Primary for its supported languages in Auto mode
     /// when supported; replaces v3 for new routes.
     ParakeetUltra,
-    /// Qwen3-ASR 0.6B. Legacy; installed explicit/offline only, never new downloads.
-    Qwen06B,
-    /// Qwen3-ASR 1.7B. Legacy; installed explicit/offline only, never new downloads.
-    Qwen17B,
     /// Cohere Transcribe 2 Nano. Forced when selected; routed selections may
     /// switch between it and Parakeet Ultra at speech boundaries.
     CohereNano,
@@ -1841,10 +1833,6 @@ pub enum AsrModelSelection {
     ParakeetTdtV3,
     /// Parakeet Ultra — the default new Parakeet route.
     ParakeetUltra,
-    #[serde(rename = "qwen_06b")]
-    Qwen06B,
-    #[serde(rename = "qwen_17b")]
-    Qwen17B,
     /// Forced Cohere Transcribe 2 Nano. Routing never substitutes another engine.
     CohereNano,
     /// Forced Cohere Transcribe 2 full. Routing never substitutes another engine.
@@ -1932,14 +1920,8 @@ pub enum GpuAcceleration {
 pub struct GpuPlan {
     /// Offload the summariser / chat LLM to the GPU.
     pub summariser_gpu: bool,
-    /// Offload the (Qwen) ASR model to the GPU. Moot for the Parakeet engine,
-    /// which runs on its own ONNX provider, not llama.cpp.
+    /// Offload the ASR model to the GPU.
     pub asr_gpu: bool,
-    /// The ASR tier to actually use: the large tier only when the VRAM budget
-    /// allows it alongside whatever is already placed on GPU, else downgraded to
-    /// the small tier. Running the 1.7B model purely on CPU is strictly worse
-    /// than the 0.6B CPU default, so the clamp applies for `Auto` and `On` alike.
-    pub effective_prefer_large: bool,
 }
 
 #[cfg(test)]
@@ -1976,66 +1958,34 @@ fn probe_budget(p: &GpuProbe) -> u64 {
     }
 }
 
-/// Return `true` when the large ASR tier fits in `asr_headroom`.
-///
-/// `asr_headroom` is the VRAM remaining after any already-budgeted models have
-/// been deducted (the caller is responsible for the deduction). Short-circuits
-/// to `false` when `prefer_large` is false so the caller can pass the flag
-/// directly without an outer `if`.
-fn large_asr_fits(asr_headroom: u64, prefer_large: bool) -> bool {
-    prefer_large && asr_headroom >= model_gpu_memory(ModelPurpose::Qwen17b)
-}
-
 /// Resolve the per-model GPU-offload plan from a VRAM probe + the user's mode.
 ///
-/// PURE (the probe is an input) so it is unit-tested without a GPU. `Off`
-/// short-circuits without consulting the probe. `Auto` and `On` both apply the
-/// VRAM clamp: the large ASR tier is requested unconditionally (the VRAM guard
-/// decides whether it fits). `Auto` budgets the summariser FIRST (it is resident
-/// while an ASR model loads when `preload_summariser` is on), then budgets ASR
-/// against the REMAINING headroom and downgrades the large ASR tier if it would
-/// not fit alongside. `On` applies the same clamp so an explicit override cannot
-/// trigger an out-of-memory load when the large model does not fit. A `None`
-/// probe (no GPU / probe failed) resolves everything to CPU — the fail-safe.
+/// PURE (the probe is an input) so it is unit-tested without a GPU. `On` and
+/// `Off` force both models to GPU or CPU without consulting the probe. `Auto`
+/// budgets the summariser FIRST (it is resident while an ASR model loads when
+/// `preload_summariser` is on), then puts ASR on GPU only when it fits in the
+/// REMAINING headroom. A `None` probe (no GPU / probe failed) resolves `Auto`
+/// to CPU, the fail-safe.
 ///
 /// VRAM decision base: `total × headroom`, NOT `free` — a Vulkan device without
 /// `VK_EXT_memory_budget` reports `free == total`, so `free` is trusted only to
 /// TIGHTEN the budget when it is a credible smaller number. See
 /// `architecture/components.md` — "`common` VRAM-aware GPU placement".
-pub fn resolve_gpu_plan(
-    probe: Option<&GpuProbe>,
-    mode: GpuAcceleration,
-    prefer_large_asr: bool,
-) -> GpuPlan {
+pub fn resolve_gpu_plan(probe: Option<&GpuProbe>, mode: GpuAcceleration) -> GpuPlan {
     match mode {
-        GpuAcceleration::On => {
-            // Force GPU on for both models, but still apply the VRAM clamp for
-            // the large ASR tier — a no-probe `On` cannot know whether the 1.7B
-            // fits, so it falls back to the small tier.
-            let effective_prefer_large = probe.is_some_and(|p| {
-                // `On` forces the summariser on GPU; deduct its cost before
-                // checking whether the large ASR tier also fits.
-                let asr_headroom =
-                    probe_budget(p).saturating_sub(model_gpu_memory(ModelPurpose::DefaultLlm));
-                large_asr_fits(asr_headroom, prefer_large_asr)
-            });
-            GpuPlan {
-                summariser_gpu: true,
-                asr_gpu: true,
-                effective_prefer_large,
-            }
-        }
+        GpuAcceleration::On => GpuPlan {
+            summariser_gpu: true,
+            asr_gpu: true,
+        },
         GpuAcceleration::Off => GpuPlan {
             summariser_gpu: false,
             asr_gpu: false,
-            effective_prefer_large: false,
         },
         GpuAcceleration::Auto => {
             let Some(p) = probe else {
                 return GpuPlan {
                     summariser_gpu: false,
                     asr_gpu: false,
-                    effective_prefer_large: false,
                 };
             };
             let budget = probe_budget(p);
@@ -2048,34 +1998,24 @@ pub fn resolve_gpu_plan(
             } else {
                 0
             });
-            let effective_prefer_large = large_asr_fits(asr_headroom, prefer_large_asr);
-            let asr_need = if effective_prefer_large {
-                model_gpu_memory(ModelPurpose::Qwen17b)
-            } else {
-                model_gpu_memory(ModelPurpose::Qwen06b)
-            };
-            let asr_gpu = asr_headroom >= asr_need;
             GpuPlan {
                 summariser_gpu,
-                asr_gpu,
-                effective_prefer_large,
+                asr_gpu: asr_headroom >= model_gpu_memory(ModelPurpose::CohereNano),
             }
         }
     }
 }
 
-/// Probe the primary GPU and resolve one [`GpuPlan`] from it, always
-/// requesting the large ASR tier (the VRAM clamp in [`resolve_gpu_plan`]
-/// downgrades to the small tier when it wouldn't fit). The single call every
-/// per-model-load decision should use — probing twice in one decision risks
-/// the two reads disagreeing. Returns the probe alongside the plan for
+/// Probe the primary GPU and resolve one [`GpuPlan`] from it. The single call
+/// every per-model-load decision should use — probing twice in one decision
+/// risks the two reads disagreeing. Returns the probe alongside the plan for
 /// callers (e.g. diagnostic logging) that also want the raw VRAM reading;
 /// callers that only need the plan can discard it.
 pub fn probe_and_resolve_gpu_plan(
     gpu_acceleration: GpuAcceleration,
 ) -> (Option<GpuProbe>, GpuPlan) {
     let probe = probe_primary_gpu();
-    let plan = resolve_gpu_plan(probe.as_ref(), gpu_acceleration, true);
+    let plan = resolve_gpu_plan(probe.as_ref(), gpu_acceleration);
     (probe, plan)
 }
 
@@ -2117,9 +2057,8 @@ pub struct DiagnosticReport {
     pub backtrace: Option<String>,
 }
 
-/// Resolve the ASR engine from the language setting, model selection, and
-/// resolved Qwen large-tier fit. This is pure so the orchestrator and settings
-/// UI can share one documented policy.
+/// Resolve the ASR engine from the language setting and model selection. This
+/// is pure so the orchestrator and settings UI can share one documented policy.
 ///
 /// `Auto` returns CohereNano for auto, blank, and Cohere-supported languages.
 /// Only explicit Ultra-only languages (e.g. Russian) use ParakeetUltra.
@@ -2128,17 +2067,13 @@ pub struct DiagnosticReport {
 /// Routed selections start on Cohere for Auto or unknown languages. An explicit
 /// language uses Cohere when supported, else ParakeetUltra when supported. When
 /// neither supports it, Cohere is returned and `SpeechBackend::new` rejects it.
-/// Routed never returns Qwen.
 pub fn asr_engine_for_selection(
     transcription_language: &str,
     selection: AsrModelSelection,
-    _effective_prefer_large: bool,
 ) -> AsrEngine {
     match selection {
         AsrModelSelection::ParakeetTdtV3 => AsrEngine::ParakeetEuV3,
         AsrModelSelection::ParakeetUltra => AsrEngine::ParakeetUltra,
-        AsrModelSelection::Qwen06B => AsrEngine::Qwen06B,
-        AsrModelSelection::Qwen17B => AsrEngine::Qwen17B,
         AsrModelSelection::CohereNano => AsrEngine::CohereNano,
         AsrModelSelection::CohereFull => AsrEngine::CohereFull,
         AsrModelSelection::RoutedNano => {
@@ -2152,7 +2087,7 @@ pub fn asr_engine_for_selection(
 }
 
 /// Engine for a routed selection: Cohere, except an explicit Ultra-only
-/// language goes to ParakeetUltra. Never Qwen, never a detection result.
+/// language goes to ParakeetUltra. Never a detection result.
 fn routed_engine(transcription_language: &str, cohere: AsrEngine) -> AsrEngine {
     if !cohere_supports(transcription_language) && parakeet_ultra_supports(transcription_language) {
         AsrEngine::ParakeetUltra
@@ -2355,21 +2290,21 @@ mod tests {
             "Polish",
         ] {
             assert_eq!(
-                asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
+                asr_engine_for_selection(lang, AsrModelSelection::Auto),
                 AsrEngine::CohereNano,
                 "{lang} should use CohereNano"
             );
         }
         for lang in ["Russian", "Swedish", "Danish", "Finnish", "Czech"] {
             assert_eq!(
-                asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
+                asr_engine_for_selection(lang, AsrModelSelection::Auto),
                 AsrEngine::ParakeetUltra,
                 "{lang} should use ParakeetUltra"
             );
         }
         for lang in ["Chinese", "Japanese", "Korean", "Arabic"] {
             assert_eq!(
-                asr_engine_for_selection(lang, AsrModelSelection::Auto, false),
+                asr_engine_for_selection(lang, AsrModelSelection::Auto),
                 AsrEngine::CohereNano,
                 "{lang} should use CohereNano"
             );
@@ -2377,47 +2312,36 @@ mod tests {
     }
 
     #[test]
-    fn auto_asr_routing_is_case_whitespace_and_gpu_tier_safe() {
+    fn auto_asr_routing_is_case_and_whitespace_safe() {
         assert_eq!(
-            asr_engine_for_selection("  english ", AsrModelSelection::Auto, true),
+            asr_engine_for_selection("  english ", AsrModelSelection::Auto),
             AsrEngine::CohereNano
         );
         assert_eq!(
-            asr_engine_for_selection("FRENCH", AsrModelSelection::Auto, true),
+            asr_engine_for_selection("FRENCH", AsrModelSelection::Auto),
             AsrEngine::CohereNano
         );
         for sentinel in ["", "auto", "Auto", "AUTO", "  "] {
             assert_eq!(
-                asr_engine_for_selection(sentinel, AsrModelSelection::Auto, false),
-                AsrEngine::CohereNano
-            );
-            assert_eq!(
-                asr_engine_for_selection(sentinel, AsrModelSelection::Auto, true),
+                asr_engine_for_selection(sentinel, AsrModelSelection::Auto),
                 AsrEngine::CohereNano
             );
         }
         assert_eq!(
-            asr_engine_for_selection("Russian", AsrModelSelection::Auto, true),
+            asr_engine_for_selection("Russian", AsrModelSelection::Auto),
             AsrEngine::ParakeetUltra
         );
     }
 
     #[test]
-    fn explicit_asr_selection_overrides_language_and_qwen_tier() {
+    fn explicit_asr_selection_overrides_language() {
         for (selection, expected) in [
             (AsrModelSelection::ParakeetTdtV3, AsrEngine::ParakeetEuV3),
             (AsrModelSelection::ParakeetUltra, AsrEngine::ParakeetUltra),
-            (AsrModelSelection::Qwen06B, AsrEngine::Qwen06B),
-            (AsrModelSelection::Qwen17B, AsrEngine::Qwen17B),
         ] {
-            assert_eq!(
-                asr_engine_for_selection("Arabic", selection, false),
-                expected
-            );
-            assert_eq!(
-                asr_engine_for_selection("English", selection, true),
-                expected
-            );
+            for language in ["Arabic", "English"] {
+                assert_eq!(asr_engine_for_selection(language, selection), expected);
+            }
         }
     }
 
@@ -2444,95 +2368,58 @@ mod tests {
     }
 
     #[test]
-    fn gpu_plan_on_forces_gpu_on_clamps_large_asr_without_probe() {
-        // `On` with no probe: GPU is forced for both models, but the large ASR
-        // tier is clamped to false (no probe → cannot confirm the 1.7B fits).
-        let on = resolve_gpu_plan(None, GpuAcceleration::On, true);
-        assert!(
-            on.summariser_gpu && on.asr_gpu,
-            "GPU forced for both models"
-        );
-        assert!(
-            !on.effective_prefer_large,
-            "no probe → large ASR clamped off"
-        );
-    }
-
-    #[test]
-    fn gpu_plan_on_with_large_card_promotes_large_asr() {
-        // `On` with a 24 GB discrete card: the large ASR tier (3.5 GiB) fits
-        // after the summariser (8 GiB) is deducted from the budget.
-        let on = resolve_gpu_plan(Some(&probe(24, false)), GpuAcceleration::On, true);
-        assert!(on.summariser_gpu && on.asr_gpu && on.effective_prefer_large);
-    }
-
-    #[test]
-    fn gpu_plan_on_with_small_card_clamps_large_asr() {
-        // `On` with a 12 GB card: 12 × 0.90 = 10.8 GiB; summariser (8) leaves
-        // 2.8 — below the large ASR threshold (3.5), so clamped to small tier.
-        let on = resolve_gpu_plan(Some(&probe(12, false)), GpuAcceleration::On, true);
-        assert!(
-            on.summariser_gpu && on.asr_gpu,
-            "GPU forced for both models"
-        );
-        assert!(
-            !on.effective_prefer_large,
-            "large ASR clamped on 12 GB card"
-        );
+    fn gpu_plan_on_forces_gpu_without_probe() {
+        let on = resolve_gpu_plan(None, GpuAcceleration::On);
+        assert!(on.summariser_gpu && on.asr_gpu);
     }
 
     #[test]
     fn gpu_plan_off_forces_cpu_regardless_of_probe() {
-        let off = resolve_gpu_plan(Some(&probe(64, false)), GpuAcceleration::Off, true);
-        assert!(!off.summariser_gpu && !off.asr_gpu && !off.effective_prefer_large);
+        let off = resolve_gpu_plan(Some(&probe(64, false)), GpuAcceleration::Off);
+        assert!(!off.summariser_gpu && !off.asr_gpu);
     }
 
     #[test]
     fn gpu_plan_auto_no_gpu_falls_back_to_cpu() {
-        let p = resolve_gpu_plan(None, GpuAcceleration::Auto, true);
-        assert!(!p.summariser_gpu && !p.asr_gpu && !p.effective_prefer_large);
+        let p = resolve_gpu_plan(None, GpuAcceleration::Auto);
+        assert!(!p.summariser_gpu && !p.asr_gpu);
     }
 
     #[test]
     fn gpu_plan_auto_large_card_runs_everything_on_gpu() {
-        // 24 GB discrete: summariser (8) + large ASR (3.5) fit easily.
-        let p = resolve_gpu_plan(Some(&probe(24, false)), GpuAcceleration::Auto, true);
-        assert!(p.summariser_gpu && p.asr_gpu && p.effective_prefer_large);
+        let p = resolve_gpu_plan(Some(&probe(24, false)), GpuAcceleration::Auto);
+        assert!(p.summariser_gpu && p.asr_gpu);
     }
 
     #[test]
     fn gpu_plan_auto_eight_gb_card_runs_asr_on_gpu_but_summariser_on_cpu() {
         // 8 GB × 0.90 = 7.2 GiB budget < 8 GiB summariser need -> summariser CPU;
-        // the full budget is then free for ASR, so the large tier fits.
-        let p = resolve_gpu_plan(Some(&probe(8, false)), GpuAcceleration::Auto, true);
+        // the full budget is then free for ASR.
+        let p = resolve_gpu_plan(Some(&probe(8, false)), GpuAcceleration::Auto);
         assert!(!p.summariser_gpu, "8 GB cannot host the summariser");
         assert!(p.asr_gpu, "ASR fits when the summariser is on CPU");
-        assert!(
-            p.effective_prefer_large,
-            "7.2 GiB headroom fits the large ASR"
-        );
     }
 
     #[test]
-    fn gpu_plan_auto_downgrades_large_asr_when_it_wont_fit_beside_summariser() {
-        // 12 GB × 0.90 = 10.8 budget; summariser takes 8 -> 2.8 left: large (3.5)
-        // does not fit, small (2.0) does, so downgrade but keep ASR on GPU.
-        let p = resolve_gpu_plan(Some(&probe(12, false)), GpuAcceleration::Auto, true);
+    fn gpu_plan_auto_deducts_the_summariser_before_placing_asr() {
+        // 10 GB × 0.90 = 9 GiB budget; the summariser takes 8, leaving less
+        // than the 2 GiB ASR need.
+        let p = resolve_gpu_plan(Some(&probe(10, false)), GpuAcceleration::Auto);
         assert!(p.summariser_gpu);
-        assert!(p.asr_gpu);
-        assert!(
-            !p.effective_prefer_large,
-            "large ASR downgraded to fit beside summariser"
-        );
+        assert!(!p.asr_gpu);
+
+        // 12 GB × 0.90 = 10.8 GiB leaves 2.8 beside the summariser.
+        let p = resolve_gpu_plan(Some(&probe(12, false)), GpuAcceleration::Auto);
+        assert!(p.summariser_gpu && p.asr_gpu);
     }
 
     #[test]
     fn gpu_plan_auto_free_tightens_the_budget() {
         // total 24 GB but only 4 GB free (a budget-aware device under load):
-        // 4 × 0.90 = 3.6 < 8 -> summariser CPU; small ASR (2.0) still fits.
+        // 4 × 0.90 = 3.6 < 8 -> summariser CPU; ASR (2.0) still fits.
         let mut p = probe(24, false);
         p.free_bytes = 4 * GPU_PLAN_GIB;
-        let plan = resolve_gpu_plan(Some(&p), GpuAcceleration::Auto, false);
+        let plan = resolve_gpu_plan(Some(&p), GpuAcceleration::Auto);
         assert!(
             !plan.summariser_gpu,
             "low free VRAM tightens the budget below the summariser need"
@@ -2544,7 +2431,7 @@ mod tests {
     fn gpu_plan_auto_integrated_gpu_budgets_conservatively() {
         // iGPU reports 16 GB shared RAM but the 0.50 cap = 8 GiB budget: exactly
         // the summariser need, nothing left for ASR on GPU.
-        let p = resolve_gpu_plan(Some(&probe(16, true)), GpuAcceleration::Auto, true);
+        let p = resolve_gpu_plan(Some(&probe(16, true)), GpuAcceleration::Auto);
         assert!(p.summariser_gpu);
         assert!(!p.asr_gpu, "iGPU 0.50 cap leaves no ASR headroom");
     }
@@ -2671,9 +2558,9 @@ mod tests {
     #[test]
     fn model_status_round_trips_through_json() {
         let s = ModelStatus {
-            id: ModelId::from("qwen3-asr-0.6b-q8_0"),
+            id: ModelId::from("cohere-transcribe-2.0-nano-q8_0"),
             kind: ModelKind::Asr,
-            display_name: "Qwen3-ASR 0.6B Q8_0".to_string(),
+            display_name: "Cohere Transcribe 2.0 Nano (Q8_0)".to_string(),
             status: ModelStatusState::Downloading {
                 bytes_done: 1024 * 1024,
                 bytes_total: 805 * 1024 * 1024,
@@ -3520,16 +3407,14 @@ mod asr_routing_tests {
     #[test]
     fn forced_cohere_never_substitutes_another_engine() {
         for language in ["English", "Arabic", "", "auto", "xx"] {
-            for prefer_large in [false, true] {
-                assert_eq!(
-                    asr_engine_for_selection(language, AsrModelSelection::CohereNano, prefer_large),
-                    AsrEngine::CohereNano
-                );
-                assert_eq!(
-                    asr_engine_for_selection(language, AsrModelSelection::CohereFull, prefer_large),
-                    AsrEngine::CohereFull
-                );
-            }
+            assert_eq!(
+                asr_engine_for_selection(language, AsrModelSelection::CohereNano),
+                AsrEngine::CohereNano
+            );
+            assert_eq!(
+                asr_engine_for_selection(language, AsrModelSelection::CohereFull),
+                AsrEngine::CohereFull
+            );
         }
     }
 
@@ -3537,11 +3422,11 @@ mod asr_routing_tests {
     fn routed_auto_language_starts_on_cohere_without_identification() {
         for language in ["", "auto", " AUTO "] {
             assert_eq!(
-                asr_engine_for_selection(language, AsrModelSelection::RoutedNano, true),
+                asr_engine_for_selection(language, AsrModelSelection::RoutedNano),
                 AsrEngine::CohereNano
             );
             assert_eq!(
-                asr_engine_for_selection(language, AsrModelSelection::RoutedFull, false),
+                asr_engine_for_selection(language, AsrModelSelection::RoutedFull),
                 AsrEngine::CohereFull
             );
         }
@@ -3551,7 +3436,7 @@ mod asr_routing_tests {
     fn routed_explicit_language_follows_cohere_then_ultra_support() {
         for language in &model_for_purpose(ModelPurpose::CohereNano).languages {
             assert_eq!(
-                asr_engine_for_selection(language, AsrModelSelection::RoutedFull, false),
+                asr_engine_for_selection(language, AsrModelSelection::RoutedFull),
                 AsrEngine::CohereFull,
                 "{language} is Cohere-supported (overlap with Ultra must still use Cohere)"
             );
@@ -3562,7 +3447,7 @@ mod asr_routing_tests {
             .filter(|language| !cohere_supports(language))
         {
             assert_eq!(
-                asr_engine_for_selection(language, AsrModelSelection::RoutedNano, false),
+                asr_engine_for_selection(language, AsrModelSelection::RoutedNano),
                 AsrEngine::ParakeetUltra,
                 "{language} is Ultra-only"
             );
@@ -3570,19 +3455,9 @@ mod asr_routing_tests {
     }
 
     #[test]
-    fn routed_never_returns_qwen() {
-        for language in &model_for_purpose(ModelPurpose::Qwen17b).languages {
-            let engine = asr_engine_for_selection(language, AsrModelSelection::RoutedNano, true);
-            assert_ne!(engine, AsrEngine::Qwen17B, "{language} routed to Qwen17B");
-            let engine = asr_engine_for_selection(language, AsrModelSelection::RoutedFull, false);
-            assert_ne!(engine, AsrEngine::Qwen17B, "{language} routed to Qwen17B");
-        }
-    }
-
-    #[test]
     fn routed_explicit_language_supported_by_neither_stays_on_cohere_for_rejection() {
         assert_eq!(
-            asr_engine_for_selection("xx-unsupported", AsrModelSelection::RoutedNano, true),
+            asr_engine_for_selection("xx-unsupported", AsrModelSelection::RoutedNano),
             AsrEngine::CohereNano
         );
     }

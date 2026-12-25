@@ -2,13 +2,12 @@
 //!
 //! 1. **save → drop → open round-trip** (DEFAULT suite, no model).
 //! 2. **`re_transcribe` over the LibriSpeech fixture** (GATED on
-//!    `MINUTIST_TC_QWEN_PATH` and/or `MINUTIST_TC_COHERE_NANO_PATH`): records a
-//!    real-speech meeting so `audio.opus` exists, re-runs transcription
-//!    offline, and asserts `transcript.json` is rewritten with real text and
+//!    `MINUTIST_TC_COHERE_NANO_PATH`): records a real-speech meeting so
+//!    `audio.opus` exists, re-runs transcription offline, and asserts
+//!    `transcript.json` is rewritten with real text, native word timing and
 //!    provenance for the staged model, an `AppEvent::TranscriptSegment` is
 //!    emitted, the index excerpt is refreshed, and the rewrite survives a
-//!    fresh reload with text and provenance intact. Cohere Nano rewrites must
-//!    also carry native word timing.
+//!    fresh reload with text and provenance intact.
 //! 3. **`re_transcribe` refuses during a live recording** (DEFAULT suite).
 //! 4. **`re_transcribe_with_backend`, stub ASR** (DEFAULT suite, no model).
 //! 5. **`transcribe_pcm_window_with_backend`, stub ASR** (DEFAULT suite).
@@ -26,7 +25,7 @@ use orchestrator::test_support::{
 use persistence::MeetingIndex;
 use tokio::sync::{broadcast, mpsc};
 
-use asr::{e2e_orchestrator, model_env_vars, stage_model};
+use asr::{e2e_orchestrator, model_id, model_path, stage_model};
 
 #[path = "support/asr.rs"]
 mod asr;
@@ -178,47 +177,34 @@ async fn re_transcribe_refused_while_recording() {
 // 2. re_transcribe over the LibriSpeech fixture (GATED)
 // ---------------------------------------------------------------------------
 
-/// Record a real-speech meeting, then re-transcribe it offline — once per
-/// gated real model. The no-op skip path is what CI runs.
+/// Record a real-speech meeting, then re-transcribe it offline with the real
+/// model. The no-op skip path is what CI runs.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "model-gated: set MINUTIST_TC_QWEN_PATH and/or MINUTIST_TC_COHERE_NANO_PATH"]
+#[ignore = "model-gated: set MINUTIST_TC_COHERE_NANO_PATH"]
 async fn re_transcribe_rewrites_transcript_over_fixture() {
     let _ = tracing_subscriber::fmt::try_init();
 
-    let models = model_env_vars();
-    if models.is_empty() {
+    let Some(model_path) = model_path() else {
         eprintln!(
-            "skipping re_transcribe_rewrites_transcript_over_fixture; neither \
-             MINUTIST_TC_QWEN_PATH nor MINUTIST_TC_COHERE_NANO_PATH is set"
+            "skipping re_transcribe_rewrites_transcript_over_fixture; \
+             MINUTIST_TC_COHERE_NANO_PATH is not set"
         );
         return;
-    }
-
-    for model in models {
-        run_retranscribe_for_model(&model).await;
-    }
-}
-
-async fn run_retranscribe_for_model(model: &asr::GatedModel) {
-    let model_id = model.id();
+    };
+    let model_id = model_id();
     eprintln!("running re-transcribe fixture against {model_id:?}");
 
-    assert!(model.path.exists(), "model path missing: {:?}", model.path);
+    assert!(model_path.exists(), "model path missing: {model_path:?}");
 
     let dir = tempfile::tempdir().expect("tempdir");
     let persistence_root = dir.path().join("meetings");
     std::fs::create_dir_all(&persistence_root).expect("create persistence root");
     let model_cache = dir.path().join("models");
 
-    let manifest_entry = stage_model(model, &model_cache);
+    let manifest_entry = stage_model(&model_path, &model_cache);
 
-    let (orch, mut event_rx) = e2e_orchestrator(
-        persistence_root.clone(),
-        model_cache,
-        manifest_entry,
-        model.selection,
-    )
-    .await;
+    let (orch, mut event_rx) =
+        e2e_orchestrator(persistence_root.clone(), model_cache, manifest_entry);
 
     orch.ensure_model(&model_id)
         .await
@@ -321,24 +307,21 @@ async fn run_retranscribe_for_model(model: &asr::GatedModel) {
          text-bearing segment; got: {rewritten:?}"
     );
 
-    // Native word timing must survive the offline end-of-stream flush
-    // (Cohere Nano only).
-    if model.emits_native_word_timing() {
-        assert!(
-            rewritten.iter().any(|s| !s.words.is_empty()),
-            "Cohere Nano emits word-level timestamps; the offline rewrite must \
-             carry at least one segment with native word timing"
-        );
-        for (i, seg) in rewritten.iter().enumerate() {
-            for (j, word) in seg.words.iter().enumerate() {
-                assert!(
-                    word.end_ms >= word.start_ms,
-                    "rewritten segment[{i}].words[{j}] has end_ms ({}) < \
-                     start_ms ({})",
-                    word.end_ms,
-                    word.start_ms
-                );
-            }
+    // Native word timing must survive the offline end-of-stream flush.
+    assert!(
+        rewritten.iter().any(|s| !s.words.is_empty()),
+        "Cohere Nano emits word-level timestamps; the offline rewrite must \
+         carry at least one segment with native word timing"
+    );
+    for (i, seg) in rewritten.iter().enumerate() {
+        for (j, word) in seg.words.iter().enumerate() {
+            assert!(
+                word.end_ms >= word.start_ms,
+                "rewritten segment[{i}].words[{j}] has end_ms ({}) < \
+                 start_ms ({})",
+                word.end_ms,
+                word.start_ms
+            );
         }
     }
 

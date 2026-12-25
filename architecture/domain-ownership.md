@@ -66,7 +66,7 @@ in git log and `planning/journal.md`, not here.
   (architecture-owner) owns the probe, pure `resolve_gpu_plan()`,
   `AsrModelSelection` (Auto, forced, Parakeet Ultra and routed variants) and the
   language-first `asr_engine_for_selection()` (Cohere default; Ultra for
-  Ultra-only languages; routed never resolves to Qwen).
+  Ultra-only languages).
   `settings` persists the selection; `orchestrator` resolves it with model
   availability and transcribe.cpp placement. See `cross-cutting.md` — "ASR
   engine routing" and "GPU portability".
@@ -111,7 +111,7 @@ back-pressure model for the live pipeline.
 ### `ml-runtime-engineer`
 
 Owns the ML-runtime crates: production ASR (`asr-transcribe-cpp` for Parakeet,
-Cohere, Qwen and VoxLingua107 language ID), the legacy A5 deletion target
+Cohere and VoxLingua107 language ID), the legacy A5 deletion target
 (`asr-parakeet`), diarization
 (`diarizer`), summarisation (`summariser`), model registry, RAG retrieval
 (`rag-retrieval`, `embedder`), and the chat-agent turn engine (`chat-agent`) —
@@ -239,7 +239,7 @@ These rules let multiple agents work concurrently without coordination:
 |---|---|
 | "Add a new field to Segment" | architecture-owner |
 | "Tune the VAD threshold default" | audio-engineer + data-engineer (defaults live in `settings`) |
-| "Swap the ASR model to Qwen3-ASR-0.6B" | ml-runtime-engineer (model-registry manifest + `asr-transcribe-cpp`) |
+| "Swap the default ASR model to Cohere Transcribe 2 Full" | ml-runtime-engineer (model-registry manifest + `asr-transcribe-cpp`) |
 | "Improve summarisation prompt" | ml-runtime-engineer + data-engineer (prompt source: settings) |
 | "Index meeting titles for full-text search" | data-engineer (`persistence`) + systems-engineer (`ipc-bridge` surface) |
 | "Add a new keyboard shortcut" | frontend-engineer |

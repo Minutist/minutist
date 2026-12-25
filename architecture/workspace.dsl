@@ -94,7 +94,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
                 audioCapture = component "audio-capture" "cpal-backed capture loop. Owns the audio device, sample-rate negotiation, ring buffer. Produces f32 frames at a fixed internal sample rate." "Rust crate: crates/audio-capture"
 
                 vadChunker = component "vad-chunker" "Silero VAD via vad-rs, plus the smoothing wrapper. Converts a frame stream into silence-bounded AudioChunks with start_ms / end_ms." "Rust crate: crates/vad-chunker"
-                asrTranscribeCpp = component "asr-transcribe-cpp" "Parakeet TDT v3/Ultra, Cohere Transcribe 2 (default), legacy Qwen3-ASR, and VoxLingua107 language ID. Owns local sessions, optional routed Auto language switching (Cohere ↔ Ultra) and transcript provenance." "Rust crate: crates/asr-transcribe-cpp"
+                asrTranscribeCpp = component "asr-transcribe-cpp" "Parakeet TDT v3/Ultra, Cohere Transcribe 2 (default), and VoxLingua107 language ID. Owns local sessions, optional routed Auto language switching (Cohere ↔ Ultra) and transcript provenance." "Rust crate: crates/asr-transcribe-cpp"
                 asrParakeet = component "asr-parakeet" "Legacy sherpa-onnx Parakeet implementation. No production orchestrator dependency." "Rust crate: crates/asr-parakeet"
 
                 diarizer = component "diarizer" "sherpa-onnx integration. Offline SherpaDiarizer (implements Diarizer) is the authoritative post-hoc pass on buffered audio after stop. Additive live OnlineDiarizer labels VAD segments during recording via embedding + a pure online clusterer (orchestrator-wired in Phase B, best-effort, overwritten by the on-stop pass)." "Rust crate: crates/diarizer"
@@ -140,7 +140,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
                 tags "Container" "Native"
             }
 
-            transcribeCppNative = container "transcribe.cpp" "Native CPU and GPU inference for Parakeet TDT v3/Ultra, Cohere Transcribe 2, legacy Qwen3-ASR and VoxLingua107." "C++ / Vulkan / Metal / CUDA / ROCm" {
+            transcribeCppNative = container "transcribe.cpp" "Native CPU and GPU inference for Parakeet TDT v3/Ultra, Cohere Transcribe 2 and VoxLingua107." "C++ / Vulkan / Metal / CUDA / ROCm" {
                 tags "Container" "Native"
             }
 

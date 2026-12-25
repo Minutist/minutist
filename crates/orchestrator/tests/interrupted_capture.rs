@@ -166,7 +166,6 @@ async fn killed_recording_is_recovered_by_orphan_reconcile() {
         meeting_id,
         stub,
         turns,
-        None,
         label_only_config(),
         orchestrator::ReprocessMode::Explicit,
     )

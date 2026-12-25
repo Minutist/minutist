@@ -48,13 +48,13 @@ import { commands } from "../ipc/bindings";
 import { useModelsStore } from "../state/models";
 import type { ModelStatus, AppEvent } from "../ipc/bindings";
 
-const ASR_MODEL_ID = "qwen3-asr-0.6b-q8_0";
+const ASR_MODEL_ID = "cohere-transcribe-2.0-nano-q8_0";
 
 function makeAvailableModel(): ModelStatus {
   return {
     id: ASR_MODEL_ID,
     kind: "asr",
-    display_name: "Qwen3-ASR 0.6B",
+    display_name: "Cohere Transcribe Nano",
     status: { state: "available", local_dir: "/path/to/model" },
     license: "apache-2.0",
   };
@@ -92,7 +92,7 @@ describe("ModelsStore", () => {
         {
           id: ASR_MODEL_ID,
           kind: "asr",
-          display_name: "Qwen3-ASR 0.6B",
+          display_name: "Cohere Transcribe Nano",
           status: { state: "missing", bytes_present: 0, bytes_total: 1000000 },
           license: "apache-2.0",
         },

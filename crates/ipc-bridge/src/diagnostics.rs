@@ -178,7 +178,7 @@ pub fn assemble_report(
 /// command thread.
 fn gpu_string(gpu_acceleration: minutist_common::GpuAcceleration) -> String {
     let probe = minutist_common::probe_primary_gpu();
-    let plan = minutist_common::resolve_gpu_plan(probe.as_ref(), gpu_acceleration, true);
+    let plan = minutist_common::resolve_gpu_plan(probe.as_ref(), gpu_acceleration);
     match probe {
         Some(p) => format!(
             "{} (mode={:?}, summariser_gpu={}, asr_gpu={})",

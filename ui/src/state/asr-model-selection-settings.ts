@@ -8,18 +8,17 @@
  *   languages, Parakeet Ultra for explicit Ultra-only languages (e.g. Russian).
  *   An explicit language covered by neither is unsupported — never a silent
  *   substitute. When the resolved engine is missing, an installed compatible
- *   legacy model (Parakeet v3, the Qwen tiers) may stand in; legacy models are
- *   never offered as new downloads and are filtered to languages they cover.
- * - `parakeet_ultra` forces Parakeet Ultra. `parakeet_tdt_v3`, `qwen_06b` and
- *   `qwen_17b` are legacy: installed-only, never downloaded, never a primary
- *   Auto route. A forced model whose bundled set excludes an explicit language
- *   is unsupported.
+ *   legacy model (Parakeet v3) may stand in; it is never offered as a new
+ *   download and only for languages it covers.
+ * - `parakeet_ultra` forces Parakeet Ultra. `parakeet_tdt_v3` is legacy:
+ *   installed-only, never downloaded, never a primary Auto route. A forced
+ *   model whose bundled set excludes an explicit language is unsupported.
  * - `cohere_nano` / `cohere_full` force one Cohere size.
  * - `routed_nano` / `routed_full` pair a Cohere size with Parakeet Ultra and
  *   VoxLingua107. An explicit language is routed without identification:
  *   Cohere when it supports the language, else Parakeet Ultra when it
  *   supports it, else unsupported. Auto-detect needs all three local. Routed
- *   never routes to Qwen.
+ *   never uses a legacy model.
  *
  * Nothing here downloads a model. Language support comes from the bundled
  * manifest (`resources/models.json`): `asr_languages` relates display names to
@@ -41,27 +40,19 @@ const isoByLanguageName: ReadonlyMap<string, string> = new Map(
   ]),
 );
 
-/** Auto's installed-only legacy fallback order, mirroring the backend. */
-const LEGACY_ASR_FALLBACK: readonly Purpose[] = [
-  "parakeet_tdt_v3",
-  "qwen_06b",
-  "qwen_17b",
-];
+/** Auto's installed-only legacy fallback, mirroring the backend. */
+const LEGACY_ASR_PURPOSE = "parakeet_tdt_v3" satisfies Purpose;
 
 /** Whether a purpose is a legacy (installed-only) transcription model. */
 export function isLegacyPurpose(purpose: Purpose): boolean {
-  return LEGACY_ASR_FALLBACK.includes(purpose);
+  return purpose === LEGACY_ASR_PURPOSE;
 }
 
-/** Whether a selection is one of the legacy installed-only models. */
+/** Whether a selection is the legacy installed-only model. */
 export function isLegacySelection(
   selection: AsrModelSelection,
-): selection is "parakeet_tdt_v3" | "qwen_06b" | "qwen_17b" {
-  return (
-    selection === "parakeet_tdt_v3" ||
-    selection === "qwen_06b" ||
-    selection === "qwen_17b"
-  );
+): selection is typeof LEGACY_ASR_PURPOSE {
+  return selection === LEGACY_ASR_PURPOSE;
 }
 
 function isAutoLanguage(language: string): boolean {
@@ -112,7 +103,7 @@ export function asrRequirement(settings: Settings | null): AsrRequirement {
   switch (selection) {
     case "auto": {
       if (isAutoLanguage(language)) {
-        return { kind: "any", purposes: ["cohere_nano", ...LEGACY_ASR_FALLBACK] };
+        return { kind: "any", purposes: ["cohere_nano", LEGACY_ASR_PURPOSE] };
       }
       const resolved = autoEnginePurpose(language);
       if (resolved === null) return { kind: "unsupported", language };
@@ -123,8 +114,6 @@ export function asrRequirement(settings: Settings | null): AsrRequirement {
     }
     case "parakeet_tdt_v3":
     case "parakeet_ultra":
-    case "qwen_06b":
-    case "qwen_17b":
     case "cohere_nano":
     case "cohere_full":
       if (
@@ -168,11 +157,11 @@ function autoEnginePurpose(language: string): Purpose | null {
   return null;
 }
 
-/** Legacy fallbacks compatible with an explicit language, mirroring Rust. */
+/** The legacy fallback if it covers an explicit language, mirroring Rust. */
 function legacyFallbackFor(language: string): Purpose[] {
-  return LEGACY_ASR_FALLBACK.filter((purpose) =>
-    asrModelSupportsLanguage(purpose, language),
-  );
+  return asrModelSupportsLanguage(LEGACY_ASR_PURPOSE, language)
+    ? [LEGACY_ASR_PURPOSE]
+    : [];
 }
 
 function routedCohereModel(
@@ -316,8 +305,6 @@ export function asrSelectionHelp(settings: Settings | null): string {
     case "parakeet_ultra":
       return `Always uses ${displayName(selection)} and never switches to another engine. Requires ${displayName(selection)} to be downloaded.`;
     case "parakeet_tdt_v3":
-    case "qwen_06b":
-    case "qwen_17b":
       return `${displayName(selection)} is a legacy model: it runs only when it is already installed on this machine, and it is never offered as a new download.`;
     case "cohere_nano":
     case "cohere_full":
@@ -367,8 +354,6 @@ export function asrSelectionCoversLanguage(
         asrModelSupportsLanguage("parakeet_ultra", language)
       );
     case "parakeet_tdt_v3":
-    case "qwen_06b":
-    case "qwen_17b":
       return true;
     default:
       return asrModelSupportsLanguage(selection, language);

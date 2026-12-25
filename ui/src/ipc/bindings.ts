@@ -1491,7 +1491,7 @@ export type AsrModelSelection = "auto" | "parakeet_tdt_v3" |
 /**
  * Parakeet Ultra — the default new Parakeet route.
  */
-"parakeet_ultra" | "qwen_06b" | "qwen_17b" | 
+"parakeet_ultra" | 
 /**
  * Forced Cohere Transcribe 2 Nano. Routing never substitutes another engine.
  */
@@ -2058,7 +2058,7 @@ export type ModelDescriptor = { name: string; quantisation: string | null; versi
 /**
  * Stable identifier for a model in the registry.
  * 
- * Examples: `"qwen3-asr-1.7b-q8_0"`, `"qwen2.5-3b-instruct-q4_k_m"`,
+ * Examples: `"cohere-transcribe-2.0-nano-q8_0"`, `"qwen2.5-3b-instruct-q4_k_m"`,
  * `"silero-vad-v4"`, `"sherpa-pyannote-segmentation-3-0"`.
  */
 export type ModelId = string
@@ -2296,7 +2296,7 @@ export type Segment = { start_ms: number; end_ms: number; text: string; speaker_
  * substantially within this segment's time span — set by the offline
  * diarization pass (#0002) when a segment overlaps more than one surviving
  * speaker turn above the share threshold AND the segment cannot be split
- * (the no-word-timestamp / Qwen path). A mixed segment that carries per-word
+ * (it has no word timestamps). A mixed segment that carries per-word
  * timestamps is instead split at the turn boundary (#0015) into
  * single-speaker segments, each with empty `shared_speakers`. Each label is
  * one that appears as a `speaker_id` elsewhere in the transcript. Empty for
@@ -2440,10 +2440,10 @@ gpu_acceleration?: GpuAcceleration;
 /**
  * ASR engine selection, independent of GPU placement.
  * 
- * `Auto` chooses Parakeet for an explicitly selected supported language,
- * otherwise the Qwen tier selected by the resolved GPU plan. The explicit
- * variants always choose that model; `GpuAcceleration` still determines
- * whether it runs on GPU or CPU. An older store defaults to `Auto`.
+ * `Auto` routes by transcription language (see
+ * [`minutist_common::asr_engine_for_selection`]). The explicit variants
+ * always choose that model; `GpuAcceleration` still determines whether it
+ * runs on GPU or CPU. An older store defaults to `Auto`.
  */
 asr_model_selection?: AsrModelSelection; 
 /**
@@ -2468,11 +2468,10 @@ asr_model_selection?: AsrModelSelection;
  */
 capture_system_audio?: boolean; 
 /**
- * ASR language hint (Qwen3-ASR). A full English language name (e.g.
- * "English", "Spanish", "Japanese") forces that language via the
- * assistant-turn prefix; the sentinel "auto" disables forcing (auto-detect,
- * the pre-feature behaviour). Defaults to "English" (fixes the spurious-
- * Chinese bug). An older store deserialises to "English" via the default fn.
+ * ASR language hint. A full English language name (e.g. "English",
+ * "Spanish", "Japanese") selects that language; the sentinel "auto" leaves
+ * it to the recogniser. Defaults to "English". An older store deserialises
+ * to "English" via the default fn.
  */
 transcription_language?: string; 
 /**

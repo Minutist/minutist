@@ -604,10 +604,10 @@ pub struct Settings {
 
     /// ASR engine selection, independent of GPU placement.
     ///
-    /// `Auto` chooses Parakeet for an explicitly selected supported language,
-    /// otherwise the Qwen tier selected by the resolved GPU plan. The explicit
-    /// variants always choose that model; `GpuAcceleration` still determines
-    /// whether it runs on GPU or CPU. An older store defaults to `Auto`.
+    /// `Auto` routes by transcription language (see
+    /// [`minutist_common::asr_engine_for_selection`]). The explicit variants
+    /// always choose that model; `GpuAcceleration` still determines whether it
+    /// runs on GPU or CPU. An older store defaults to `Auto`.
     #[serde(default = "default_asr_model_selection")]
     pub asr_model_selection: AsrModelSelection,
 
@@ -632,11 +632,10 @@ pub struct Settings {
     #[serde(default = "default_capture_system_audio")]
     pub capture_system_audio: bool,
 
-    /// ASR language hint (Qwen3-ASR). A full English language name (e.g.
-    /// "English", "Spanish", "Japanese") forces that language via the
-    /// assistant-turn prefix; the sentinel "auto" disables forcing (auto-detect,
-    /// the pre-feature behaviour). Defaults to "English" (fixes the spurious-
-    /// Chinese bug). An older store deserialises to "English" via the default fn.
+    /// ASR language hint. A full English language name (e.g. "English",
+    /// "Spanish", "Japanese") selects that language; the sentinel "auto" leaves
+    /// it to the recogniser. Defaults to "English". An older store deserialises
+    /// to "English" via the default fn.
     #[serde(default = "default_transcription_language")]
     pub transcription_language: String,
 
@@ -952,7 +951,7 @@ mod tests {
             diarization_enabled: true,
             onboarding_completed: true,
             gpu_acceleration: GpuAcceleration::On,
-            asr_model_selection: AsrModelSelection::Qwen17B,
+            asr_model_selection: AsrModelSelection::CohereFull,
             capture_system_audio: true,
             transcription_language: "Japanese".to_string(),
             notes_paper_rules: false,
@@ -1357,8 +1356,8 @@ mod tests {
             ("auto", AsrModelSelection::Auto),
             ("parakeet_tdt_v3", AsrModelSelection::ParakeetTdtV3),
             ("parakeet_ultra", AsrModelSelection::ParakeetUltra),
-            ("qwen_06b", AsrModelSelection::Qwen06B),
-            ("qwen_17b", AsrModelSelection::Qwen17B),
+            ("cohere_nano", AsrModelSelection::CohereNano),
+            ("cohere_full", AsrModelSelection::CohereFull),
         ] {
             let incoming = serde_json::json!({ "asr_model_selection": wire_value });
             let settings: Settings =
@@ -1374,11 +1373,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // 1h. on-disk ASR selection compatibility with v1.9.3 (JsonFileStore)
     // -----------------------------------------------------------------------
-
-    /// The four `asr_model_selection` values v1.9.3 knows how to parse.
-    fn v193_wire_values() -> [&'static str; 4] {
-        ["auto", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"]
-    }
 
     /// Every selection added after v1.9.3, each paired with the on-disk key
     /// that must carry it and the legacy key's always-`auto` placeholder.
@@ -1410,11 +1404,7 @@ mod tests {
             let raw: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).expect("read store"))
                     .expect("parse store JSON");
-            assert!(
-                v193_wire_values().contains(&raw["asr_model_selection"].as_str().unwrap()),
-                "on-disk asr_model_selection must be a v1.9.3 value, got {}",
-                raw["asr_model_selection"]
-            );
+            assert_eq!(raw["asr_model_selection"], "auto");
             assert_eq!(
                 raw["asr_model_choice"].as_str(),
                 Some(expected_choice),
@@ -1441,8 +1431,6 @@ mod tests {
         for (wire, selection) in [
             ("auto", AsrModelSelection::Auto),
             ("parakeet_tdt_v3", AsrModelSelection::ParakeetTdtV3),
-            ("qwen_06b", AsrModelSelection::Qwen06B),
-            ("qwen_17b", AsrModelSelection::Qwen17B),
         ] {
             let mut settings = Settings::default();
             settings.asr_model_selection = selection;
@@ -1470,14 +1458,45 @@ mod tests {
         let path = tmp.path().join("settings.store");
         std::fs::write(
             &path,
-            r#"{ "theme": "dark", "asr_model_selection": "qwen_17b" }"#,
+            r#"{ "theme": "dark", "asr_model_selection": "parakeet_tdt_v3" }"#,
         )
         .expect("write old store");
         let store = crate::store::JsonFileStore::new(path);
 
         let loaded = store.load().expect("load old store");
-        assert_eq!(loaded.asr_model_selection, AsrModelSelection::Qwen17B);
+        assert_eq!(loaded.asr_model_selection, AsrModelSelection::ParakeetTdtV3);
         assert_eq!(loaded.theme, Theme::Dark);
+    }
+
+    /// A selection naming an unavailable model loads as `Auto`, keeps the other
+    /// settings, ignores a stale stash key and saves back without one.
+    #[test]
+    fn json_store_loads_removed_asr_selections_as_auto() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("settings.store");
+        let store = crate::store::JsonFileStore::new(path.clone());
+
+        for wire in ["qwen_06b", "qwen_17b"] {
+            let old = serde_json::json!({
+                "theme": "dark",
+                "transcription_language": "Japanese",
+                "asr_model_selection": wire,
+                "asr_model_choice": "cohere_nano",
+            });
+            std::fs::write(&path, old.to_string()).expect("write old store");
+
+            let loaded = store.load().expect("load old store");
+            assert_eq!(loaded.asr_model_selection, AsrModelSelection::Auto);
+            assert_eq!(loaded.theme, Theme::Dark);
+            assert_eq!(loaded.transcription_language, "Japanese");
+
+            store.save(&loaded).expect("save settings");
+            let raw: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).expect("read store"))
+                    .expect("parse store JSON");
+            assert_eq!(raw["asr_model_selection"], "auto");
+            assert!(raw.get("asr_model_choice").is_none());
+        }
     }
 
     /// Legacy wins: a non-`auto` legacy key overrides a stale stash key.

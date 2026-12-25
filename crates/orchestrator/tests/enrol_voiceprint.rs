@@ -233,7 +233,6 @@ async fn enrol_voiceprint_skips_when_reprocess_claim_held() {
             meeting_id,
             Box::new(SlowStub),
             turns,
-            None,
             config,
             orchestrator::ReprocessMode::Explicit,
         )

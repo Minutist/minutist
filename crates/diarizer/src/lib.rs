@@ -46,7 +46,7 @@
 //!    segments to the nearest surviving cluster (issue #63) — then
 //! 6. relabels the surviving `i32` cluster ids to first-seen-order `"A"`, `"B"`,
 //!    …, returning the segments, the distinct-label count, and the cluster→letter
-//!    map (so a caller re-lettering a re-ASR'd sub-clip reuses the same scheme).
+//!    map (which lets a caller resolve a cluster id to its letter).
 //!
 //! [`SherpaDiarizer::assign_speakers`] (the `common::Diarizer` trait method) is
 //! the thin compose of the two, dropping the map for its `(Vec<Segment>, u32)`
@@ -560,24 +560,20 @@ impl SherpaDiarizer {
 ///
 /// A segment that spans two or more surviving clusters above
 /// `multi_speaker_min_share` is **mixed** ([`is_mixed_segment`]). #0015 phase 3
-/// resolves a mixed segment by its backend:
-/// - **Parakeet** (non-empty `words`) — [`split_segment_by_words`] regroups the
-///   words into one sub-segment per contiguous same-cluster run (no re-ASR, no
+/// resolves a mixed segment by whether its words are timed:
+/// - **with word timestamps** (non-empty `words`) — [`split_segment_by_words`]
+///   regroups the words into one sub-segment per contiguous same-cluster run (no
 ///   audio cut). The split grows the list, which is why the owned `Vec` is taken
 ///   in and returned out.
-/// - **Qwen** (empty `words`) — kept as one segment on its dominant cluster and
-///   flagged via `shared_speakers` (#0002); Phase 4 will re-ASR it.
+/// - **without word timestamps** (empty `words`) — kept as one segment on its
+///   dominant cluster and flagged via `shared_speakers` (#0002).
 ///
 /// The surviving cluster ids (per kept segment and per split sub-segment) are
 /// relabelled to first-seen order `"A"`, `"B"`, … across the OUTPUT segments in
 /// order — so a split's sub-segments letter in transcript order. The returned
 /// tuple is `(segments, distinct-label count, cluster→letter map)`: the count is
 /// the number of distinct labels actually assigned (segments left `None` do not
-/// count), and the map pairs each surviving cluster id with the letter baked into
-/// the output `speaker_id`s, in the SAME first-seen order. The map lets a caller
-/// re-ASR'ing a sub-clip letter the new segments into the EXISTING scheme rather
-/// than minting a fresh first-seen pass (which would rename speakers and break
-/// `MeetingMeta.speaker_names` keying).
+/// the output `speaker_id`s, in the SAME first-seen order.
 ///
 /// Pure (no FFI, no I/O) so the default test suite covers it without a model.
 ///
@@ -680,7 +676,7 @@ pub fn overlay_speakers(
     // word run; everything else is kept as one segment on its chosen cluster.
     // `out_cluster[j]` is the cluster id (pre-relabel) backing `out[j]`;
     // `mixed_kept[j]` flags an out segment that is a kept (un-split) mixed
-    // segment — the no-words/Qwen case that still needs a `shared_speakers` fill,
+    // segment — the no-words case that still needs a `shared_speakers` fill,
     // carrying its original `ranked` index for the fill below.
     let min_share = config.multi_speaker_min_share;
     let mut out: Vec<Segment> = Vec::with_capacity(segments.len());
@@ -697,7 +693,7 @@ pub fn overlay_speakers(
                 mixed_kept.push(None);
             }
         } else {
-            // Cleared here; a kept-MIXED (no-words/Qwen) segment may have this
+            // Cleared here; a kept-MIXED (no-words) segment may have this
             // re-filled by the #0002 loop below, after the relabel.
             seg.shared_speakers = Vec::new();
             out.push(seg);
@@ -726,8 +722,8 @@ pub fn overlay_speakers(
     }
 
     // #0002 `shared_speakers` fill — AFTER the relabel (it needs the label map),
-    // and ONLY for kept mixed (no-words/Qwen) segments: a split Parakeet segment
-    // is already resolved per-speaker and keeps `shared_speakers` empty. A
+    // and ONLY for kept mixed (no-words) segments: a split segment is already
+    // resolved per-speaker and keeps `shared_speakers` empty. A
     // surviving cluster other than the segment's chosen primary contributes its
     // label when its overlap reaches `multi_speaker_min_share` of the segment
     // duration — and only when the primary is itself that substantial. Restricted
@@ -953,52 +949,6 @@ fn is_mixed_segment(ranked: &[(i32, u64)], survivors: &[i32], dur_ms: u64, min_s
     qualifying >= 2
 }
 
-/// Interior speaker-change boundaries of `turns` inside one segment, as
-/// millisecond cut points strictly within `(seg.start_ms, seg.end_ms)`.
-///
-/// Considers only the `turns` that overlap `[seg.start_ms, seg.end_ms)`, ordered
-/// by start; a cut point is the start of a turn whose `cluster` differs from the
-/// immediately preceding overlapping turn's — i.e. the instant the speaker
-/// changes. Boundaries at or outside the segment edges are excluded (a change
-/// flush with `start_ms`/`end_ms` is not an INTERIOR cut), and the result is
-/// deduped + sorted ascending.
-///
-/// An **empty** `Vec` is the keep-whole signal: a continuous single-speaker
-/// segment (or one the turns don't subdivide). This is the time-domain analogue
-/// of [`split_segment_by_words`] for the Qwen (no-words) path — the orchestrator's
-/// re-ASR split slices the segment's PCM at these points. Pure (no FFI/IO).
-///
-/// The cuts are speaker-change **onsets**, not a full interior partition: a short
-/// turn nested inside a longer one yields a leading cut at the interjection's
-/// start but NO trailing cut where the primary speaker resumes (no later
-/// overlapping turn re-asserts the primary cluster), so the resumed primary speech
-/// stays in the trailing sub-clip. The split is coarser there, not mislabelled —
-/// the orchestrator re-letters each sub-clip by max-overlap.
-pub fn turn_boundaries_within(seg: &Segment, turns: &[SpeakerTurn]) -> Vec<u64> {
-    // Overlapping turns only, ordered by start (then end) so adjacency is the
-    // temporal order. Ties on start keep a stable order via the end bound.
-    let mut overlapping: Vec<&SpeakerTurn> = turns
-        .iter()
-        .filter(|t| interval_overlap_ms(seg.start_ms, seg.end_ms, t.start_ms, t.end_ms) > 0)
-        .collect();
-    overlapping.sort_by(|a, b| a.start_ms.cmp(&b.start_ms).then(a.end_ms.cmp(&b.end_ms)));
-
-    let mut cuts: Vec<u64> = Vec::new();
-    for pair in overlapping.windows(2) {
-        let (prev, next) = (pair[0], pair[1]);
-        if prev.cluster == next.cluster {
-            continue;
-        }
-        let boundary = next.start_ms;
-        // Strictly interior: a change flush with either edge is not a cut.
-        if boundary > seg.start_ms && boundary < seg.end_ms && !cuts.contains(&boundary) {
-            cuts.push(boundary);
-        }
-    }
-    cuts.sort_unstable();
-    cuts
-}
-
 /// Winning sherpa cluster for a word: the SURVIVING cluster with the greatest
 /// total overlap of the word's `[word_start_ms, word_end_ms)` against the `turns`,
 /// lower cluster id breaking a tie. `None` when no surviving cluster overlaps the
@@ -1136,9 +1086,10 @@ fn seconds_to_ms(seconds: f32) -> u64 {
 /// - both segments carry equal `asr` provenance, so a fold never drops one side's ASR attribution;
 ///
 /// Fold mechanics: `text` joins with a single space (an empty side contributes
-/// nothing, so no stray padding); `words` concatenate in order (Qwen segments
-/// carry none, so the one rule is correct for both backends); `end_ms` takes the
-/// union upper bound while `start_ms` stays the first member's; `shared_speakers`
+///   nothing, so no stray padding); `words` concatenate in order (segments
+///   without word timestamps carry none, so the one rule covers both cases);
+///   `end_ms` takes the union upper bound while `start_ms` stays the first
+///   member's; `shared_speakers`
 /// is the de-duplicated union minus the run's own label; `confidence` is the
 /// member-duration-weighted mean of the `Some` members (an all-`None` run — the
 /// only case the live backends produce — stays `None`).
@@ -1565,12 +1516,8 @@ mod tests {
         // last 600 ms (60% ≥ 30%). Segment 1 [1000,2000): cluster 1 alone — this
         // is what gives cluster 1 a label ("B") so it can appear in segment 0's
         // shared list.
-        let turns = vec![
-            turn(0.0, 1.0, 0),
-            turn(0.4, 1.0, 1),
-            turn(1.0, 2.0, 1),
-        ];
-        // Empty `words` (the Qwen path): a mixed segment is NOT split — it keeps
+        let turns = vec![turn(0.0, 1.0, 0), turn(0.4, 1.0, 1), turn(1.0, 2.0, 1)];
+        // Empty `words`: a mixed segment is NOT split — it keeps
         // its dominant label + the `shared_speakers` flag.
         let segs = vec![seg(0, 1_000), seg(1_000, 2_000)];
         let (segs, _count, _map) = overlay_speakers(&turns, segs, &flag_share(), &[], &[]);
@@ -2182,7 +2129,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_qwen_empty_words_stay_empty() {
+    fn merge_empty_words_stay_empty() {
         let mut segs = vec![
             seg_sp(0, 1_000, "one", Some("A")),
             seg_sp(1_000, 2_000, "two", Some("A")),
@@ -2238,7 +2185,7 @@ mod tests {
         let mut first = seg_sp(0, 1_000, "one", Some("A"));
         first.asr = Some(prov("cohere_nano"));
         let mut second = seg_sp(1_000, 2_000, "two", Some("A"));
-        second.asr = Some(prov("qwen"));
+        second.asr = Some(prov("parakeet"));
         let mut segs = vec![first, second];
         merge_adjacent_speakers(&mut segs, 1500);
         assert_eq!(segs.len(), 2);
@@ -2248,7 +2195,7 @@ mod tests {
         );
         assert_eq!(
             segs[1].asr.as_ref().map(|p| p.model_id.as_str()),
-            Some("qwen")
+            Some("parakeet")
         );
         assert_eq!(segs[0].speaker_id.as_deref(), Some("A"));
         assert_eq!(segs[1].speaker_id.as_deref(), Some("A"));
@@ -2570,8 +2517,8 @@ mod tests {
     }
 
     #[test]
-    fn overlay_does_not_split_a_mixed_qwen_segment() {
-        // Same mixed geometry but EMPTY words (the Qwen path): the segment is NOT
+    fn overlay_does_not_split_a_mixed_segment_without_word_timestamps() {
+        // Same mixed geometry but EMPTY words: the segment is NOT
         // split — it keeps its dominant label and the shared_speakers flag.
         let turns = vec![
             turn(0.0, 1.0, 0),
@@ -2623,76 +2570,6 @@ mod tests {
         let (_segs, count, map) = overlay_speakers(&turns, segs, &pruned(0.02, 0, None), &[], &[]);
         assert_eq!(count, 1);
         assert_eq!(map, vec![(0, "A".to_string())]);
-    }
-
-    // -----------------------------------------------------------------------
-    // turn_boundaries_within (#0015 phase 4)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn boundaries_empty_for_continuous_single_speaker() {
-        // One cluster spanning the whole segment → no interior change → keep-whole.
-        let turns = vec![turn(0.0, 3.0, 0)];
-        assert!(turn_boundaries_within(&seg(0, 3_000), &turns).is_empty());
-    }
-
-    #[test]
-    fn boundaries_empty_for_two_same_cluster_turns() {
-        // Two adjacent turns of the SAME cluster never produce a cut.
-        let turns = vec![turn(0.0, 1.5, 0), turn(1.5, 3.0, 0)];
-        assert!(turn_boundaries_within(&seg(0, 3_000), &turns).is_empty());
-    }
-
-    #[test]
-    fn boundaries_single_interior_change() {
-        // Cluster 0 then cluster 1 abut at 1500 ms, strictly inside [0,3000).
-        let turns = vec![turn(0.0, 1.5, 0), turn(1.5, 3.0, 1)];
-        assert_eq!(turn_boundaries_within(&seg(0, 3_000), &turns), vec![1_500]);
-    }
-
-    #[test]
-    fn boundaries_multiple_changes_sorted() {
-        // 0 → 1 at 1000, 1 → 2 at 2000: two interior cuts, ascending.
-        let turns = vec![turn(0.0, 1.0, 0), turn(1.0, 2.0, 1), turn(2.0, 3.0, 2)];
-        assert_eq!(
-            turn_boundaries_within(&seg(0, 3_000), &turns),
-            vec![1_000, 2_000]
-        );
-    }
-
-    #[test]
-    fn boundaries_ignore_non_overlapping_distant_turn() {
-        // The cluster-1 turn at [5000,6000) is wholly outside the segment, so the
-        // speaker change it would imply is not an interior cut.
-        let turns = vec![turn(0.0, 3.0, 0), turn(5.0, 6.0, 1)];
-        assert!(turn_boundaries_within(&seg(0, 3_000), &turns).is_empty());
-    }
-
-    #[test]
-    fn boundaries_change_flush_with_edge_is_not_interior() {
-        // The change happens exactly at the segment's start (the first overlapping
-        // turn IS cluster 1 starting at 0) — a boundary at start_ms is excluded.
-        // Cluster 0's turn [−? ,0) does not overlap, so only one transition lands
-        // strictly inside.
-        let turns = vec![turn(0.0, 1.0, 0), turn(1.0, 2.0, 1)];
-        // Segment [0,2000): change at 1000 is interior → one cut. A segment
-        // [1000,2000) would see only cluster 1 overlapping → no interior cut.
-        assert_eq!(turn_boundaries_within(&seg(0, 2_000), &turns), vec![1_000]);
-        assert!(turn_boundaries_within(&seg(1_000, 2_000), &turns).is_empty());
-    }
-
-    #[test]
-    fn boundaries_dedup_repeated_boundary() {
-        // Two turns both start at 1000 ms (an overlap artefact) with clusters that
-        // differ from each other AND from the preceding cluster-0 turn — so two
-        // adjacent differing pairs both yield boundary 1000. The dedup must collapse
-        // them to a single 1000 entry.
-        let turns = vec![
-            turn(0.0, 1.0, 0),
-            turn(1.0, 1.5, 1), // 0 → 1 boundary at 1000
-            turn(1.0, 2.0, 2), // 1 → 2 boundary also at 1000 (deduped)
-        ];
-        assert_eq!(turn_boundaries_within(&seg(0, 3_000), &turns), vec![1_000]);
     }
 
     // -----------------------------------------------------------------------

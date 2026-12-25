@@ -112,9 +112,8 @@
 //!   `audio.opus` through the same batched-VAD machinery the live path uses,
 //!   rewriting `transcript.json`. Also run as an automatic background repair
 //!   after `stop()` when the live transcript fell behind.
-//! - [`Orchestrator::rediarize`] — re-runs diarization (with the #0015
-//!   re-ASR split of mixed segments) over the existing transcript; this IS the
-//!   on-stop pass, auto-triggered.
+//! - [`Orchestrator::rediarize`] — re-runs diarization over the existing
+//!   transcript; this IS the on-stop pass, auto-triggered.
 //! - [`Orchestrator::reprocess`] — re-transcribe THEN re-diarize under one
 //!   claim, so no `Idle` window opens between the two sub-steps.
 //! - [`Orchestrator::transcribe_pcm_window`] and
@@ -135,7 +134,7 @@
 //!
 //! Test-only constructor and driver variants are consolidated behind one
 //! `#[cfg(any(test, feature = "test-source"))]` seam per production entry
-//! point (`re_transcribe_with_backend`, `rediarize_with_split_inputs`,
+//! point (`re_transcribe_with_backend`, `rediarize_with_turns`,
 //! `transcribe_pcm_window_with_backend`, `start_with_streams_and_backend`),
 //! each delegating to the same inner implementation the production path uses
 //! with a caller-supplied `AsrBackend`/turns stub in place of a resolved
@@ -1159,7 +1158,7 @@ impl Orchestrator {
     /// This is the post-claim re-transcribe COMPUTE step, factored out so it is
     /// shared, with no re-claim, by both [`Self::re_transcribe_claimed`] (which
     /// finalises the result on its own) and [`Self::reprocess_claimed`] (which
-    /// feeds the fresh transcript straight into the diarize/split step before a
+    /// feeds the fresh transcript straight into the diarize step before a
     /// single finalise). The caller owns persistence + the offline claim; this
     /// method neither writes `transcript.json` nor touches the claim.
     async fn re_transcribe_segments(
@@ -1264,11 +1263,11 @@ impl Orchestrator {
     /// the two sub-steps), so the fresh transcript can never be clobbered by a
     /// racing op.
     ///
-    /// Internal order is **re-transcribe FIRST, then diarize/split/merge over the
+    /// Internal order is **re-transcribe FIRST, then diarize/merge over the
     /// fresh transcript, then finalise ONCE** (with `finalise_diarization`
     /// semantics). Diarize-first would be a guaranteed lost-update: the
     /// re-transcribe finalise's `write_transcript` would clobber the just-written
-    /// split.
+    /// speaker labels.
     ///
     /// **Clears `speaker_names` on every call.** The merged op always diarizes, so
     /// `finalise_diarization` clears `MeetingMeta.speaker_names` (a re-diarize can
@@ -1292,8 +1291,7 @@ impl Orchestrator {
     ///   op holds the claim.
     /// - `AppError::ModelLoad` / `AppError::Inference` if the ASR or diarize model
     ///   is unavailable or fails (the re-transcribe model is required, as in
-    ///   [`Self::re_transcribe`]; the re-ASR split backend degrades to keep-whole
-    ///   when absent, as in [`Self::rediarize`]).
+    ///   [`Self::re_transcribe`]).
     pub async fn reprocess(
         &self,
         index: &MeetingIndex,
@@ -1619,7 +1617,7 @@ impl Orchestrator {
 
         // Timeout budget under the single claim: each sub-step keeps its own
         // `retranscribe_timeout(duration_ms)` watchdog (the ASR run inside
-        // `re_transcribe_segments`, and the diarize+split run inside
+        // `re_transcribe_segments`, and the diarize run inside
         // `rediarize_inner` — already on `retranscribe_timeout` from WU2). They
         // run SERIALLY, so the budgets compose additively (≈2× the per-step ASR
         // budget) and neither blocking pass is cut off mid-run; no single
@@ -1681,10 +1679,10 @@ impl Orchestrator {
             context: format!("reprocess transcript write join failed: {e}"),
         })??;
 
-        // (c) Diarize/split/merge over the chosen transcript, then finalise ONCE
+        // (c) Diarize/merge over the chosen transcript, then finalise ONCE
         // (write transcript + speaker_count + diarizer + speaker_names.clear()).
-        // Build the production diarizer + best-effort re-ASR split backend off the
-        // async worker threads, exactly as `rediarize_claimed` does.
+        // Build the production diarizer off the async worker threads, exactly as
+        // `rediarize_claimed` does.
         let registry = Arc::clone(&self.model_registry);
         let diarizer =
             tokio::task::spawn_blocking(move || -> AppResult<diarizer::SherpaDiarizer> {
@@ -1700,7 +1698,6 @@ impl Orchestrator {
             .map_err(|e| AppError::Internal {
                 context: format!("reprocess diarizer-build join failed: {e}"),
             })??;
-        let backend = self.build_split_backend().await;
 
         // The reprocess path does not pre-load the gallery; the prune-veto requires
         // the store which is held by ipc-bridge. Pass Vec::new() here — the veto
@@ -1709,7 +1706,7 @@ impl Orchestrator {
         self.rediarize_inner_with_snapshot_and_gallery(
             index,
             meeting_id,
-            DiarizationJob::Production { diarizer, backend },
+            DiarizationJob::Production { diarizer },
             pre_snapshot,
             Vec::new(),
         )
@@ -2260,10 +2257,8 @@ impl Orchestrator {
     /// decodes the meeting's `audio.opus` (pause-INCLUDING 16 kHz mono PCM via
     /// `persistence::reader::read_audio_pcm`), reads `transcript.json`
     /// (`persistence::read_transcript`), runs the bundled `SherpaDiarizer`'s
-    /// `compute_turns` over the audio, overlays first-seen speaker labels, and
-    /// (#0015 phase 4) re-ASRs each kept mixed Qwen segment into single-speaker
-    /// sub-clips via the best-effort routed Qwen backend. The result is the
-    /// speaker-labelled, possibly split segment list plus the distinct speaker
+    /// `compute_turns` over the audio, and overlays first-seen speaker labels.
+    /// The result is the speaker-labelled segment list plus the distinct speaker
     /// count; the refreshed transcript replaces `transcript.json`
     /// (`persistence::write_transcript`), `metadata.json` is updated
     /// (`notes_crdt::write_metadata`, setting `speaker_count` + the `diarizer`
@@ -2271,11 +2266,9 @@ impl Orchestrator {
     /// is refreshed (`upsert`), and `AppEvent::DiarizationComplete` is emitted on
     /// the shared bus.
     ///
-    /// The diarizer + re-ASR backend are built lazily off the async worker
-    /// threads (resolving model directories via `model-registry`), mirroring the
-    /// re-transcribe lazy transcribe.cpp pattern so the heavy model loads do not
-    /// stall the runtime. An absent re-ASR model degrades the split to
-    /// keep-whole-and-flag (no regression).
+    /// The diarizer is built off the async worker threads (resolving model
+    /// directories via `model-registry`) so the heavy model load does not stall
+    /// the runtime.
     ///
     /// # Errors
     ///
@@ -2317,8 +2310,7 @@ impl Orchestrator {
     ) -> AppResult<()> {
         // Build the production diarizer off the async worker threads (the model
         // load is heavy). It is handed to the shared inner path inside a
-        // `DiarizationJob::Production`, alongside the best-effort routed Qwen
-        // re-ASR backend used to split kept mixed Qwen segments (#0015 phase 4).
+        // `DiarizationJob::Production`.
         let registry = Arc::clone(&self.model_registry);
         let diarizer =
             tokio::task::spawn_blocking(move || -> AppResult<diarizer::SherpaDiarizer> {
@@ -2335,14 +2327,6 @@ impl Orchestrator {
                 context: format!("rediarize diarizer-build join failed: {e}"),
             })??;
 
-        // Build the routed Qwen re-ASR backend best-effort (honours `gpu_plan` +
-        // the same engine routing + language hint as `re_transcribe`). An absent
-        // model yields `None` → the split degrades to keep-whole-and-flag (no
-        // regression vs. the pre-split behaviour). The VRAM cost is bounded: the
-        // backend is dropped at the end of the split loop (Qwen GGUF co-resident
-        // with the sherpa diarizer models).
-        let backend = self.build_split_backend().await;
-
         // Pre-load the voiceprint gallery for the §2.5 prune-veto pass. The gallery
         // is a plain Vec so it can be moved into the spawn_blocking closure.
         let gallery = load_voiceprint_gallery(voiceprint_store, meeting_id).await;
@@ -2350,54 +2334,10 @@ impl Orchestrator {
         self.rediarize_inner_with_gallery(
             index,
             meeting_id,
-            DiarizationJob::Production { diarizer, backend },
+            DiarizationJob::Production { diarizer },
             gallery,
         )
         .await
-    }
-
-    /// Build the routed re-ASR backend for the #0015-phase-4 split, best-effort.
-    ///
-    /// Resolves the same GPU plan + ASR engine + language hint as the live and
-    /// re-transcribe paths (so a split re-ASRs with the same tier the meeting was
-    /// transcribed with) and builds the backend off the async worker threads.
-    /// Returns `None` on ANY failure (model absent, build error, join failure) so
-    /// a split simply degrades to keep-whole — a missing re-ASR model must never
-    /// fail the whole diarization pass.
-    async fn build_split_backend(&self) -> Option<Box<dyn AsrBackend + Send>> {
-        let asr_config = self.asr_config();
-        let registry = Arc::clone(&self.model_registry);
-
-        let built = tokio::task::spawn_blocking(move || -> Option<Box<dyn AsrBackend + Send>> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            match rt.block_on(runner::build_asr_backend_for_retranscribe(
-                &registry, asr_config,
-            )) {
-                Ok(opt) => opt,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "orchestrator",
-                        "split re-ASR backend build failed ({e}); keeping mixed Qwen segments whole"
-                    );
-                    None
-                }
-            }
-        })
-        .await;
-
-        match built {
-            Ok(opt) => opt,
-            Err(join_err) => {
-                tracing::warn!(
-                    target: "orchestrator",
-                    "split re-ASR backend build join failed ({join_err}); keeping mixed Qwen segments whole"
-                );
-                None
-            }
-        }
     }
 
     /// Build a `VoiceprintExtractor` for the §2.5 prune-veto pass, best-effort.
@@ -2480,18 +2420,14 @@ impl Orchestrator {
     /// Shared diarization-and-persist core for the user-triggered re-diarize.
     ///
     /// Driven by the production [`Self::rediarize`] (a
-    /// `DiarizationJob::Production` with the bundled `SherpaDiarizer` + Qwen
-    /// backend) and the test-only `rediarize_with_split_inputs` (a
-    /// `DiarizationJob::Stub` with caller-supplied turns + backend). On a
-    /// `spawn_blocking` thread it decodes the meeting's
-    /// pause-INCLUDING PCM (`persistence::read_audio_pcm`), reads
+    /// `DiarizationJob::Production` with the bundled `SherpaDiarizer`) and the
+    /// test-only `rediarize_with_turns` (a `DiarizationJob::Stub` with
+    /// caller-supplied turns). On a `spawn_blocking` thread it decodes the
+    /// meeting's pause-INCLUDING PCM (`persistence::read_audio_pcm`), reads
     /// `transcript.json` (`persistence::read_transcript`), and resolves the
-    /// turns + re-ASR backend from `job` (production `SherpaDiarizer` +
-    /// best-effort Qwen backend, or stub-supplied turns + backend) to drive the
-    /// [`diarize_split_merge`] core — which overlays speaker labels, splits each
-    /// kept mixed Qwen segment into single-speaker sub-clips by re-ASR (#0015
-    /// phase 4), and returns the (possibly longer) segment list plus the distinct
-    /// speaker count. It then calls
+    /// turns from `job` to drive the `overlay_and_merge` core, which overlays
+    /// speaker labels and returns the segment list plus the distinct speaker
+    /// count. It then calls
     /// [`Self::finalise_diarization`] to rewrite `transcript.json` + update
     /// `metadata.json`, and finally refreshes the supplied index row's
     /// `speaker_count` (`upsert`).
@@ -2602,10 +2538,8 @@ impl Orchestrator {
         .map_err(|e| AppError::Internal {
             context: format!("diarize metadata read join failed: {e}"),
         })??;
-        // #0015 phase 4: the pass now budgets for the sherpa compute AND the N
-        // `transcribe_chunk` re-ASR passes of the split, so a split-heavy meeting
-        // is not cut off mid-split. Sized like `retranscribe_timeout` (ASR is the
-        // slow part once the split runs) rather than the diarize-only budget.
+        // Sized like `retranscribe_timeout`: deliberately generous, so a long
+        // recording is not cut off mid-pass.
         let budget = retranscribe_timeout(recording_duration_for_budget(duration_ms));
 
         // Live-test UX T4(c): the sherpa diarization compute is one opaque FFI
@@ -2634,7 +2568,7 @@ impl Orchestrator {
                 None
             };
 
-        // Bound the (uninterruptible) sherpa `compute` + re-ASR split: a
+        // Bound the (uninterruptible) sherpa `compute`: a
         // pathologically slow or hung pass on a long recording must not block
         // forever (the original on-stop hang). On timeout we return BEFORE
         // `finalise_diarization`, so nothing is written — the meeting is left
@@ -2649,7 +2583,6 @@ impl Orchestrator {
                 job,
                 prune_veto_extractor,
                 gallery,
-                self.event_tx.clone(),
                 meeting_id,
             ),
         )
@@ -3578,7 +3511,7 @@ fn transcribe_pcm_window_blocking(
     backend.transcribe_chunk(&chunk)
 }
 
-/// Length-relative timeout budget for a diarize-only pass (no re-ASR split).
+/// Length-relative timeout budget for a diarize-only pass.
 ///
 /// The offline sherpa `compute` is a single uninterruptible FFI call with no
 /// progress callback, so a true per-progress watchdog isn't available at that
@@ -3587,11 +3520,9 @@ fn transcribe_pcm_window_blocking(
 /// a sane minimum) and capped at `CAP_SECS`. A normal diarization runs well
 /// under real-time, so this only fires on a pathologically slow or wedged pass.
 ///
-/// The production re-diarize pass now also re-ASRs split sub-clips (#0015 phase
-/// 4), so it budgets with [`retranscribe_timeout`] (ASR is the slow part) rather
-/// than this diarize-only curve. This curve is retained as the documented
-/// diarize-compute baseline its `timeout_helpers_clamp_to_documented_bounds`
-/// test guards.
+/// The production re-diarize pass budgets with the more generous
+/// [`retranscribe_timeout`]; this curve is the documented diarize-compute
+/// baseline its `timeout_helpers_clamp_to_documented_bounds` test guards.
 #[cfg_attr(not(test), allow(dead_code))]
 fn diarize_timeout(recording_duration_ms: u64) -> Duration {
     const FLOOR_SECS: u64 = 120; // 2 min
@@ -4131,44 +4062,32 @@ impl Orchestrator {
         })?
     }
 
-    /// Offline re-diarize driven by caller-supplied turns + re-ASR backend,
-    /// mirroring [`Self::re_transcribe_with_backend`] for the diarization path.
+    /// Offline re-diarize driven by caller-supplied turns, mirroring
+    /// [`Self::re_transcribe_with_backend`] for the diarization path.
     ///
-    /// This is the stub-injectable seam for the re-diarize + #0015-phase-4 split
-    /// pipeline: it drives the **same** [`Self::rediarize_inner`] →
-    /// [`diarize_split_merge`] core the production [`Self::rediarize`] uses
-    /// (decode PCM + transcript → `overlay_speakers` → merge → re-ASR split →
-    /// re-merge → `transcript.json` rewrite + `metadata.json` `{ speaker_count,
-    /// diarizer }` update → index `upsert` → `AppEvent::DiarizationComplete`), but
-    /// with caller-supplied `turns` + `config` instead of a real
-    /// `SherpaDiarizer::compute_turns`, and a caller-supplied `backend`
-    /// (`Some(stub)` to exercise the split, `None` to assert keep-whole). This
-    /// lets the DEFAULT test suite cover the whole split with NO sherpa model and
-    /// NO Qwen GGUF.
+    /// This is the stub-injectable seam for the re-diarize pipeline: it drives the
+    /// **same** [`Self::rediarize_inner`] → `overlay_and_merge` core the
+    /// production [`Self::rediarize`] uses (decode PCM + transcript →
+    /// `overlay_speakers` → merge → `transcript.json` rewrite + `metadata.json`
+    /// `{ speaker_count, diarizer }` update → index `upsert` →
+    /// `AppEvent::DiarizationComplete`), but with caller-supplied `turns` +
+    /// `config` instead of a real `SherpaDiarizer::compute_turns`. This lets the
+    /// DEFAULT test suite cover the pass with no sherpa model.
     ///
     /// Honours the same `Idle`-only invariant as the production path.
     ///
     /// Available only under the `test-source` feature.
-    pub async fn rediarize_with_split_inputs(
+    pub async fn rediarize_with_turns(
         &self,
         index: &MeetingIndex,
         meeting_id: MeetingId,
         turns: Vec<SpeakerTurn>,
-        backend: Option<Box<dyn minutist_common::AsrBackend + Send>>,
         config: diarizer::DiarizerConfig,
     ) -> AppResult<()> {
         // Same atomic claim/release as the production path (TIMELINE-DRIFT #5).
         self.claim_offline(meeting_id).await?;
         let result = self
-            .rediarize_inner(
-                index,
-                meeting_id,
-                DiarizationJob::Stub {
-                    turns,
-                    backend,
-                    config,
-                },
-            )
+            .rediarize_inner(index, meeting_id, DiarizationJob::Stub { turns, config })
             .await;
         self.release_offline().await;
         result
@@ -4178,12 +4097,12 @@ impl Orchestrator {
     ///
     /// The stub-injectable seam for [`Self::reprocess`]: it takes ONE
     /// `claim_offline`/`release_offline` and drives the SAME re-transcribe →
-    /// diarize/split/merge → finalise-once composition [`Self::reprocess_claimed`]
+    /// diarize/merge → finalise-once composition [`Self::reprocess_claimed`]
     /// uses, but with stub inputs instead of real models:
     /// - `asr_backend` re-transcribes (via `runner::re_transcribe_buffer`, real
     ///   VAD + accumulator) → the FRESH segment list, which is persisted so the
     ///   diarize step reads it;
-    /// - `turns` + `split_backend` + `config` drive the diarize/split via the
+    /// - `turns` + `config` drive the diarize/merge via the
     ///   `DiarizationJob::Stub` path, finalising ONCE
     ///   ([`Self::finalise_diarization`] — transcript + `speaker_count` + diarizer
     ///   + `speaker_names` clear) and refreshing the index row.
@@ -4197,7 +4116,7 @@ impl Orchestrator {
     /// No `Idle` window opens between the two sub-steps (a concurrent op is
     /// rejected until the single release), exactly as production. This is the seam
     /// the order + one-claim + names-cleared + loss-guard tests use — no real ASR
-    /// model, no sherpa model, no Qwen GGUF.
+    /// model, no sherpa model.
     ///
     /// Available only under the `test-source` feature.
     pub async fn reprocess_with_inputs(
@@ -4206,22 +4125,13 @@ impl Orchestrator {
         meeting_id: MeetingId,
         asr_backend: Box<dyn minutist_common::AsrBackend + Send>,
         turns: Vec<SpeakerTurn>,
-        split_backend: Option<Box<dyn minutist_common::AsrBackend + Send>>,
         config: diarizer::DiarizerConfig,
         mode: ReprocessMode,
     ) -> AppResult<ReprocessOutcome> {
         // ONE claim for the whole serial pass, exactly as production `reprocess`.
         self.claim_offline(meeting_id).await?;
         let result = self
-            .reprocess_with_inputs_claimed(
-                index,
-                meeting_id,
-                asr_backend,
-                turns,
-                split_backend,
-                config,
-                mode,
-            )
+            .reprocess_with_inputs_claimed(index, meeting_id, asr_backend, turns, config, mode)
             .await;
         self.release_offline().await;
         result
@@ -4236,7 +4146,6 @@ impl Orchestrator {
         meeting_id: MeetingId,
         asr_backend: Box<dyn minutist_common::AsrBackend + Send>,
         turns: Vec<SpeakerTurn>,
-        split_backend: Option<Box<dyn minutist_common::AsrBackend + Send>>,
         config: diarizer::DiarizerConfig,
         mode: ReprocessMode,
     ) -> AppResult<ReprocessOutcome> {
@@ -4301,16 +4210,12 @@ impl Orchestrator {
             context: format!("reprocess_with_inputs transcript write join failed: {e}"),
         })??;
 
-        // (c) Diarize/split/merge over the chosen transcript, finalise ONCE.
+        // (c) Diarize/merge over the chosen transcript, finalise ONCE.
         // Stub path (test-only): no gallery for the veto pass.
         self.rediarize_inner_with_snapshot_and_gallery(
             index,
             meeting_id,
-            DiarizationJob::Stub {
-                turns,
-                backend: split_backend,
-                config,
-            },
+            DiarizationJob::Stub { turns, config },
             pre_snapshot,
             Vec::new(),
         )
@@ -4426,9 +4331,11 @@ mod asr_model_stamp_tests {
 
     #[test]
     fn mixed_models_are_omitted() {
-        let qwen = model_for_purpose(ModelPurpose::Qwen06b).id.0.clone();
+        let cohere = model_for_purpose(ModelPurpose::CohereNano).id.0.clone();
         let parakeet = model_for_purpose(ModelPurpose::ParakeetUltra).id.0.clone();
-        assert!(transcript_asr_model(&[segment(Some(&qwen)), segment(Some(&parakeet))]).is_none());
+        assert!(
+            transcript_asr_model(&[segment(Some(&cohere)), segment(Some(&parakeet))]).is_none()
+        );
     }
 
     #[test]

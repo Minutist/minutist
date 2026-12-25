@@ -21,10 +21,8 @@
 //! Defaults ([`VadConfig::default`]): threshold 0.5, onset 3 frames (90 ms),
 //! hangover 24 frames (720 ms), prefill 5 frames (150 ms pre-roll). A segment
 //! is force-split past `max_segment_ms` (default 10 s), continuing the
-//! speech seamlessly in a fresh segment — this bounds the audio handed
-//! downstream, since Qwen3-ASR's mtmd path hallucinates and loops on
-//! over-long input, and keeps live transcription flowing during a long
-//! monologue.
+//! speech seamlessly in a fresh segment — this bounds the audio passed to ASR
+//! per call, and keeps live transcription flowing during a long monologue.
 //!
 //! # Timeline discontinuities and `reset`
 //!
@@ -162,8 +160,7 @@ pub struct VadConfig {
     pub prefill_frames: usize,
     /// Maximum duration (ms) of a single speech segment before it is
     /// force-split, continuing the speech seamlessly in a fresh segment.
-    /// Bounds the audio handed to the ASR: Qwen3-ASR mtmd hallucinates and
-    /// loops on over-long input, and a cap also keeps live transcription
+    /// Bounds the audio passed to ASR per call, and keeps live transcription
     /// flowing during a long monologue. Default: 10_000 (= 10 s).
     pub max_segment_ms: u64,
 }
@@ -643,15 +640,14 @@ impl VadChunker {
                     seg.last_voice_end_ms = frame_end_ms;
                 }
 
-                // Force-split an over-long segment so the ASR never sees more
-                // than `max_segment_ms` of audio (Qwen3-ASR mtmd hallucinates
-                // and loops on long input). The speech continues seamlessly in
-                // a fresh segment abutting the one just emitted — no gap, and no
-                // pre-roll (it is contiguous with the prior chunk).
-                let over_cap = self
-                    .current_segment
-                    .as_ref()
-                    .is_some_and(|s| frame_end_ms.saturating_sub(s.start_ms) >= self.max_segment_ms);
+                // Force-split an over-long segment so the ASR never receives
+                // more than `max_segment_ms` of audio per call. The speech
+                // continues seamlessly in a fresh segment abutting the one just
+                // emitted — no gap, and no pre-roll (it is contiguous with the
+                // prior chunk).
+                let over_cap = self.current_segment.as_ref().is_some_and(|s| {
+                    frame_end_ms.saturating_sub(s.start_ms) >= self.max_segment_ms
+                });
                 if over_cap {
                     if let Some(seg) = self.current_segment.take() {
                         tracing::debug!(
@@ -874,8 +870,7 @@ mod tests {
     // -----------------------------------------------------------------------
     // The fixture is ~5.8 s of continuous speech with no internal 720 ms
     // silence → by default it is ONE segment. With a 2 s cap it must split into
-    // several bounded segments. This is the fix for Qwen3-ASR mtmd hallucinating
-    // and looping when handed an over-long (e.g. 26 s) chunk.
+    // several bounded segments, each within the audio limit per ASR call.
     #[test]
     fn test_force_split_caps_segment_duration() {
         let speech = load_fixture_wav();

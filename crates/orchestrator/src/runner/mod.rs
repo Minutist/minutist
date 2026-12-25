@@ -102,11 +102,7 @@ pub(crate) use word_allocation::*;
 // segment back until the speech genuinely ends, bounded by `MAX_FLUSH_SECS` so
 // an unbroken monologue cannot grow the batch without limit.
 const FLUSH_MIN_SECS: f32 = 3.0;
-// Ceiling on a deferred batch. Qwen3-ASR mtmd was once observed to loop on
-// over-long input at ~26 s, which is why this bound used to be ~13 s; measured
-// on the 890M under Vulkan it transcribes 60 s in one call with no repetition
-// and a constant word rate, so the ceiling is set for live-transcript latency
-// rather than for the model.
+// Ceiling on a deferred batch, set for live-transcript latency.
 //
 // Replayed over the evaluation corpus, the choice is between two values (VAD
 // segments are ~10 s, so the curve steps): 20 s leaves 34.5% of force-split
@@ -298,9 +294,8 @@ type DrainedFlush = (Vec<f32>, Vec<(u64, u64)>, Vec<Option<String>>);
 /// recording-clock timeline by zero-padding inter-segment gaps (capped at
 /// `MAX_GAP_MS` to bound encoder budget on very long silences).
 ///
-/// **NEVER compact** (remove silences between segments) — Qwen3-ASR uses
-/// internal silences as sentence-boundary anchors; compaction causes
-/// greedy-decode loops.
+/// **NEVER compact** (remove silences between segments): the buffer keeps the
+/// recording-clock timeline that segment and word times are mapped against.
 pub(crate) struct Accumulator {
     pub(crate) samples: Vec<f32>,
     /// Recording-clock ms of the first sample in `samples`.
@@ -434,7 +429,7 @@ pub(crate) struct RunnerHandle {
 /// `event_tx`       — the orchestrator's broadcast sender for `AppEvent`.
 /// `model_registry` — used to locate the ASR model on first flush.
 /// `meeting_id`     — used when emitting `TranscriptSegment` events.
-/// `asr_config`     — start-resolved engine, backend placement, Qwen ISO hint,
+/// `asr_config`     — start-resolved engine, backend placement, language hint,
 ///                    and Auto-only availability fallback policy.
 /// `online_diarizer` — optional live diarizer (Phase B). When `Some`, the drain
 ///                    loop labels each VAD segment at SegmentEnd; when `None`
@@ -531,7 +526,7 @@ fn spawn_runner_inner(
 /// Spawn the drain runner with a pre-built ASR backend (test-only path).
 ///
 /// The resolved production configuration is unreachable when a prebuilt backend
-/// is supplied, so the helper passes the harmless Auto/Qwen default.
+/// is supplied, so the helper passes the harmless Auto default.
 #[cfg(any(test, feature = "test-source"))]
 pub(crate) fn spawn_runner_with_backend(
     streams: AudioStreams,
@@ -550,7 +545,6 @@ pub(crate) fn spawn_runner_with_backend(
         GpuPlan {
             summariser_gpu: false,
             asr_gpu: false,
-            effective_prefer_large: false,
         },
     );
     spawn_runner_inner(

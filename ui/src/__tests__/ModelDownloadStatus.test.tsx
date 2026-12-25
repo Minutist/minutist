@@ -257,8 +257,8 @@ describe("ModelDownloadStatus", () => {
   });
 
   it("explains instead of offering a download for a missing legacy model", () => {
-    // v3 and the Qwen sizes are installed-only: the UI explains them instead of
-    // offering a download that the catalogue would never serve.
+    // v3 is installed-only: the UI explains it instead of offering a download
+    // that the catalogue would never serve.
     act(() => {
       useModelsStore.setState({
         models: [],
@@ -267,7 +267,7 @@ describe("ModelDownloadStatus", () => {
       });
     });
 
-    render(<ModelDownloadStatus settings={settingsFor("qwen_17b", "Arabic")} />);
+    render(<ModelDownloadStatus settings={settingsFor("parakeet_tdt_v3", "English")} />);
 
     expect(screen.getByRole("alert")).toHaveTextContent("legacy model");
     expect(screen.getByRole("alert")).toHaveTextContent("never offered as downloads");

@@ -1,10 +1,10 @@
-//! `asr-transcribe-cpp`: Parakeet TDT v3 (legacy), Parakeet Ultra and
-//! Qwen3-ASR via [`transcribe_cpp`], implementing [`minutist_common::AsrBackend`].
+//! `asr-transcribe-cpp`: Parakeet TDT v3 (legacy), Parakeet Ultra and Cohere
+//! Transcribe via [`transcribe_cpp`], implementing
+//! [`minutist_common::AsrBackend`].
 //!
 //! Parakeet Ultra is the routed language partner for Cohere Transcribe 2
-//! (see [`SpeechBackend`]). Parakeet TDT v3 and the Qwen3-ASR sizes are
-//! legacy routes — installed models only, explicit or offline; nothing here
-//! triggers a new download.
+//! (see [`SpeechBackend`]). Parakeet TDT v3 is a legacy route: installed
+//! models only, explicit or offline; nothing here triggers a new download.
 //!
 //! # Session lifetime
 //!
@@ -163,11 +163,9 @@ fn map_run_error(backend: &str, err: transcribe_cpp::Error) -> AppError {
 /// catches that shape; the per-segment check below still catches a runaway
 /// concentrated in one long segment of a multi-segment transcript.
 ///
-/// `transcribe_cpp` always returns at least one segment spanning the whole
-/// input when any text was decoded (verified directly for both families: a
-/// timestamp-less Qwen run still returns one segment covering the full chunk;
-/// a `Word`-timestamped Parakeet run returns one segment with its words
-/// attached); no separate empty-segments fallback is needed.
+/// `transcribe_cpp` returns at least one segment spanning the whole input when
+/// any text was decoded, including when it has no timing to give, so no
+/// separate empty-segments fallback is needed.
 fn map_transcript(
     engine: &str,
     chunk: &AudioChunk,
@@ -185,9 +183,9 @@ fn map_transcript(
     };
     // `ms.max(0)` also maps an absent/untimed row (the crate documents `0` as
     // "no timing provided" for speaker segments) to `chunk.start_ms`, making
-    // it indistinguishable from a real zero-offset timestamp. Parakeet always
-    // times its words when `TimestampKind::Word` is requested (this crate's
-    // only caller of this path), so that ambiguity does not arise in practice.
+    // it indistinguishable from a real zero-offset timestamp. Word rows are
+    // filtered for this below, so a timed engine that returns no word times
+    // yields empty `words`.
     let abs = |ms: i64| chunk.start_ms.saturating_add(ms.max(0) as u64);
 
     if is_degenerate_repetition(transcript.text.trim()) {
@@ -462,9 +460,8 @@ pub struct ParakeetConfig {
     pub model_path: PathBuf,
     /// Which compute backend to request. Per Q3 (see
     /// `ROADMAP_asr-transcribe-cpp-migration.md`), the caller passes
-    /// [`Backend::Auto`] whenever a GPU probe found one, unconditionally and
-    /// independent of the Qwen GPU-tier budget: Parakeet's footprint is too
-    /// small to need the tiered gating built for the larger Qwen models.
+    /// [`Backend::Auto`] whenever a GPU probe found one, unconditionally:
+    /// Parakeet's footprint is too small to need GPU memory budgeting.
     pub backend: Backend,
     /// CPU threads for ops that run on CPU; 0 = library default.
     pub n_threads: i32,
@@ -567,95 +564,6 @@ impl AsrBackend for ParakeetBackend {
             &options,
             &self.provenance,
             true,
-        )
-    }
-}
-
-/// Construction inputs for [`QwenBackend`].
-#[derive(Debug, Clone)]
-pub struct QwenConfig {
-    /// Path to the transcribe.cpp-compatible Qwen3-ASR GGUF.
-    pub model_path: PathBuf,
-    /// Manifest id, used in model-load errors and runtime telemetry.
-    pub model_id: String,
-    /// Which compute backend to request.
-    pub backend: Backend,
-    /// CPU threads for operations that stay on CPU; 0 = library default.
-    pub n_threads: i32,
-    /// Source language name or code; empty / "auto" keeps language detection.
-    pub language: Option<String>,
-}
-
-impl QwenConfig {
-    pub fn new(model_path: impl Into<PathBuf>, model_id: impl Into<String>) -> Self {
-        Self {
-            model_path: model_path.into(),
-            model_id: model_id.into(),
-            backend: Backend::Auto,
-            n_threads: 0,
-            language: None,
-        }
-    }
-}
-
-/// Qwen3-ASR backend for the broad-language ASR tiers. It loads one model and
-/// holds one `transcribe_cpp` session for its lifetime.
-pub struct QwenBackend {
-    session: Session,
-    run_options: RunOptions,
-    provenance: AsrProvenance,
-    detect_language: bool,
-}
-
-impl QwenBackend {
-    pub fn new(config: QwenConfig) -> AppResult<Self> {
-        let session = load_session(
-            "Qwen ASR model loaded",
-            &config.model_path,
-            &config.model_id,
-            config.backend,
-            config.n_threads,
-        )?;
-
-        let run_options = RunOptions {
-            language: config
-                .language
-                .as_deref()
-                .and_then(minutist_common::asr_language_code)
-                .map(str::to_owned),
-            timestamps: TimestampKind::None,
-            ..Default::default()
-        };
-        let provenance = AsrProvenance {
-            model_id: config.model_id,
-            user_language: user_choice(config.language.as_deref()),
-            routing_language: None,
-            requested_language: run_options.language.clone(),
-            detected_language: None,
-        };
-        let detect_language = run_options.language.is_none();
-        Ok(Self {
-            session,
-            run_options,
-            provenance,
-            detect_language,
-        })
-    }
-}
-
-impl AsrBackend for QwenBackend {
-    fn transcribe_chunk(&mut self, chunk: &AudioChunk) -> AppResult<Vec<Segment>> {
-        if chunk.samples.is_empty() {
-            return Ok(vec![]);
-        }
-
-        run_chunk(
-            &self.provenance.model_id,
-            &mut self.session,
-            chunk,
-            &self.run_options,
-            &self.provenance,
-            self.detect_language,
         )
     }
 }
@@ -1079,7 +987,6 @@ mod tests {
     // To run:
     //   MINUTIST_TC_PARAKEET_PATH=/path/to/parakeet-tdt-0.6b-v3-Q8_0.gguf \
     //   MINUTIST_TC_ULTRA_PATH=/path/to/parakeet-ultra-Q8_0.gguf \
-    //   MINUTIST_TC_QWEN_PATH=/path/to/Qwen3-ASR-0.6B-Q8_0.gguf \
     //   cargo test -p asr-transcribe-cpp -- --include-ignored
     // -------------------------------------------------------------------
 
@@ -1171,15 +1078,6 @@ mod tests {
             ParakeetBackend::new(ParakeetConfig::new(model_path))
                 .expect("parakeet model load must succeed with a valid path"),
         )
-    }
-
-    fn gated_qwen() -> Option<QwenBackend> {
-        let model_path = std::env::var("MINUTIST_TC_QWEN_PATH").ok()?;
-        Some({
-            let mut config = QwenConfig::new(model_path, "qwen-fixture");
-            config.language = Some("English".into());
-            QwenBackend::new(config).expect("Qwen model must load from MINUTIST_TC_QWEN_PATH")
-        })
     }
 
     fn gated_parakeet_ultra() -> Option<ParakeetBackend> {
@@ -1339,39 +1237,6 @@ mod tests {
         assert!(
             dup8_score < 0.05,
             "dup8 {dup8_score:.3} on a clean single-sentence clip indicates a decode regression"
-        );
-    }
-
-    /// (gated) the transcribe.cpp Qwen conversion transcribes the standard
-    /// fixture without word timestamps or a decode repetition runaway.
-    #[test]
-    #[ignore = "requires MINUTIST_TC_QWEN_PATH"]
-    fn qwen_transcribes_librispeech_0() {
-        let mut backend = match gated_qwen() {
-            Some(backend) => backend,
-            None => return,
-        };
-        let segments = backend
-            .transcribe_chunk(&load_librispeech_0())
-            .expect("Qwen transcription must succeed");
-        assert!(!segments.is_empty(), "Qwen must emit a transcript");
-        assert!(
-            segments.iter().all(|segment| segment.words.is_empty()),
-            "Qwen does not emit word timestamps"
-        );
-
-        let text = segments
-            .iter()
-            .map(|segment| segment.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            word_error_rate(LIBRISPEECH_0_REFERENCE, &text) <= 0.15,
-            "Qwen WER exceeds 15%: {text:?}"
-        );
-        assert!(
-            dup8(&text) < 0.05,
-            "Qwen repetition score is too high: {text:?}"
         );
     }
 }

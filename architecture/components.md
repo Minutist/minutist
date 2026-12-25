@@ -224,8 +224,6 @@ single-file GGUF:
 - **Cohere Transcribe 2 Nano** (default) and **Full** (optional): 14 languages
   (`en`, `fr`, `de`, `it`, `es`, `pt`, `el`, `nl`, `pl`, `zh`, `ja`, `ko`,
   `vi`, `ar`). Verbatim output with native word timing.
-- **Qwen3-ASR 0.6B and 1.7B** (legacy, installed explicit/offline only):
-  broad-language auto-detect, no word timing.
 - **VoxLingua107 ECAPA** is a language-identification model, not a
   recogniser; `SpeechBackend`'s routed Auto path uses it to identify language
   per six-second voiced window.
@@ -323,7 +321,7 @@ aggregate byte total so multi-file models drive one monotonic bar;
 verification failures return to the `ensure` caller rather than the
 broadcast bus; manifest URLs must pin an immutable commit revision.
 
-**ASR availability.** Recording and prewarm use local weights only. The registry checks the cache before it rejects download requests for Parakeet v3 and both Qwen3-ASR sizes. Existing installations can therefore keep using those files offline.
+**ASR availability.** Recording and prewarm use local weights only. The registry checks the cache before it rejects download requests for Parakeet v3. Existing installations can therefore keep using those files offline.
 
 **Dependency shape:** consumed by `app-main` and `orchestrator` for verified
 model resolution. IPC consumers use the common catalogue and resolve cache
@@ -631,9 +629,9 @@ explicit opt-in). See `persistence`/`orchestrator` above.
 
 **`asr_model_selection: AsrModelSelection`** (`#[serde(default = ...)]` =
 `Auto` for a fresh store AND an older store missing the field). The persistent
-ASR model contract: Auto, Parakeet TDT v3, Parakeet Ultra, Qwen 0.6B,
-Qwen 1.7B, Cohere Nano, Cohere Full, Routed Nano, Routed Full. The Qwen
-variants carry explicit Serde names to match the frontend bindings. It is
+ASR model contract: Auto, Parakeet TDT v3, Parakeet Ultra, Cohere Nano,
+Cohere Full, Routed Nano, Routed Full. A settings file holding `qwen_06b` or
+`qwen_17b` loads as Auto with its other settings kept. It is
 resolved once at recording start and for every offline ASR entry point by
 `orchestrator::runner::resolve_asr_config`; `GpuAcceleration` still decides
 placement only, never the engine. See `cross-cutting.md` — "ASR engine routing".

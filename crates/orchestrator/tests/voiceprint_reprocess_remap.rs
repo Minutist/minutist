@@ -144,12 +144,18 @@ async fn reprocess_clears_speaker_names_when_enrolment_disabled() {
         text: "fresh transcript".into(),
     };
     let turns = vec![]; // stub diarizer will label fresh segments
-    let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
-        .await
-        .expect("reprocess");
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        turns,
+        config,
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
 
     // Read the metadata back.
     let meeting_dir = root.join(meeting_id.0.to_string());
@@ -212,12 +218,18 @@ async fn reprocess_remap_preserves_matched_names_from_ephemeral() {
     // Supply a single-cluster turn covering the whole fixture so the stub
     // diarizer labels every fresh VAD segment as cluster 0 → "A".
     let turns = vec![whole_audio_turn()];
-    let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
-        .await
-        .expect("reprocess");
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        turns,
+        config,
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
 
     let meeting_dir = root.join(meeting_id.0.to_string());
     let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
@@ -277,12 +289,18 @@ async fn reprocess_remap_rejects_mismatched_fresh_clusters() {
         text: "different speaker".into(),
     };
     let turns = vec![];
-    let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
-        .await
-        .expect("reprocess");
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        turns,
+        config,
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
 
     let meeting_dir = root.join(meeting_id.0.to_string());
     let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
@@ -334,12 +352,18 @@ async fn reprocess_remap_handles_label_remapping() {
     };
     // Whole-audio single-cluster turn → all fresh segments labelled "A".
     let turns = vec![whole_audio_turn()];
-    let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
-        .await
-        .expect("reprocess");
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        turns,
+        config,
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
 
     let meeting_dir = root.join(meeting_id.0.to_string());
     let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
@@ -387,13 +411,19 @@ async fn reprocess_remap_handles_empty_old_speaker_names() {
         text: "fresh text".into(),
     };
     let turns = vec![];
-    let split_backend = None;
     let config = label_only_config();
 
     // Should not panic even with empty old speaker_names.
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
-        .await
-        .expect("reprocess");
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        turns,
+        config,
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
 
     let meeting_dir = root.join(meeting_id.0.to_string());
     let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
@@ -448,12 +478,18 @@ async fn reprocess_remap_path_is_active_when_enrolment_enabled() {
         text: "test".into(),
     };
     let turns = vec![whole_audio_turn()];
-    let split_backend = None;
     let config = label_only_config();
 
     // The reprocess should complete successfully with the ephemeral re-map path active.
     let result = orch
-        .reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
+        .reprocess_with_inputs(
+            &index,
+            meeting_id,
+            Box::new(backend),
+            turns,
+            config,
+            ReprocessMode::Explicit,
+        )
         .await;
 
     assert!(result.is_ok(), "reprocess should succeed; got {:?}", result);
@@ -525,12 +561,18 @@ async fn reprocess_remap_split_old_label_partially_restores() {
             cluster: 1,
         },
     ];
-    let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
-        .await
-        .expect("reprocess");
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        turns,
+        config,
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
 
     let meeting_dir = root.join(meeting_id.0.to_string());
     let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
@@ -589,12 +631,18 @@ async fn reprocess_clears_speaker_names_unconditionally_when_enrolment_disabled(
         text: "unchanged".into(),
     };
     let turns = vec![whole_audio_turn()];
-    let split_backend = None;
     let config = label_only_config();
 
-    orch.reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
-        .await
-        .expect("reprocess");
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(backend),
+        turns,
+        config,
+        ReprocessMode::Explicit,
+    )
+    .await
+    .expect("reprocess");
 
     let meeting_dir = root.join(meeting_id.0.to_string());
     let meta = persistence::read_metadata(&meeting_dir).expect("read_metadata");
@@ -645,14 +693,20 @@ async fn reprocess_remap_degrades_gracefully_if_stale_transcript_unreadable() {
         text: "fresh".into(),
     };
     let turns = vec![whole_audio_turn()];
-    let split_backend = None;
     let config = label_only_config();
 
     // The reprocess should not panic or error out — it should degrade gracefully.
     // The exact behaviour (clear or skip names) is implementation-dependent, but
     // the key is that it does NOT crash.
     let result = orch
-        .reprocess_with_inputs(&index, meeting_id, Box::new(backend), turns, split_backend, config, ReprocessMode::Explicit)
+        .reprocess_with_inputs(
+            &index,
+            meeting_id,
+            Box::new(backend),
+            turns,
+            config,
+            ReprocessMode::Explicit,
+        )
         .await;
 
     // We expect the reprocess to succeed (not panic) but may have degraded

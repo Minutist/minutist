@@ -28,10 +28,7 @@ fn is_retired_asr(entry: &ModelManifestEntry) -> bool {
     if entry.kind != ModelKind::Asr {
         return false;
     }
-    if matches!(
-        entry.purpose,
-        Some(ModelPurpose::Qwen06b | ModelPurpose::Qwen17b | ModelPurpose::ParakeetTdtV3)
-    ) {
+    if entry.purpose == Some(ModelPurpose::ParakeetTdtV3) {
         return true;
     }
     // The superseded sherpa-onnx int8 build predates purposes.

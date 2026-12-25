@@ -225,7 +225,7 @@ fn manifest_rejects_duplicate_model_ids_and_purposes() {
     for duplicate_purpose in [false, true] {
         let mut manifest: serde_json::Value = serde_json::from_slice(FIXTURE_MANIFEST).unwrap();
         if duplicate_purpose {
-            manifest["models"][0]["purpose"] = "qwen_06b".into();
+            manifest["models"][0]["purpose"] = "cohere_nano".into();
         }
         let mut duplicate = manifest["models"][0].clone();
         if duplicate_purpose {
@@ -504,10 +504,9 @@ async fn in_flight_dedup_propagates_owner_error_on_failure() {
 // -----------------------------------------------------------------------
 // Regression guard: the bundled manifest must pin immutable commit SHAs.
 //
-// The Qwen3-ASR entry originally used `/resolve/main/` — a moving ref. When
-// ggml-org re-uploaded the mmproj, its SHA-256 changed, so first-run hash
-// verification failed and the download froze at ~95% with no surfaced error.
-// Pinning a commit makes the bytes (and thus the recorded hash) immutable.
+// A moving ref such as `/resolve/main/` lets an upstream re-upload change a
+// file's SHA-256, which fails first-run hash verification. Pinning a commit
+// makes the bytes (and thus the recorded hash) immutable.
 // -----------------------------------------------------------------------
 
 #[test]
@@ -801,8 +800,6 @@ async fn retired_asr_models_refuse_new_downloads_but_keep_local_installs() {
     let url = format!("{}/model.bin", mock_server.uri());
 
     for (id, purpose) in [
-        ("qwen3-asr-0.6b-q8_0", Some(ModelPurpose::Qwen06b)),
-        ("qwen3-asr-1.7b-q8_0", Some(ModelPurpose::Qwen17b)),
         (
             "parakeet-tdt-0.6b-v3-q8_0",
             Some(ModelPurpose::ParakeetTdtV3),
@@ -827,14 +824,14 @@ async fn retired_asr_models_refuse_new_downloads_but_keep_local_installs() {
 
     // An already-installed legacy model keeps resolving from the cache.
     let dir = tempfile::tempdir().expect("tempdir");
-    let mut entry = make_entry("qwen3-asr-0.6b-q8_0", "model.bin", &url, &content);
-    entry.purpose = Some(ModelPurpose::Qwen06b);
-    let model_dir = dir.path().join("asr").join("qwen3-asr-0.6b-q8_0");
+    let mut entry = make_entry("parakeet-tdt-0.6b-v3-q8_0", "model.bin", &url, &content);
+    entry.purpose = Some(ModelPurpose::ParakeetTdtV3);
+    let model_dir = dir.path().join("asr").join("parakeet-tdt-0.6b-v3-q8_0");
     std::fs::create_dir_all(&model_dir).unwrap();
     std::fs::write(model_dir.join("model.bin"), &content).unwrap();
     let registry = registry_with_entry(dir.path().to_path_buf(), entry);
     let resolved = registry
-        .ensure(&ModelId::from("qwen3-asr-0.6b-q8_0"))
+        .ensure(&ModelId::from("parakeet-tdt-0.6b-v3-q8_0"))
         .await
         .expect("an installed legacy model must still resolve locally");
     assert_eq!(resolved, model_dir);

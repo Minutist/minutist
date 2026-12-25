@@ -136,7 +136,7 @@ describe("SettingsDrawer", () => {
   // Transcription-model choices
   // -------------------------------------------------------------------------
 
-  it("offers Auto first and the new default route, with no retired Qwen choice", () => {
+  it("offers Auto first and the new default route, with no legacy choice", () => {
     render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
 
     const select = screen.getByLabelText(
@@ -151,15 +151,13 @@ describe("SettingsDrawer", () => {
       "routed_nano",
       "routed_full",
     ]);
-    // The Qwen sizes are retired: they are never offered as a new choice.
     const labels = Array.from(select.options).map((option) => option.textContent);
-    expect(labels.join(" | ")).not.toContain("Qwen");
-    // Routing pairs a Cohere size with Parakeet Ultra, not with Qwen.
+    // Routing pairs a Cohere size with Parakeet Ultra.
     expect(labels).toContain("Routed: Nano + Parakeet Ultra");
     expect(labels).toContain("Routed: Full + Parakeet Ultra");
   });
 
-  it("describes the Auto route from the catalogue, never a retired model", () => {
+  it("describes the Auto route from the catalogue", () => {
     render(<SettingsDrawer open onClose={() => {}} onAbout={() => {}} />);
 
     const hints = screen
@@ -169,13 +167,12 @@ describe("SettingsDrawer", () => {
     expect(hints[0]).toContain(modelForPurpose("cohere_nano").display_name);
     expect(hints[0]).toContain(modelForPurpose("parakeet_ultra").display_name);
     expect(hints[0]).toContain("Russian");
-    expect(hints[0]).not.toContain("Qwen");
   });
 
   it("adds a legacy entry only for a selection that is already installed-only", () => {
     seedStore({
       ...BASE_SETTINGS,
-      asr_model_selection: "qwen_17b",
+      asr_model_selection: "parakeet_tdt_v3",
       transcription_language: "Arabic",
     } as Settings);
 
@@ -187,10 +184,10 @@ describe("SettingsDrawer", () => {
     // A historical selection stays selectable (its metadata and caches are
     // preserved) but is labelled as legacy, and it explains why there is no
     // download for it.
-    expect(select.value).toBe("qwen_17b");
-    expect(modelOptionValues()).toContain("qwen_17b");
+    expect(select.value).toBe("parakeet_tdt_v3");
+    expect(modelOptionValues()).toContain("parakeet_tdt_v3");
     const legacy = Array.from(select.options).find(
-      (option) => option.value === "qwen_17b",
+      (option) => option.value === "parakeet_tdt_v3",
     )!;
     expect(legacy.textContent).toContain("(legacy)");
     expect(
@@ -240,9 +237,6 @@ describe("SettingsDrawer", () => {
         /No transcription model in the selected choice covers Hindi/,
       ),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(/covers Hindi/).textContent,
-    ).not.toContain("Qwen");
   });
 
   it("explains a routed Auto-detect selection and names its three models", () => {
@@ -264,7 +258,6 @@ describe("SettingsDrawer", () => {
     expect(help.textContent).toContain(
       modelForPurpose("parakeet_ultra").display_name,
     );
-    expect(help.textContent).not.toContain("Qwen");
   });
 
   it("calls onClose on the Done button and on Escape", () => {

@@ -24,8 +24,6 @@ fn legacy_representable(selection: AsrModelSelection) -> Option<Value> {
     match selection {
         AsrModelSelection::Auto => Some(json!("auto")),
         AsrModelSelection::ParakeetTdtV3 => Some(json!("parakeet_tdt_v3")),
-        AsrModelSelection::Qwen06B => Some(json!("qwen_06b")),
-        AsrModelSelection::Qwen17B => Some(json!("qwen_17b")),
         // parakeet_ultra, cohere_nano, cohere_full, routed_nano, routed_full
         // are unknown to v1.9.3: persist "auto" and stash the real choice.
         _ => None,
@@ -44,15 +42,22 @@ fn asr_selection_to_wire(selection: AsrModelSelection) -> Option<Value> {
 
 /// Apply the on-disk compatibility mapping before deserialising.
 ///
+/// A legacy key holding `qwen_06b` or `qwen_17b` names no available model and
+/// reads as `auto`, ignoring any stash.
+///
 /// When the legacy key reads `auto` and `asr_model_choice` carries a value
 /// v1.9.3 cannot represent, substitute that value for the legacy key so the
 /// selection survives the round trip. A legacy key holding a non-`auto`
 /// selection wins: a v1.9.3 user who changed the selection after a rollback
 /// drops the stash on the next save, and this build must not resurrect it.
 fn deserialise_asr_choice(mut value: Value) -> Value {
-    let legacy_is_auto = value.get(LEGACY_ASR_KEY).and_then(Value::as_str) == Some("auto");
-    if !legacy_is_auto {
-        return value;
+    match value.get(LEGACY_ASR_KEY).and_then(Value::as_str) {
+        Some("auto") => {}
+        Some("qwen_06b" | "qwen_17b") => {
+            value[LEGACY_ASR_KEY] = json!("auto");
+            return value;
+        }
+        _ => return value,
     }
     let Some(stashed) = value
         .get(ASR_CHOICE_KEY)

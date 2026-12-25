@@ -3,7 +3,7 @@
 //! the Parakeet word-split fires on real data — a mixed VAD segment is cut at the
 //! speaker-turn boundary so the output segment list grows into per-speaker rows.
 //!
-//! All dev recordings on disk are Qwen-transcribed (no persisted `words`), so the
+//! All dev recordings on disk hold segments without word timestamps, so the
 //! split path has no live data; this re-runs Parakeet over raw audio to produce
 //! native word timestamps.
 //!
@@ -194,7 +194,7 @@ fn parakeet_split_on_real_recording() {
         .filter(|s| !s.shared_speakers.is_empty())
         .count();
     eprintln!(
-        "labelled {}/{} segments; {} still carry a shared-speaker flag (Qwen-style no-words mixed)",
+        "labelled {}/{} segments; {} still carry a shared-speaker flag (mixed segments without word timestamps)",
         labelled,
         split_on.len(),
         flagged

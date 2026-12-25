@@ -1,5 +1,5 @@
 //! D0 baseline: the reprocess word-to-turn split over frozen ASR words and
-//! diarizer turns, with no re-ASR.
+//! diarizer turns.
 //! Asserts text and timings survive. Speaker straddling below the split
 //! threshold is reported as a count.
 //!
@@ -18,6 +18,7 @@
 //! the ASR backend maps them.
 
 use super::*;
+use minutist_common::WordTimestamp;
 
 /// A gap longer than this between timed words starts a new input segment.
 const MAX_WORD_GAP_MS: u64 = 1000;
@@ -178,15 +179,7 @@ fn d0_baseline_split_preserves_words_and_speaker_boundaries() {
     // so running it on a copy yields the same letters.
     let (_, _, labels) = diarizer::overlay_speakers(&turns, segments.clone(), &config, &[], &[]);
 
-    let (event_tx, _event_rx) = broadcast::channel(1);
-    let ctx = SplitMergeContext {
-        turns: &turns,
-        pcm: &[],
-        event_tx: &event_tx,
-        meeting_id: MeetingId::new(),
-    };
-    let (out, _, _) = diarize_split_merge(&ctx, segments, None, &config, &[], &[])
-        .expect("split/merge without a backend");
+    let (out, _, _) = overlay_and_merge(&turns, segments, &config, &[], &[]);
 
     let (mut assigned, mut unassigned, mut shared, mut single_speaker) = (0, 0, 0, 0);
     let (mut shared_words, mut straddling, mut mislabelled_words) = (0, 0, 0);

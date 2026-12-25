@@ -110,7 +110,7 @@ describe("ASR model selection", () => {
     // treating the absent field as an unknown language.
     expect(asrRequirement(BASE_SETTINGS)).toEqual({
       kind: "any",
-      purposes: ["cohere_nano", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"],
+      purposes: ["cohere_nano", "parakeet_tdt_v3"],
     });
   });
 
@@ -210,23 +210,15 @@ describe("ASR model selection", () => {
   });
 
   it("forces a legacy selection on its own engine when installed", () => {
-    // The Qwen tiers cover Arabic; Parakeet v3 is European-only.
-    for (const selection of ["qwen_06b", "qwen_17b"] as const) {
-      expect(asrRequirement(settingsFor(selection, "Arabic"))).toEqual({
-        kind: "all",
-        purposes: [selection],
-      });
-    }
+    expect(asrRequirement(settingsFor("parakeet_tdt_v3", "English"))).toEqual({
+      kind: "all",
+      purposes: ["parakeet_tdt_v3"],
+    });
     // A legacy model still rejects a language its bundled set excludes.
-    for (const [selection, language] of [
-      ["parakeet_tdt_v3", "Japanese"],
-      ["parakeet_tdt_v3", "Arabic"],
-    ] as const) {
-      expect(asrRequirement(settingsFor(selection, language))).toEqual({
-        kind: "unsupported",
-        language,
-      });
-    }
+    expect(asrRequirement(settingsFor("parakeet_tdt_v3", "Arabic"))).toEqual({
+      kind: "unsupported",
+      language: "Arabic",
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -236,27 +228,27 @@ describe("ASR model selection", () => {
   it("keeps Auto on Cohere Nano for auto-detect, blank and Cohere languages", () => {
     const expected = {
       kind: "any" as const,
-      purposes: ["cohere_nano", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"],
+      purposes: ["cohere_nano", "parakeet_tdt_v3"],
     };
-    // The sentinel in each of its forms keeps the whole installed-only list.
+    // The sentinel in each of its forms keeps the installed-only fallback.
     expect(asrRequirement(settingsFor("auto", "auto"))).toEqual(expected);
     expect(asrRequirement(settingsFor("auto", ""))).toEqual(expected);
-    // A language Cohere covers filters the legacy fallback to the models that
-    // cover it too: Parakeet v3 is European-only, so Japanese drops it.
+    // A language Cohere covers filters out a fallback that does not cover it:
+    // Parakeet v3 is European-only, so Japanese drops it.
     expect(asrRequirement(settingsFor("auto", "Japanese"))).toEqual({
       kind: "any",
-      purposes: ["cohere_nano", "qwen_06b", "qwen_17b"],
+      purposes: ["cohere_nano"],
     });
   });
 
   it("routes Auto to Parakeet Ultra for explicit languages only Ultra covers", () => {
     expect(asrRequirement(settingsFor("auto", "Russian"))).toEqual({
       kind: "any",
-      purposes: ["parakeet_ultra", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"],
+      purposes: ["parakeet_ultra", "parakeet_tdt_v3"],
     });
-    // Another Ultra-only language resolves the same way. Legacy v3 covers
+    // Other Ultra-only languages resolve the same way. Legacy v3 covers
     // Ukrainian and Bulgarian (its European set), so it stays a compatible
-    // fallback; the Qwen tiers do not cover them and are filtered out.
+    // fallback.
     expect(asrRequirement(settingsFor("auto", "Ukrainian"))).toEqual({
       kind: "any",
       purposes: ["parakeet_ultra", "parakeet_tdt_v3"],
@@ -268,8 +260,8 @@ describe("ASR model selection", () => {
   });
 
   it("marks an explicit language no route covers unsupported, never a substitute", () => {
-    // A language Qwen's retirement dropped (Thai), one of Nemotron's three held
-    // out after its timing gates failed (Hindi), and an unknown language. None
+    // A language no route covers (Thai), one of Nemotron's three held out
+    // after its timing gates failed (Hindi), and an unknown language. None
     // is substituted, and no legacy purpose becomes the resolved engine.
     for (const language of ["Thai", "Hindi", "Klingon"]) {
       expect(asrRequirement(settingsFor("auto", language))).toEqual({
@@ -303,12 +295,12 @@ describe("ASR model selection", () => {
     expect(asrModelSupportsLanguage("cohere_nano", "fr")).toBe(true);
     expect(asrRequirement(settingsFor("auto", "ru"))).toEqual({
       kind: "any",
-      purposes: ["parakeet_ultra", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"],
+      purposes: ["parakeet_ultra", "parakeet_tdt_v3"],
     });
   });
 
   // -------------------------------------------------------------------------
-  // Routed: Cohere paired with Parakeet Ultra, never Qwen
+  // Routed: Cohere paired with Parakeet Ultra, never a legacy model
   // -------------------------------------------------------------------------
 
   it("routes an explicit language to Cohere first, then Parakeet Ultra", () => {
@@ -327,14 +319,14 @@ describe("ASR model selection", () => {
     });
   });
 
-  it("never routes a routed selection to Qwen, however the language fails", () => {
+  it("never routes a routed selection to a legacy model, however the language fails", () => {
     for (const selection of ["routed_nano", "routed_full"] as const) {
       // A language neither routed model covers (Nemotron's held-out Hindi).
       expect(asrRequirement(settingsFor(selection, "Hindi"))).toEqual({
         kind: "unsupported",
         language: "Hindi",
       });
-      // A language Qwen used to cover: still unsupported, never substituted.
+      // Thai: no route covers it, so it is unsupported, never substituted.
       expect(asrRequirement(settingsFor(selection, "Thai"))).toEqual({
         kind: "unsupported",
         language: "Thai",
@@ -343,8 +335,6 @@ describe("ASR model selection", () => {
       for (const language of ["English", "Russian"]) {
         const requirement = asrRequirement(settingsFor(selection, language));
         if (requirement.kind === "all") {
-          expect(requirement.purposes).not.toContain("qwen_06b");
-          expect(requirement.purposes).not.toContain("qwen_17b");
           expect(requirement.purposes).not.toContain("parakeet_tdt_v3");
         }
       }
@@ -366,16 +356,14 @@ describe("ASR model selection", () => {
   // Legacy purposes: installed-only, never new downloads
   // -------------------------------------------------------------------------
 
-  it("marks v3 and both Qwen sizes legacy, and nothing else", () => {
+  it("marks Parakeet v3 legacy, and nothing else", () => {
     expect(isLegacyPurpose("parakeet_tdt_v3")).toBe(true);
-    expect(isLegacyPurpose("qwen_06b")).toBe(true);
-    expect(isLegacyPurpose("qwen_17b")).toBe(true);
     expect(isLegacyPurpose("parakeet_ultra")).toBe(false);
     expect(isLegacyPurpose("cohere_nano")).toBe(false);
     expect(isLegacyPurpose("cohere_full")).toBe(false);
     expect(isLegacyPurpose("voxlingua107")).toBe(false);
 
-    expect(isLegacySelection("qwen_17b")).toBe(true);
+    expect(isLegacySelection("parakeet_tdt_v3")).toBe(true);
     expect(isLegacySelection("parakeet_ultra")).toBe(false);
     expect(isLegacySelection("auto")).toBe(false);
     expect(isLegacySelection("routed_nano")).toBe(false);
@@ -412,47 +400,35 @@ describe("ASR model selection", () => {
   });
 
   it("lets an installed legacy model stand in for Auto's missing engine", () => {
-    // Auto for a Cohere language resolves to Cohere Nano; a machine that
-    // already has a compatible legacy model may still start, because legacy
-    // models are installed-only and are never re-downloaded.
-    const settings = settingsFor("auto", "Japanese");
+    // Auto for English resolves to Cohere Nano; a machine that already has
+    // the legacy model may still start, because legacy models are
+    // installed-only and are never re-downloaded.
+    const settings = settingsFor("auto", "English");
     expect(hasAvailableAsrModel([], settings)).toBe(false);
     expect(missingAsrModelIds([], settings)).toEqual([
       modelForPurpose("cohere_nano").id,
     ]);
-    for (const fallback of ["qwen_06b", "qwen_17b"] as const) {
-      expect(
-        hasAvailableAsrModel([installed(fallback)], settings),
-      ).toBe(true);
-      // Once one stands in, nothing is offered for download.
-      expect(missingAsrModelIds([installed(fallback)], settings)).toEqual([]);
-      expect(missingLegacyAsrPurposes([installed(fallback)], settings)).toEqual(
-        [],
-      );
-    }
+    const models = [installed("parakeet_tdt_v3")];
+    expect(hasAvailableAsrModel(models, settings)).toBe(true);
+    // Once it stands in, nothing is offered for download.
+    expect(missingAsrModelIds(models, settings)).toEqual([]);
+    expect(missingLegacyAsrPurposes(models, settings)).toEqual([]);
   });
 
-  it("filters the legacy fallback list to languages the model covers", () => {
-    // Parakeet v3 is European-only: for Japanese it is not a compatible
-    // fallback, so it never appears in the Auto requirement.
-    const japanese = asrRequirement(settingsFor("auto", "Japanese"));
-    expect(japanese).toEqual({
+  it("filters the legacy fallback to languages the model covers", () => {
+    // Parakeet v3 is European-only: for Arabic it is not a compatible
+    // fallback, so it neither appears in the Auto requirement nor starts it.
+    const settings = settingsFor("auto", "Arabic");
+    expect(asrRequirement(settings)).toEqual({
       kind: "any",
-      purposes: ["cohere_nano", "qwen_06b", "qwen_17b"],
+      purposes: ["cohere_nano"],
     });
-    // A European language keeps v3 as a compatible fallback.
-    const english = asrRequirement(settingsFor("auto", "English"));
-    expect(english).toEqual({
-      kind: "any",
-      purposes: ["cohere_nano", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"],
-    });
-    // Auto-detect keeps the whole installed-only list: nothing is known about
-    // the spoken language yet, so nothing is filtered out.
-    const auto = asrRequirement(settingsFor("auto", "auto"));
-    expect(auto).toEqual({
-      kind: "any",
-      purposes: ["cohere_nano", "parakeet_tdt_v3", "qwen_06b", "qwen_17b"],
-    });
+    expect(
+      hasAvailableAsrModel([installed("parakeet_tdt_v3")], settings),
+    ).toBe(false);
+    expect(
+      missingAsrModelIds([installed("parakeet_tdt_v3")], settings),
+    ).toEqual([modelForPurpose("cohere_nano").id]);
   });
 
   it("never starts an unsupported routed language, whatever is installed", () => {
@@ -506,28 +482,24 @@ describe("ASR model selection", () => {
     expect(forcedParakeetNeedsWarning("parakeet_tdt_v3", "English")).toBe(false);
     expect(forcedParakeetNeedsWarning("parakeet_ultra", "Arabic")).toBe(true);
     expect(forcedParakeetNeedsWarning("parakeet_ultra", "English")).toBe(false);
-    expect(forcedParakeetNeedsWarning("qwen_06b", "Arabic")).toBe(false);
   });
 
   it("warns only for a forced Cohere outside its supported language set", () => {
     expect(forcedCohereNeedsWarning("cohere_nano", "Klingon")).toBe(true);
     expect(forcedCohereNeedsWarning("cohere_nano", "English")).toBe(false);
-    expect(forcedCohereNeedsWarning("qwen_06b", "Klingon")).toBe(false);
+    expect(forcedCohereNeedsWarning("parakeet_tdt_v3", "Klingon")).toBe(false);
   });
 
-  it("describes each opt-in selection without naming a retired model", () => {
+  it("describes each opt-in selection", () => {
     expect(asrSelectionHelp(settingsFor("auto", "English"))).toBe("");
     expect(asrSelectionHelp(settingsFor("parakeet_ultra", "English"))).toContain(
       modelForPurpose("parakeet_ultra").display_name,
     );
-    expect(asrSelectionHelp(settingsFor("qwen_17b", "Arabic"))).toContain(
+    expect(asrSelectionHelp(settingsFor("parakeet_tdt_v3", "English"))).toContain(
       "legacy",
     );
     expect(asrSelectionHelp(settingsFor("routed_nano", "auto"))).toContain(
       modelForPurpose("parakeet_ultra").display_name,
-    );
-    expect(asrSelectionHelp(settingsFor("routed_nano", "auto"))).not.toContain(
-      "Qwen",
     );
     // An unsupported routed language is explained by the unavailable message;
     // the selection help defers to it.

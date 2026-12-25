@@ -1,8 +1,12 @@
 # scripts/run-tests-windows.ps1
 #
-# Build and run cargo tests on native Windows (MSVC), with
-# `MINUTIST_TC_QWEN_PATH` pointed at the staged transcribe.cpp Qwen3-ASR Q8_0
-# GGUF so the #[ignore]'d gated tests run.
+# Build and run cargo tests on native Windows (MSVC), with the model env vars
+# pointed at the staged transcribe.cpp GGUFs so the #[ignore]'d gated tests run.
+#
+# -AsrPurpose cohere_nano (default) sets `MINUTIST_TC_COHERE_NANO_PATH`, read by
+# the orchestrator and ipc-bridge tests. cohere_full sets
+# `MINUTIST_TC_COHERE_PATH`, `MINUTIST_TC_LID_PATH` and
+# `MINUTIST_TC_ULTRA_PATH`, read by the asr-transcribe-cpp routed tests.
 #
 # Source is robocopy-mirrored from the WSL repo to the Windows build directory
 # so cargo doesn't fight UNC + target/ lockfile races.
@@ -10,7 +14,7 @@
 # Usage (from WSL):
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass `
 #     -File "$(wslpath -w scripts/run-tests-windows.ps1)" `
-#     -Package asr-transcribe-cpp -Ignored
+#     -Package asr-transcribe-cpp -AsrPurpose cohere_full -Ignored
 #
 #   powershell.exe ... -Package orchestrator -Features test-source -Ignored
 #
@@ -39,11 +43,12 @@ param(
     # Windows-side mirror directory; cargo builds here.
     [string]$BuildDir = 'C:\Users\anl\meeting-app',
 
-    # Override for an externally staged model. Otherwise use the catalogue cache.
+    # Override for an externally staged model of the selected -AsrPurpose.
+    # Otherwise use the catalogue cache.
     [string]$AsrModelPath = '',
 
-    [ValidateSet('qwen_06b', 'qwen_17b')]
-    [string]$AsrPurpose = 'qwen_06b'
+    [ValidateSet('cohere_nano', 'cohere_full')]
+    [string]$AsrPurpose = 'cohere_nano'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,18 +59,31 @@ $ErrorActionPreference = 'Stop'
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
 . "$PSScriptRoot\lib\vulkan-env.ps1"
 
-if (-not $AsrModelPath) {
-    $catalogue = Get-Content "$PSScriptRoot\..\resources\models.json" -Raw | ConvertFrom-Json
-    $model = @($catalogue.models | Where-Object { $_.purpose -eq $AsrPurpose })
-    if ($model.Count -ne 1 -or $model[0].runtime.format -ne 'transcribe_gguf') {
-        throw "Catalogue must declare one transcribe.cpp model for $AsrPurpose"
-    }
-    $AsrModelPath = Join-Path "$env:APPDATA\ai.minutist\models\asr\$($model[0].id)" $model[0].runtime.weights
-}
-$env:MINUTIST_TC_QWEN_PATH = $AsrModelPath
+$catalogue = Get-Content "$PSScriptRoot\..\resources\models.json" -Raw | ConvertFrom-Json
 
-if (-not (Test-Path $env:MINUTIST_TC_QWEN_PATH)) {
-    throw "Model file not found: $env:MINUTIST_TC_QWEN_PATH"
+function Get-CachedWeights([string]$Purpose) {
+    $model = @($catalogue.models | Where-Object { $_.purpose -eq $Purpose })
+    if ($model.Count -ne 1 -or $model[0].runtime.format -ne 'transcribe_gguf') {
+        throw "Catalogue must declare one transcribe.cpp model for $Purpose"
+    }
+    Join-Path "$env:APPDATA\ai.minutist\models\asr\$($model[0].id)" $model[0].runtime.weights
+}
+
+if (-not $AsrModelPath) { $AsrModelPath = Get-CachedWeights $AsrPurpose }
+$modelEnv = if ($AsrPurpose -eq 'cohere_nano') {
+    [ordered]@{ MINUTIST_TC_COHERE_NANO_PATH = $AsrModelPath }
+} else {
+    [ordered]@{
+        MINUTIST_TC_COHERE_PATH = $AsrModelPath
+        MINUTIST_TC_LID_PATH    = Get-CachedWeights 'voxlingua107'
+        MINUTIST_TC_ULTRA_PATH  = Get-CachedWeights 'parakeet_ultra'
+    }
+}
+foreach ($entry in $modelEnv.GetEnumerator()) {
+    if (-not (Test-Path $entry.Value)) {
+        throw "Model file not found: $($entry.Value)"
+    }
+    Set-Item "env:$($entry.Key)" $entry.Value
 }
 
 # ---------------------------------------------------------------------------
@@ -133,13 +151,13 @@ if ($Release) { $cargoArgs += '--release' }
 if ($Features) { $cargoArgs += @('--features', $Features) }
 $cargoArgs += '--'
 if ($Ignored) { $cargoArgs += '--ignored' }
-# Gated model tests each load a full Qwen GGUF and a compute buffer. Cargo's
+# Gated model tests each load a full ASR GGUF and a compute buffer. Cargo's
 # default parallel test execution can co-reside model tests and exhaust the CPU
 # backend's allocator. Force serial.
 $cargoArgs += @('--nocapture', '--test-threads=1')
 
 Write-Host ("==> cargo " + ($cargoArgs -join ' '))
-Write-Host "==> QWEN  = $env:MINUTIST_TC_QWEN_PATH"
+foreach ($name in $modelEnv.Keys) { Write-Host "==> $name = $($modelEnv[$name])" }
 # cargo writes progress to stderr; with ErrorActionPreference=Stop PowerShell
 # treats the first stderr line as a terminating NativeCommandError and aborts
 # the build. Drop to Continue for the cargo invocation and gate on the exit

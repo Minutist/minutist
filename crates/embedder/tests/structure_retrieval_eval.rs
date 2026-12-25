@@ -1,6 +1,6 @@
 //! Gated real-model comparison of flat and heading-aware Markdown chunking.
 //!
-//! Indexes the same invented work documents twice, once per chunker, and runs the
+//! Indexes the same invented work documents once per chunking arm and runs the
 //! same paraphrased queries through the dense + lexical + RRF fusion used by the
 //! chat-window retrieval path. The documents reuse section names across products
 //! and sites, so a chunk that has lost its heading is ambiguous.
@@ -471,12 +471,13 @@ fn section_range(md: &str, path: &[&str]) -> Range<usize> {
 /// The part of `md` a chunk was cut from: the longest run of whole trailing lines
 /// of its text found at `byte_offset`. Skips any prefix the chunker added.
 fn source_span(md: &str, text: &str, byte_offset: usize) -> Range<usize> {
-    let own = std::iter::once(0)
+    let len = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(at, _)| at + 1))
         .map(|at| &text[at..])
         .find(|own| md[byte_offset..].starts_with(own))
-        .expect("the empty suffix always matches");
-    byte_offset..byte_offset + own.len()
+        // A chunk that is only a breadcrumb has no text of its own.
+        .map_or(0, str::len);
+    byte_offset..byte_offset + len
 }
 
 /// Whether `chunk` holds the answer as cut from the expected section.
@@ -601,6 +602,12 @@ async fn heading_aware_chunking_retrieves_at_least_as_well_as_flat() {
     .await;
     let markdown = run_arm("chunk_markdown", &embedder, |md| {
         rag_retrieval::chunk_markdown(md, CHUNK_CHARS, CHUNK_OVERLAP)
+    })
+    .await;
+
+    // Printed only: separates the effect of smaller chunks from that of headings.
+    run_arm("chunk_text 512/100", &embedder, |md| {
+        rag_retrieval::chunk_text(md, 512, 100)
     })
     .await;
 

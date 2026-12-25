@@ -213,10 +213,14 @@ fn parse_sections(text: &str) -> Vec<Section<'_>> {
     sections
 }
 
-/// The headings from the outermost down to `innermost`, dropping outer ones that
-/// do not fit in [`BREADCRUMB_MAX_CHARS`].
-fn breadcrumb(sections: &[Section<'_>], innermost: Option<usize>) -> String {
-    let mut titles: Vec<&str> = Vec::new();
+/// The headings from the outermost down to `innermost` that fit in
+/// [`BREADCRUMB_MAX_CHARS`], as `(section index, title)`. Outer headings are
+/// dropped first; an innermost title that is too long by itself is cut.
+fn breadcrumb_parts<'a>(
+    sections: &[Section<'a>],
+    innermost: Option<usize>,
+) -> Vec<(usize, &'a str)> {
+    let mut parts = Vec::new();
     let mut used = 0;
     let mut next = innermost;
     while let Some(i) = next {
@@ -225,27 +229,53 @@ fn breadcrumb(sections: &[Section<'_>], innermost: Option<usize>) -> String {
         if title.is_empty() {
             continue;
         }
-        let separator = if titles.is_empty() {
+        let separator = if parts.is_empty() {
             0
         } else {
             BREADCRUMB_SEPARATOR.len()
         };
         let len = separator + title.chars().count();
         if used + len > BREADCRUMB_MAX_CHARS {
-            if titles.is_empty() {
+            if parts.is_empty() {
                 let cut = title
                     .char_indices()
                     .nth(BREADCRUMB_MAX_CHARS)
                     .map_or(title.len(), |(at, _)| at);
-                titles.push(&title[..cut]);
+                parts.push((i, &title[..cut]));
             }
             break;
         }
         used += len;
-        titles.push(title);
+        parts.push((i, title));
     }
-    titles.reverse();
+    parts.reverse();
+    parts
+}
+
+fn breadcrumb(sections: &[Section<'_>], innermost: Option<usize>) -> String {
+    let titles: Vec<&str> = breadcrumb_parts(sections, innermost)
+        .into_iter()
+        .map(|(_, title)| title)
+        .collect();
     titles.join(BREADCRUMB_SEPARATOR)
+}
+
+/// Whether the breadcrumb of some chunk below section `i` names it.
+fn named_by_descendants(text: &str, sections: &[Section<'_>], i: usize) -> bool {
+    (i + 1..sections.len())
+        .take_while(|&j| sections[j].level > sections[i].level)
+        .filter(|&j| {
+            !has_subsections(sections, j)
+                || !text[sections[j].body_start..sections[j].end]
+                    .trim()
+                    .is_empty()
+        })
+        // Ancestors have lower indices than their descendants.
+        .any(|j| {
+            breadcrumb_parts(sections, Some(j))
+                .first()
+                .is_some_and(|&(outermost, _)| outermost <= i)
+        })
 }
 
 fn with_breadcrumb(crumb: &str, header: &str, body: &str) -> String {
@@ -329,19 +359,26 @@ fn push_section(
     overlap: usize,
 ) {
     let section = &sections[i];
-    let mut start = section.body_start;
+    // A title too long for the breadcrumb stays with the section's own text.
+    let mut start = if section.title.chars().count() > BREADCRUMB_MAX_CHARS {
+        section.heading_start
+    } else {
+        section.body_start
+    };
     for line in text[start..section.end].split_inclusive('\n') {
         if !line.trim().is_empty() {
             break;
         }
         start += line.len();
     }
-    let body = text[start..section.end].trim_end();
+    let rest = &text[start..section.end];
+    let content = rest.trim_end().len();
     let crumb = breadcrumb(sections, Some(i));
-    if body.is_empty() {
-        // A bare heading can state a fact. One with subsections is already in
-        // their breadcrumbs.
-        if !crumb.is_empty() && !has_subsections(sections, i) {
+    if content == 0 {
+        // A bare heading can state a fact, so it needs a chunk unless the
+        // breadcrumb of a subsection already names it.
+        let named = has_subsections(sections, i) && named_by_descendants(text, sections, i);
+        if !crumb.is_empty() && !named {
             chunks.push(Chunk {
                 text: with_breadcrumb(&crumb, "", ""),
                 byte_offset: start,
@@ -349,26 +386,37 @@ fn push_section(
         }
         return;
     }
+    // Keep the last line's newline so that windows can end on it.
+    let body = &rest[..rest[content..]
+        .find('\n')
+        .map_or(content, |nl| content + nl + 1)];
     let tables = find_tables(body);
     for piece in chunk_text(body, chunk_chars, overlap) {
         let mut from = piece.byte_offset;
-        let to = from + piece.text.len();
+        let to = from + piece.text.trim_end().len();
+        if to <= from {
+            continue;
+        }
         let mut header = "";
         if let Some(table) = tables
             .iter()
             .find(|t| t.header_start < from && from < t.end)
         {
-            if from >= table.data_start {
-                // Start on a whole row, unless the row is very long.
-                let row = body[..from].rfind('\n').map_or(0, |nl| nl + 1);
-                if from - row <= NEWLINE_LOOKAHEAD_BYTES {
-                    from = row;
+            let repeated = &body[table.header_start..table.data_start];
+            // A long header would crowd out the rows.
+            if repeated.len() <= chunk_chars / 2 {
+                if from >= table.data_start {
+                    // Start on a whole row, unless the row is very long.
+                    let near = ceil_boundary(body, from.saturating_sub(NEWLINE_LOOKAHEAD_BYTES));
+                    if let Some(nl) = body[near..from].rfind('\n') {
+                        from = near + nl + 1;
+                    }
+                    header = repeated;
+                } else if table.data_start < to {
+                    // The overlap began inside the header, which is repeated whole.
+                    from = table.data_start;
+                    header = repeated;
                 }
-                header = &body[table.header_start..table.data_start];
-            } else if table.data_start < to {
-                // The overlap began inside the header, which is repeated whole.
-                from = table.data_start;
-                header = &body[table.header_start..table.data_start];
             }
         }
         chunks.push(Chunk {
@@ -382,8 +430,10 @@ fn push_section(
 /// enclosing headings (`Title > Section > Subsection`) on its own line.
 ///
 /// A section longer than `chunk_chars` is windowed as by [`chunk_text`], and a
-/// table split that way repeats its header rows. Adjacent sibling sections under
-/// a quarter of `chunk_chars` share a chunk, which keeps their heading lines.
+/// table split that way repeats its header rows if they are no longer than half
+/// of `chunk_chars`. Adjacent sibling sections under a quarter of `chunk_chars`
+/// share a chunk, which keeps their heading lines. A heading that the capped
+/// breadcrumb cannot carry is kept in a chunk of its own section.
 /// `byte_offset` is where the text after the breadcrumb (and any repeated table
 /// header) starts in `text`. Without headings the result is that of
 /// [`chunk_text`].
@@ -525,12 +575,27 @@ mod tests {
         let outer = "é".repeat(150);
         let inner = "ü".repeat(100);
         let text = format!("# {outer}\n## {inner}\nbody\n");
-        assert_eq!(chunk_markdown(&text, 1000, 0)[0].text, format!("{inner}\nbody"));
+        // The dropped outer heading has no body, so it gets its own chunk.
+        assert_eq!(
+            texts(&chunk_markdown(&text, 1000, 0)),
+            [format!("{outer}\n"), format!("{inner}\nbody")]
+        );
+    }
 
+    #[test]
+    fn cut_title_stays_whole_in_the_section_text() {
         let long = "中".repeat(300);
+        let crumb = "中".repeat(200);
         let text = format!("# {long}\nbody\n");
-        let expected = format!("{}\nbody", "中".repeat(200));
-        assert_eq!(chunk_markdown(&text, 1000, 0)[0].text, expected);
+        assert_eq!(
+            texts(&chunk_markdown(&text, 2000, 0)),
+            [format!("{crumb}\n# {long}\nbody")]
+        );
+        let text = format!("# {long}\n## Sub\nbody\n");
+        assert_eq!(
+            texts(&chunk_markdown(&text, 2000, 0)),
+            [format!("{crumb}\n# {long}"), "Sub\nbody".to_string()]
+        );
     }
 
     #[test]
@@ -538,10 +603,10 @@ mod tests {
         let body = "alpha beta gamma\n".repeat(30);
         let text = format!("# Doc\n## Part\n{body}");
         let start = text.find("alpha").unwrap();
-        let expected: Vec<Chunk> = chunk_text(body.trim_end(), 100, 20)
+        let expected: Vec<Chunk> = chunk_text(&body, 100, 20)
             .into_iter()
             .map(|c| Chunk {
-                text: format!("Doc > Part\n{}", c.text),
+                text: format!("Doc > Part\n{}", c.text.trim_end()),
                 byte_offset: start + c.byte_offset,
             })
             .collect();
@@ -563,6 +628,20 @@ mod tests {
         for chunk in &chunks[1..] {
             assert!(text[chunk.byte_offset..].starts_with("| row"));
         }
+        for row in rows.lines() {
+            assert!(chunks.iter().any(|c| c.text.contains(row)), "{row}");
+        }
+    }
+
+    #[test]
+    fn long_table_header_is_not_repeated() {
+        let name = "A".repeat(150);
+        let rows: String = (0..30).map(|i| format!("| row{i:02} | {i:05} |\n")).collect();
+        let text = format!("# T\n| {name} | B |\n|---|---|\n{rows}");
+        let chunks = chunk_markdown(&text, 200, 40);
+        assert!(chunks.len() > 2);
+        assert!(chunks[0].text.contains(&name));
+        assert!(chunks[1..].iter().all(|c| !c.text.contains(&name)));
         for row in rows.lines() {
             assert!(chunks.iter().any(|c| c.text.contains(row)), "{row}");
         }
@@ -608,17 +687,24 @@ mod tests {
 
     #[test]
     fn markdown_keeps_all_body_text_on_awkward_input() {
-        let text = "préface ☕\r\n# Ünï\r\n\r\n中文内容没有换行中文内容没有换行\r\n## | a |\r\n| α | β |\r\n|---|---|\r\n| γ | δ |\r\n| ε | ζ |\r\n```\r\n# unclosed ✓\r\nlast line";
+        // Every line is shorter than the newline lookahead and ends in a newline,
+        // so no window size may split a word.
+        let text = "préface ☕\r\n# Ünï\r\n\r\n中文内容没有换行中文内容没有换行\r\n## | a |\r\n| α | β |\r\n|---|---|\r\n| γ | δ |\r\n| ε | ζ |\r\n```\r\n# unclosed ✓\r\nlast line\r\n";
         for chunk_chars in 1..80 {
             let chunks = chunk_markdown(text, chunk_chars, chunk_chars / 3);
-            let all = texts(&chunks).concat();
-            for c in text.chars().filter(|c| !c.is_whitespace() && *c != '#') {
-                assert!(all.contains(c), "{c:?} missing at {chunk_chars}");
+            for word in text
+                .split_whitespace()
+                .filter(|word| word.chars().any(|c| c != '#'))
+            {
+                assert!(
+                    chunks.iter().any(|c| c.text.contains(word)),
+                    "{word:?} missing at {chunk_chars}"
+                );
             }
             assert!(chunks.iter().all(|c| text.is_char_boundary(c.byte_offset)));
         }
-        for text in ["#", "# ", "## \n", "```", "# A", "\r\n# A\r\n"] {
-            chunk_markdown(text, 8, 2);
+        for text in ["#", "# ", "## \n", "```", "# A", "\r\n# A\r\n", "# A\n中文中文"] {
+            chunk_markdown(text, 2, 1);
         }
     }
 }

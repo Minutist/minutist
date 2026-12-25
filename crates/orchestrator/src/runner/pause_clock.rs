@@ -1,7 +1,7 @@
 //! The pause-excluding clock: maps between the pause-INCLUDING decoded PCM and the pause-EXCLUDING clock the live transcript, re-transcribe, and re-listen paths share.
 
-use super::*;
 
+use super::*;
 
 /// A contiguous non-pause region of the decoded PCM, tagged with where it sits
 /// on the pause-EXCLUDING clock (TIMELINE-DRIFT #4). `src_start..src_end` index
@@ -90,6 +90,19 @@ pub(crate) fn pause_excluding_segments(pcm: &[f32]) -> Vec<KeptRegion> {
     }
 
     regions
+}
+
+/// Remove the pauses from `pcm`, in place, so that every kept region starts at
+/// its `excl_start_ms`. That rounds down, so a region may overwrite the last
+/// fraction of a millisecond of the one before.
+pub(crate) fn remove_pauses(pcm: &mut Vec<f32>) {
+    let mut kept = 0;
+    for region in pause_excluding_segments(pcm) {
+        let start = (region.excl_start_ms * SAMPLE_RATE_HZ / 1000) as usize;
+        pcm.copy_within(region.src_start..region.src_end, start);
+        kept = start + region.src_end - region.src_start;
+    }
+    pcm.truncate(kept);
 }
 
 /// Map a pause-EXCLUDING window `[start_ms, end_ms)` (transcript-clock

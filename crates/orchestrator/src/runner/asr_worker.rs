@@ -42,7 +42,8 @@ impl ResolvedAsrConfig {
     }
 }
 
-fn placement(gpu: GpuAcceleration, available: bool) -> Backend {
+/// Where a transcribe.cpp model runs, given the GPU setting.
+pub(crate) fn placement(gpu: GpuAcceleration, available: bool) -> Backend {
     match gpu {
         GpuAcceleration::Off => Backend::Cpu,
         GpuAcceleration::On => Backend::Auto,

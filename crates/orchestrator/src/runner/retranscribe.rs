@@ -111,7 +111,7 @@ pub(crate) fn re_transcribe_buffer(
                         } = ev
                         {
                             // Offline re-transcribe is a distinct path: the
-                            // on-stop SherpaDiarizer pass owns labels here, so no
+                            // offline diarization pass owns labels here, so no
                             // live label is assigned (Phase B).
                             acc.append(start_ms, end_ms, &samples, None, continues);
                         }

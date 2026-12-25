@@ -206,23 +206,13 @@ async fn enrol_voiceprint_skips_when_reprocess_claim_held() {
         }
     }
 
-    use diarizer::{DiarizerConfig, SpeakerTurn};
+    use diarizer::SpeakerTurn;
     let total_ms = (samples.len() as u64 * 1000) / 16_000;
     let turns = vec![SpeakerTurn {
         start_ms: 0,
         end_ms: total_ms,
         cluster: 1,
     }];
-    let config = DiarizerConfig {
-        num_clusters: None,
-        cluster_threshold: 0.75,
-        min_duration_on: 0.0,
-        min_duration_off: 0.0,
-        min_cluster_share: 0.0,
-        min_cluster_segments: 0,
-        max_speakers: None,
-        multi_speaker_min_share: 0.30,
-    };
 
     let o1 = Arc::clone(&orch);
     let i1 = Arc::clone(&index);
@@ -232,8 +222,7 @@ async fn enrol_voiceprint_skips_when_reprocess_claim_held() {
             &i1,
             meeting_id,
             Box::new(SlowStub),
-            turns,
-            config,
+            Ok(turns),
             orchestrator::ReprocessMode::Explicit,
         )
             .await
@@ -295,7 +284,7 @@ async fn enrol_voiceprint_creates_identity_centroid_contribution() {
 
     // Stage the embedding model into a tempdir model-registry cache so the
     // test orchestrator can resolve it via the standard
-    // `ModelRegistry::list_models` path (mirrors the rediarize.rs staging).
+    // `ModelRegistry::list_models` path.
     use minutist_common::{ModelFileEntry, ModelId, ModelKind, ModelManifestEntry};
     use model_registry::ModelRegistry;
     use tokio::sync::broadcast;
@@ -326,7 +315,7 @@ async fn enrol_voiceprint_creates_identity_centroid_contribution() {
         kind: ModelKind::Diarize,
         purpose: None,
         runtime: Some(minutist_common::ModelRuntime {
-            format: minutist_common::ModelFormat::SherpaOnnx,
+            format: minutist_common::ModelFormat::Onnx,
             weights: onnx_filename.to_string(),
             projector: None,
         }),
@@ -464,7 +453,7 @@ async fn enrol_voiceprint_maps_post_pause_segment_correctly() {
         kind: ModelKind::Diarize,
         purpose: None,
         runtime: Some(minutist_common::ModelRuntime {
-            format: minutist_common::ModelFormat::SherpaOnnx,
+            format: minutist_common::ModelFormat::Onnx,
             weights: onnx_filename.to_string(),
             projector: None,
         }),

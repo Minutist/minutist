@@ -24,7 +24,7 @@ use transcribe_cpp::{
 use crate::routing::Router;
 use crate::{
     check_sample_rate, load_session, map_load_error, map_run_error, require_model_file, run_chunk,
-    user_choice, Backend, MODEL_LOAD_LOCK,
+    user_choice, Backend,
 };
 
 /// Construction inputs for [`SpeechBackend`].
@@ -311,7 +311,7 @@ fn langid_model_id() -> &'static str {
 fn load_langid(lid_path: &Path, backend: Backend) -> AppResult<LangIdSession> {
     let model_id = langid_model_id();
     require_model_file(lid_path, model_id)?;
-    let _load_guard = MODEL_LOAD_LOCK
+    let _load_guard = minutist_common::GGML_LOAD_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 

@@ -33,6 +33,13 @@ Installed Parakeet v3 GGUF models remain available for offline use. Qwen3-ASR is
 
 [Parakeet Ultra](https://huggingface.co/moondream/parakeet-ultra) is Moondream’s post-trained version of [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3). Handy Computer [converted and quantised the weights to Q8_0 GGUF](https://huggingface.co/handy-computer/parakeet-ultra-gguf). The weights use [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), separate from the application licence.
 
+## Speaker labels
+
+After a recording stops, Nemotron 3 Diarization (through transcribe.cpp) labels
+up to eight speakers. A meeting with eight labels shows "8+ speakers", because
+one label can then stand for several people. Live labels during recording are
+provisional. They and voiceprints use a CAM++ embedding model on ONNX Runtime.
+
 ## Architecture
 
 See [`architecture/`](architecture/). The C4 model diagrams and docs there
@@ -72,7 +79,7 @@ crates/
   audio-capture/  cpal capture + device enumeration
   vad-chunker/    Silero VAD + batched-VAD chunking
   asr-transcribe-cpp/  Cohere Transcribe 2, Parakeet Ultra, VoxLingua107 and legacy Parakeet v3
-  diarizer/       sherpa-onnx speaker diarization (opt-in, on by default)
+  diarizer/       speaker diarization: Nemotron 3 offline, CAM++ live labels (on by default)
   summariser/     llama-cpp-2 text-LLM summarisation
   notes-crdt/     Yjs (yrs) notes CRDT + meeting-folder layout (the mobile-cross-compilable leaf)
   persistence/    meeting folders, Opus/AAC audio, transcript/metadata, libsql index, RAG cache
@@ -147,8 +154,8 @@ portability".
 
 ### Integration tests (real models + recordings)
 
-The model-dependent tests (ASR transcription, Gemma summarisation, sherpa
-diarization) are `#[ignore]`/env-gated so the default suite stays fast and
+The model-dependent tests (ASR transcription, Gemma summarisation,
+speaker diarization) are `#[ignore]`/env-gated so the default suite stays fast and
 model-free. To run them directly against real models — the suite that catches
 model-integration bugs (e.g. a chat template the bundled llama.cpp can't render)
 without a full app rebuild:

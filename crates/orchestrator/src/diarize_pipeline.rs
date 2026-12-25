@@ -1,25 +1,19 @@
-//! Diarization split/merge/veto pipeline — shared by the user-triggered
-//! re-diarize pass and the on-stop pass.
+//! The offline diarization pipeline.
 //!
-//! Turns a [`SpeakerTurn`] list + ASR transcript into speaker-lettered
-//! [`Segment`]s: overlays labels, collapses adjacent same-speaker fragments,
-//! and applies the §2.5 prune-veto + #0023 library-informed merge when a
-//! voiceprint gallery is available. [`run_diarization_blocking`] is the
-//! entry point; everything else here is its decomposition.
+//! Turns the diarizer's [`SpeakerTurn`]s plus the ASR transcript into
+//! speaker-lettered [`Segment`]s: overlays labels and collapses adjacent
+//! same-speaker fragments. [`overlay_and_merge`] is the entry point. The
+//! module also holds the transcript-timeline helpers used to carry speaker names
+//! across passes and to select audio for voiceprints.
 //!
 //! Stays inside `orchestrator` rather than the `diarizer` crate because it is
-//! genuinely an orchestration layer: it reads `persistence` (audio + the
-//! stored voiceprint gallery) and drives `orchestrator`'s own pause-clock
-//! helpers (`runner::pause_excluding_segments` et al.) and voiceprint matcher
-//! (`crate::matcher`). `diarizer` itself stays free of `persistence` (see
-//! `architecture/components.md`, "diarizer"); this module is the
-//! orchestrator-side caller that supplies those dependencies to `diarizer`'s
-//! pure primitives (`overlay_speakers`, `merge_adjacent_speakers`).
-
-use std::path::PathBuf;
+//! genuinely an orchestration layer: it reads `persistence` and drives
+//! `orchestrator`'s own pause-clock helpers
+//! (`runner::pause_excluding_segments` et al.). `diarizer` itself stays free of
+//! `persistence` (see `architecture/components.md`, "diarizer").
 
 use diarizer::SpeakerTurn;
-use minutist_common::{AppError, AppResult, MeetingId, Segment};
+use minutist_common::{AppResult, Segment};
 
 use crate::runner;
 
@@ -128,95 +122,6 @@ pub(crate) fn timeline_jaccard(
     }
 }
 
-/// How a diarization pass obtains its turns. Both variants converge on
-/// [`overlay_and_merge`] (the model-free core).
-///
-/// `Production` carries the bundled `SherpaDiarizer`, whose `compute_turns` runs
-/// on the decoded PCM on the blocking thread. `Stub` supplies the turns and
-/// config directly, the seam the default suite uses with no `SherpaDiarizer`.
-pub(crate) enum DiarizationJob {
-    Production {
-        diarizer: diarizer::SherpaDiarizer,
-    },
-    #[cfg(any(test, feature = "test-source"))]
-    Stub {
-        turns: Vec<SpeakerTurn>,
-        config: diarizer::DiarizerConfig,
-    },
-}
-
-/// Decode the meeting's PCM + transcript, resolve the turns + config from `job`,
-/// and run the [`overlay_and_merge`] core, all on a `spawn_blocking` thread.
-///
-/// Returns the segments with `speaker_id` overlaid, the distinct speaker count,
-/// and any vetoed-cluster names `(letter, display_name)` that the caller must
-/// write to `speaker_names` after `finalise_diarization` clears the map.
-///
-/// `prune_veto_extractor` is `Some` when the embedding model is locally available;
-/// `gallery` is the active-model voiceprint library. When either is absent, the
-/// veto pass is skipped (graceful degradation — the prune runs normally). When
-/// both are present, a second `VoiceprintExtractor` pass runs over each low-share
-/// candidate cluster's PCM windows (after `compute_turns`, before `overlay_and_merge`)
-/// to build a centroid and match against the gallery via `matcher::assign_identities`.
-/// Accept-band matches (with the query-side noise guard) produce veto verdicts that
-/// are passed into `overlay_and_merge` so those clusters survive the prune.
-pub(crate) async fn run_diarization_blocking(
-    meeting_dir: PathBuf,
-    job: DiarizationJob,
-    prune_veto_extractor: Option<diarizer::VoiceprintExtractor>,
-    gallery: Vec<persistence::StoredVoiceprint>,
-    meeting_id: MeetingId,
-) -> AppResult<(Vec<Segment>, u32, Vec<(String, String)>)> {
-    tokio::task::spawn_blocking(
-        move || -> AppResult<(Vec<Segment>, u32, Vec<(String, String)>)> {
-            // `persistence` owns the `audio.incomplete` sidecar marking when the
-            // decode is a truncated prefix; the diarizer consumes the PCM as-is.
-            let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
-            let segments = persistence::read_transcript(&meeting_dir)?;
-
-            let (turns, config): (Vec<SpeakerTurn>, diarizer::DiarizerConfig) = match job {
-                DiarizationJob::Production { diarizer } => {
-                    // `compute_turns` runs over the pause-INCLUDING PCM → turn ms are
-                    // on the INCLUDING clock.
-                    let turns = diarizer.compute_turns(&pcm, 16_000)?;
-                    (turns, diarizer.config().clone())
-                }
-                #[cfg(any(test, feature = "test-source"))]
-                DiarizationJob::Stub { turns, config } => (turns, config),
-            };
-
-            // §2.5 prune-veto + #0023 library-informed merge: when the embedding model
-            // is available, run a single extractor pass over all clusters to build
-            // centroids and match against the gallery. The pass produces:
-            // - veto_verdicts: low-share clusters that match an enrolled identity (rescued
-            //   from the prune), passed to overlay_and_merge as veto_ids.
-            // - merge_map: (source→canonical) pairs for clusters that both match the same
-            //   enrolled identity; passed to overlay_speakers so the prune/cap sees the
-            //   combined speech mass.
-            let (veto_verdicts, merge_map): (Vec<(i32, String)>, Vec<(i32, i32)>) =
-                if let Some(extractor) = prune_veto_extractor {
-                    compute_prune_veto_verdicts(
-                        &turns, &pcm, &config, &extractor, &gallery, meeting_id,
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-
-            Ok(overlay_and_merge(
-                &turns,
-                segments,
-                &config,
-                &veto_verdicts,
-                &merge_map,
-            ))
-        },
-    )
-    .await
-    .map_err(|e| AppError::Internal {
-        context: format!("diarization spawn_blocking join failed: {e}"),
-    })?
-}
-
 /// Distinct-label count over the segments (`speaker_id` first-seen order).
 ///
 /// The merge preserves labels, but recomputing from the final list is robust and
@@ -234,61 +139,16 @@ fn distinct_label_count(segments: &[Segment]) -> u32 {
     seen.len() as u32
 }
 
-/// Label and merge the transcript: the blocking, model-free core.
+/// Label and merge the transcript: the model-free core.
 ///
-/// [`diarizer::overlay_speakers`] labels the segments from `turns` (a segment
-/// without word timestamps that spans several speakers is kept whole with
-/// `shared_speakers` set), then [`diarizer::merge_adjacent_speakers`] collapses
-/// VAD/force-split fragments.
-///
-/// `veto_verdicts` is a list of `(cluster_id, display_name)` pairs for low-share
-/// clusters the orchestrator has vetoed from pruning (§2.5 prune-veto). Each
-/// cluster in the list matched an enrolled voiceprint above `T_ACCEPT` (with the
-/// query-side noise guard) and must survive the share prune + cap. After
-/// `overlay_speakers` assigns letters, the cluster→letter map is used to convert
-/// each vetoed cluster id to its final letter and collect `(letter, name)` pairs
-/// returned as the third tuple element so the caller can write them to
-/// `speaker_names` after `finalise_diarization` clears the map.
-///
-/// An empty `veto_verdicts` is the no-veto baseline (the prune runs normally).
-///
-/// `merge_map` is a slice of `(source, canonical)` pairs from the library-informed
-/// merge pass (#0023). An empty slice is the no-merge baseline.
-fn overlay_and_merge(
-    turns: &[SpeakerTurn],
-    segments: Vec<Segment>,
-    config: &diarizer::DiarizerConfig,
-    veto_verdicts: &[(i32, String)],
-    merge_map: &[(i32, i32)],
-) -> (Vec<Segment>, u32, Vec<(String, String)>) {
-    // Extract cluster ids for the veto; names are resolved below once the
-    // cluster→letter map is available.
-    let veto_ids: Vec<i32> = veto_verdicts.iter().map(|(id, _)| *id).collect();
-
-    // Pass veto_ids (enrolled cluster rescue) and merge_map (same-identity cluster
-    // unification, #0023), applied together in a single overlay pass.
-    let (mut segments, _count, cluster_letters) =
-        diarizer::overlay_speakers(turns, segments, config, &veto_ids, merge_map);
-
+/// [`diarizer::overlay_speakers`] labels the segments from `turns`, then
+/// [`diarizer::merge_adjacent_speakers`] collapses VAD/force-split fragments.
+pub(crate) fn overlay_and_merge(turns: &[SpeakerTurn], segments: Vec<Segment>) -> (Vec<Segment>, u32) {
+    let mut segments = diarizer::overlay_speakers(turns, segments);
     // Collapse fragments so a turn reads as one row (#0015 phase 1).
     diarizer::merge_adjacent_speakers(&mut segments, MERGE_GAP_MS);
     let count = distinct_label_count(&segments);
-
-    // Resolve vetoed cluster ids to their assigned letters so the caller can
-    // write the pre-matched names to speaker_names after finalise_diarization clears
-    // the map. Clusters that did not survive (e.g. were absent from the turns and
-    // got no segments) are silently dropped — only present letters carry names.
-    let veto_names: Vec<(String, String)> = veto_verdicts
-        .iter()
-        .filter_map(|(cluster_id, name)| {
-            cluster_letters
-                .iter()
-                .find(|(cid, _)| *cid == *cluster_id)
-                .map(|(_, letter)| (letter.clone(), name.clone()))
-        })
-        .collect();
-
-    (segments, count, veto_names)
+    (segments, count)
 }
 
 /// §2.3.1 word-level speech selection for voiceprint extraction.
@@ -489,8 +349,8 @@ pub(crate) fn voiceprint_windows_for_label(
 /// Build a speaker centroid from non-empty PCM `windows`.
 ///
 /// The common tail of every "segments/turns → PCM windows → centroid"
-/// extraction site (voiceprint enrolment, cross-meeting matching, ephemeral
-/// name-carry matching, and the library-merge prune-veto pass) — those sites
+/// extraction site (voiceprint enrolment, cross-meeting matching, and ephemeral
+/// name-carry matching) — those sites
 /// differ only in how `windows` is gathered and in what they do with an
 /// extraction `Err` (propagate vs. log-and-skip), both left to the caller.
 /// The caller checks `windows.is_empty()` itself: the possible "no usable
@@ -505,270 +365,6 @@ pub(crate) fn centroid_from_windows(
     let window_refs: Vec<&[f32]> = windows.iter().map(|w| w.as_slice()).collect();
     let centroid = extractor.centroid(&window_refs, sample_rate)?;
     Ok((centroid, window_count))
-}
-
-/// Second embedding pass: compute prune-veto verdicts AND the library-informed
-/// merge map in a single extractor pass.
-///
-/// Embeds every cluster from `turns` (not only low-share candidates) so that
-/// `match_each_cluster` can detect when two clusters match the same enrolled
-/// identity. The single extractor pass is reused for both outputs:
-///
-/// - **Veto verdicts** `Vec<(i32, String)>`: clusters that ARE low-share (would
-///   be pruned) AND match an enrolled identity above the accept threshold. These
-///   are returned as `(cluster_id, display_name)` pairs and forwarded to
-///   `overlay_speakers` as `veto_ids`.
-/// - **Merge map** `Vec<(i32, i32)>`: `(source, canonical)` pairs from the
-///   library-informed merge pass (issue #0023). For each enrolled identity matched
-///   by ≥2 clusters, the group merges: canonical = the member with the greatest
-///   speech mass (tie-break: lowest cluster id). Non-canonical members become
-///   sources. The invariant that only same-identity clusters share a canonical is
-///   enforced here: groups are keyed by `identity_id`, so two different identities
-///   can never share a canonical.
-///
-/// `veto_ids` and `merge_map` are derived from the SAME per-cluster match results;
-/// no third extractor pass is added.
-///
-/// When the prune is not active, no cluster is at risk of pruning — veto verdicts
-/// are skipped, but the merge pass still runs (a dominant cluster and another
-/// cluster can both match the same identity even without a prune floor).
-///
-/// Errors in individual cluster embeddings are logged and skipped (best-effort).
-fn compute_prune_veto_verdicts(
-    turns: &[SpeakerTurn],
-    pcm: &[f32],
-    config: &diarizer::DiarizerConfig,
-    extractor: &diarizer::VoiceprintExtractor,
-    gallery: &[persistence::StoredVoiceprint],
-    meeting_id: MeetingId,
-) -> (Vec<(i32, String)>, Vec<(i32, i32)>) {
-    use crate::matcher::{match_each_cluster, QueryCluster};
-
-    if gallery.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    // Tally per-cluster total turn duration + turn count (pause-INCLUDING ms).
-    // All clusters are tallied — not only low-share ones — because the merge pass
-    // needs centroids for every cluster that might share an identity.
-    let mut cluster_ids: Vec<i32> = Vec::new();
-    let mut cluster_dur: Vec<u64> = Vec::new();
-    let mut cluster_turn_count: Vec<usize> = Vec::new();
-    for t in turns {
-        let dur = t.end_ms.saturating_sub(t.start_ms);
-        match cluster_ids.iter().position(|&id| id == t.cluster) {
-            Some(i) => {
-                cluster_dur[i] += dur;
-                cluster_turn_count[i] += 1;
-            }
-            None => {
-                cluster_ids.push(t.cluster);
-                cluster_dur.push(dur);
-                cluster_turn_count.push(1);
-            }
-        }
-    }
-
-    if cluster_ids.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    let total_dur: u64 = cluster_dur.iter().sum();
-
-    // Identify which clusters are low-share (would be pruned without a veto).
-    let prune_active = config.min_cluster_share > 0.0 || config.min_cluster_segments > 0;
-    let is_low_share: Vec<bool> = if prune_active {
-        cluster_ids
-            .iter()
-            .enumerate()
-            .map(|(i, _)| {
-                let share = if total_dur > 0 {
-                    cluster_dur[i] as f32 / total_dur as f32
-                } else {
-                    0.0
-                };
-                let below_share =
-                    config.min_cluster_share > 0.0 && share < config.min_cluster_share;
-                let below_count = config.min_cluster_segments > 0
-                    && cluster_turn_count[i] < config.min_cluster_segments;
-                below_share || below_count
-            })
-            .collect()
-    } else {
-        vec![false; cluster_ids.len()]
-    };
-
-    tracing::debug!(
-        target: "orchestrator",
-        meeting_id = %meeting_id.0,
-        total_clusters = cluster_ids.len(),
-        low_share_count = is_low_share.iter().filter(|&&b| b).count(),
-        "library-merge/prune-veto: running embedding pass for all clusters"
-    );
-
-    // Embed every cluster (not only low-share ones) in one extractor pass.
-    // Turns are on the pause-INCLUDING clock; PCM is pause-INCLUDING — no clock mapper.
-    const SR: u32 = 16_000;
-    let mut queries: Vec<QueryCluster> = Vec::new();
-
-    for &cluster_id in &cluster_ids {
-        let windows: Vec<Vec<f32>> = turns
-            .iter()
-            .filter(|t| t.cluster == cluster_id)
-            .filter_map(|t| {
-                let start_sample = (t.start_ms as usize * SR as usize) / 1000;
-                let end_sample = (t.end_ms as usize * SR as usize) / 1000;
-                if start_sample >= end_sample || end_sample > pcm.len() {
-                    return None;
-                }
-                let window = pcm[start_sample..end_sample].to_vec();
-                if window.is_empty() {
-                    None
-                } else {
-                    Some(window)
-                }
-            })
-            .collect();
-
-        if windows.is_empty() {
-            tracing::debug!(
-                target: "orchestrator",
-                meeting_id = %meeting_id.0,
-                cluster_id,
-                "library-merge/prune-veto: no usable PCM windows for cluster; skipping"
-            );
-            continue;
-        }
-
-        // The noise guard threshold (T_ACCEPT_NOISY vs T_ACCEPT) depends on
-        // window_count; it is applied inside match_each_cluster via the
-        // per-cluster QueryCluster below.
-        let (centroid, window_count) = match centroid_from_windows(extractor, &windows, SR) {
-            Ok(pair) => pair,
-            Err(e) => {
-                tracing::debug!(
-                    target: "orchestrator",
-                    meeting_id = %meeting_id.0,
-                    cluster_id,
-                    error = %e,
-                    "library-merge/prune-veto: centroid extraction failed; skipping"
-                );
-                continue;
-            }
-        };
-
-        queries.push(QueryCluster {
-            label: cluster_id.to_string(),
-            centroid: centroid.vector,
-            window_count,
-        });
-    }
-
-    if queries.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    // Per-cluster best-identity match (collisions allowed) for the merge pass.
-    let per_cluster = match_each_cluster(&queries, gallery);
-
-    // -------------------------------------------------------------------
-    // Derive veto verdicts: low-share clusters with an accept-band match.
-    // -------------------------------------------------------------------
-    // `is_low_share` is indexed by cluster_ids; look up by cluster_id.
-    let veto_verdicts: Vec<(i32, String)> = per_cluster
-        .iter()
-        .filter_map(|(label, matched)| {
-            let (identity_id, _sim) = matched.as_ref()?;
-            let cluster_id: i32 = label.parse().ok()?;
-            // Only veto if this cluster is low-share (would be pruned).
-            let idx = cluster_ids.iter().position(|&id| id == cluster_id)?;
-            if !is_low_share[idx] {
-                return None;
-            }
-            // Resolve display name from gallery.
-            let display_name = gallery
-                .iter()
-                .find(|e| e.identity_id == *identity_id)
-                .map(|e| e.display_name.clone())?;
-            Some((cluster_id, display_name))
-        })
-        .collect();
-
-    if !veto_verdicts.is_empty() {
-        tracing::info!(
-            target: "orchestrator",
-            meeting_id = %meeting_id.0,
-            vetoed_count = veto_verdicts.len(),
-            "prune-veto: enrolled quiet speakers rescued from pruning"
-        );
-    }
-
-    // -------------------------------------------------------------------
-    // Derive merge map: group clusters by matched identity; emit
-    // (source, canonical) pairs for non-canonical members of each group.
-    //
-    // Canonical = the group member with the greatest speech mass
-    // (turn-duration sum from cluster_dur); tie-break = lowest cluster id.
-    // Invariant: groups are keyed by identity_id, so only same-identity
-    // clusters are ever merged.
-    // -------------------------------------------------------------------
-    use minutist_common::VoiceprintIdentityId;
-    // Build identity → Vec<cluster_id> groups from accept-band matches.
-    let mut identity_groups: Vec<(VoiceprintIdentityId, Vec<i32>)> = Vec::new();
-    for (label, matched) in &per_cluster {
-        let Some((identity_id, _)) = matched else {
-            continue;
-        };
-        let cluster_id: i32 = match label.parse() {
-            Ok(id) => id,
-            Err(_) => continue,
-        };
-        match identity_groups.iter_mut().find(|(id, _)| id == identity_id) {
-            Some((_, members)) => members.push(cluster_id),
-            None => identity_groups.push((*identity_id, vec![cluster_id])),
-        }
-    }
-
-    let mut merge_map: Vec<(i32, i32)> = Vec::new();
-    for (_identity_id, members) in &identity_groups {
-        if members.len() < 2 {
-            // Single cluster matched this identity — nothing to merge.
-            continue;
-        }
-        // Canonical = largest speech mass; tie-break = lowest cluster id.
-        let canonical = *members
-            .iter()
-            .max_by(|&&a, &&b| {
-                let dur_a = cluster_ids
-                    .iter()
-                    .position(|&id| id == a)
-                    .map(|i| cluster_dur[i])
-                    .unwrap_or(0);
-                let dur_b = cluster_ids
-                    .iter()
-                    .position(|&id| id == b)
-                    .map(|i| cluster_dur[i])
-                    .unwrap_or(0);
-                dur_a.cmp(&dur_b).then(b.cmp(&a)) // tie: lower id wins (b.cmp(&a) = a < b)
-            })
-            .expect("members is non-empty");
-        for &source in members {
-            if source != canonical {
-                merge_map.push((source, canonical));
-            }
-        }
-    }
-
-    if !merge_map.is_empty() {
-        tracing::info!(
-            target: "orchestrator",
-            meeting_id = %meeting_id.0,
-            merge_count = merge_map.len(),
-            "library-merge: merging same-identity diarizer clusters"
-        );
-    }
-
-    (veto_verdicts, merge_map)
 }
 
 #[cfg(test)]

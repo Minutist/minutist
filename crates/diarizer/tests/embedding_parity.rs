@@ -1,14 +1,16 @@
-//! `diarizer::embedding::EmbeddingModel` against sherpa-onnx's extractor, which
-//! made the voiceprints users have stored. Gated on the real model:
+//! `diarizer::embedding::EmbeddingModel` against vectors made by sherpa-onnx
+//! v1.12.9, which made voiceprints that users have stored. Gated on the real
+//! model:
 //!
 //!   MINUTIST_DIARIZE_EMB_PATH=/path/to/embedding.onnx \
 //!   cargo test -p diarizer --test embedding_parity -- --nocapture
+//!
+//! `fixtures/campplus_sherpa_vectors.f32` holds little-endian `f32` vectors in
+//! the order the test visits its windows.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use diarizer::embedding::EmbeddingModel;
-use sherpa_rs::speaker_id::{EmbeddingExtractor, ExtractorConfig};
 
 const SAMPLE_RATE: u32 = 16_000;
 const MIN_COSINE: f64 = 0.9999;
@@ -65,18 +67,14 @@ fn matches_sherpa_on_whole_files_and_windows() {
         eprintln!("skipping embedding parity: set MINUTIST_DIARIZE_EMB_PATH to run");
         return;
     };
-    let model = PathBuf::from(model);
-
-    let mut ours = EmbeddingModel::open(&model).expect("open with ort");
-    let mut sherpa = EmbeddingExtractor::new(ExtractorConfig {
-        model: model.display().to_string(),
-        ..Default::default()
-    })
-    .expect("open with sherpa");
-    assert_eq!(ours.dim(), sherpa.embedding_size);
+    let mut ours = EmbeddingModel::open(Path::new(&model)).expect("open with ort");
+    let stored = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/campplus_sherpa_vectors.f32"),
+    )
+    .expect("reference vectors");
+    let mut references = stored.chunks_exact(4 * ours.dim());
 
     let mut failures = Vec::new();
-    let (mut sherpa_time, mut our_time, mut count) = (Duration::ZERO, Duration::ZERO, 0u32);
     for path in fixtures() {
         let pcm = read_pcm(&path);
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -86,16 +84,13 @@ fn matches_sherpa_on_whole_files_and_windows() {
             .into_iter()
             .flat_map(|secs| pcm.chunks_exact((secs * SAMPLE_RATE as f32) as usize));
         for window in std::iter::once(pcm.as_slice()).chain(windows) {
-            let start = Instant::now();
-            let reference = sherpa
-                .compute_speaker_embedding(window.to_vec(), SAMPLE_RATE)
-                .expect("sherpa embedding");
-            sherpa_time += start.elapsed();
-            let start = Instant::now();
+            let reference: Vec<f32> = references
+                .next()
+                .expect("a reference vector per window")
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
             let embedding = ours.embed(window).expect("ort embedding");
-            our_time += start.elapsed();
-            count += 1;
-
             let (cosine, diff) = compare(&reference, &embedding);
             worst_cosine = worst_cosine.min(cosine);
             worst_diff = worst_diff.max(diff);
@@ -106,10 +101,6 @@ fn matches_sherpa_on_whole_files_and_windows() {
             failures.push(name);
         }
     }
-    eprintln!(
-        "{count} embeddings, mean time: sherpa {:?}, ort {:?}",
-        sherpa_time / count,
-        our_time / count
-    );
+    assert!(references.next().is_none(), "unused reference vectors");
     assert!(failures.is_empty(), "diverged from sherpa: {failures:?}");
 }

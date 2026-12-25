@@ -1,7 +1,7 @@
 //! Integration tests for WU4 — `Orchestrator::reprocess` with voiceprint re-map.
 //!
 //! Tests the clear-then-restore-matched behaviour that replaces the unconditional
-//! `speaker_names.clear()` inside `rediarize_inner`. When voiceprint enrolment is
+//! `speaker_names.clear()` after diarization. When voiceprint enrolment is
 //! enabled, a reprocess restores names to clusters that pass the timeline-coherence
 //! or (when the embedding model is available) centroid match. When disabled, the
 //! existing `clear()` fires unchanged.
@@ -31,7 +31,7 @@
 
 use std::sync::Arc;
 
-use diarizer::{DiarizerConfig, SpeakerTurn};
+use diarizer::SpeakerTurn;
 use minutist_common::{AppResult, AsrBackend, AudioChunk, Segment};
 use orchestrator::test_support::{build_meeting, load_fixture_wav, test_orchestrator};
 use orchestrator::ReprocessMode;
@@ -57,21 +57,6 @@ impl AsrBackend for StubAsrBackend {
             shared_speakers: Vec::new(),
             asr: None,
         }])
-    }
-}
-
-/// A `DiarizerConfig` with only labelling active (no prune, no cap).
-/// Single-cluster recordings letter every segment "A".
-fn label_only_config() -> DiarizerConfig {
-    DiarizerConfig {
-        num_clusters: None,
-        cluster_threshold: 0.75,
-        min_duration_on: 0.0,
-        min_duration_off: 0.0,
-        min_cluster_share: 0.0,
-        min_cluster_segments: 0,
-        max_speakers: None,
-        multi_speaker_min_share: 0.30,
     }
 }
 
@@ -144,14 +129,12 @@ async fn reprocess_clears_speaker_names_when_enrolment_disabled() {
         text: "fresh transcript".into(),
     };
     let turns = vec![]; // stub diarizer will label fresh segments
-    let config = label_only_config();
 
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        turns,
-        config,
+        Ok(turns),
         ReprocessMode::Explicit,
     )
     .await
@@ -218,14 +201,12 @@ async fn reprocess_remap_preserves_matched_names_from_ephemeral() {
     // Supply a single-cluster turn covering the whole fixture so the stub
     // diarizer labels every fresh VAD segment as cluster 0 → "A".
     let turns = vec![whole_audio_turn()];
-    let config = label_only_config();
 
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        turns,
-        config,
+        Ok(turns),
         ReprocessMode::Explicit,
     )
     .await
@@ -253,8 +234,8 @@ async fn reprocess_remap_preserves_matched_names_from_ephemeral() {
 /// there are no old names at all, the re-map is a no-op and speaker_names stays
 /// empty even with enrolment enabled.
 ///
-/// A true disjoint-timeline test would require a custom DiarizationJob variant that
-/// places the new segments at a different time range than the stale transcript's
+/// A true disjoint-timeline test would need turns that
+/// place the new segments at a different time range than the stale transcript's
 /// segments. That is tested indirectly by `reprocess_remap_handles_empty_old_speaker_names`.
 #[tokio::test(flavor = "multi_thread")]
 async fn reprocess_remap_rejects_mismatched_fresh_clusters() {
@@ -289,14 +270,12 @@ async fn reprocess_remap_rejects_mismatched_fresh_clusters() {
         text: "different speaker".into(),
     };
     let turns = vec![];
-    let config = label_only_config();
 
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        turns,
-        config,
+        Ok(turns),
         ReprocessMode::Explicit,
     )
     .await
@@ -352,14 +331,12 @@ async fn reprocess_remap_handles_label_remapping() {
     };
     // Whole-audio single-cluster turn → all fresh segments labelled "A".
     let turns = vec![whole_audio_turn()];
-    let config = label_only_config();
 
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        turns,
-        config,
+        Ok(turns),
         ReprocessMode::Explicit,
     )
     .await
@@ -411,15 +388,13 @@ async fn reprocess_remap_handles_empty_old_speaker_names() {
         text: "fresh text".into(),
     };
     let turns = vec![];
-    let config = label_only_config();
 
     // Should not panic even with empty old speaker_names.
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        turns,
-        config,
+        Ok(turns),
         ReprocessMode::Explicit,
     )
     .await
@@ -478,7 +453,6 @@ async fn reprocess_remap_path_is_active_when_enrolment_enabled() {
         text: "test".into(),
     };
     let turns = vec![whole_audio_turn()];
-    let config = label_only_config();
 
     // The reprocess should complete successfully with the ephemeral re-map path active.
     let result = orch
@@ -486,8 +460,7 @@ async fn reprocess_remap_path_is_active_when_enrolment_enabled() {
             &index,
             meeting_id,
             Box::new(backend),
-            turns,
-            config,
+            Ok(turns),
             ReprocessMode::Explicit,
         )
         .await;
@@ -561,14 +534,12 @@ async fn reprocess_remap_split_old_label_partially_restores() {
             cluster: 1,
         },
     ];
-    let config = label_only_config();
 
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        turns,
-        config,
+        Ok(turns),
         ReprocessMode::Explicit,
     )
     .await
@@ -631,14 +602,12 @@ async fn reprocess_clears_speaker_names_unconditionally_when_enrolment_disabled(
         text: "unchanged".into(),
     };
     let turns = vec![whole_audio_turn()];
-    let config = label_only_config();
 
     orch.reprocess_with_inputs(
         &index,
         meeting_id,
         Box::new(backend),
-        turns,
-        config,
+        Ok(turns),
         ReprocessMode::Explicit,
     )
     .await
@@ -693,7 +662,6 @@ async fn reprocess_remap_degrades_gracefully_if_stale_transcript_unreadable() {
         text: "fresh".into(),
     };
     let turns = vec![whole_audio_turn()];
-    let config = label_only_config();
 
     // The reprocess should not panic or error out — it should degrade gracefully.
     // The exact behaviour (clear or skip names) is implementation-dependent, but
@@ -703,8 +671,7 @@ async fn reprocess_remap_degrades_gracefully_if_stale_transcript_unreadable() {
             &index,
             meeting_id,
             Box::new(backend),
-            turns,
-            config,
+            Ok(turns),
             ReprocessMode::Explicit,
         )
         .await;

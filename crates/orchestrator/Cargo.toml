@@ -16,11 +16,11 @@ publish.workspace = true
 # writing) — test_support's load_fixture_wav/build_meeting need them, and they
 # have no reason to link into a production build otherwise.
 test-source = ["audio-capture/test-source", "dep:hound", "dep:serde_json"]
-# GPU acceleration backends for transcribe.cpp. Diarizer remains CUDA-only.
+# GPU acceleration backends for transcribe.cpp.
 vulkan = ["asr-transcribe-cpp/vulkan"]
 metal = ["asr-transcribe-cpp/metal"]
 rocm = ["asr-transcribe-cpp/rocm"]
-cuda = ["asr-transcribe-cpp/cuda", "diarizer/cuda"]
+cuda = ["asr-transcribe-cpp/cuda"]
 
 [dependencies]
 minutist-common = { path = "../common" }
@@ -56,7 +56,6 @@ persistence = { path = "../persistence" }
 # rather than through `persistence`'s re-export. Not a production edge.
 notes-crdt = { path = "../notes-crdt" }
 settings = { path = "../settings" }
-sha2 = { workspace = true }
 audiopus = { workspace = true }
 ogg = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
@@ -83,10 +82,6 @@ required-features = ["test-source"]
 
 [[test]]
 name = "re_transcribe"
-required-features = ["test-source"]
-
-[[test]]
-name = "rediarize"
 required-features = ["test-source"]
 
 [[test]]

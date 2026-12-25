@@ -14,7 +14,8 @@ Sources:
   `ui/node_modules` (run `npm ci` first).
 - Native binaries and vendored code with no licence file in any package:
   `packaging/notices/manifest.toml`.
-- Models: `resources/models.json`, plus the attribution text in `README.md`.
+- Models: `resources/models.json`, plus the attribution text in `README.md` and
+  the licence texts some models require in `packaging/notices/`.
 
 A package that ships no licence file gets the standard SPDX text, taken from
 `LICENSES/` or `packaging/notices/spdx/`. Generation fails if neither has it.
@@ -75,6 +76,15 @@ MODEL_LICENCE_URLS = {
     "apache-2.0": "https://www.apache.org/licenses/LICENSE-2.0",
     "cc-by-4.0": "https://creativecommons.org/licenses/by/4.0/",
     "mit": "https://opensource.org/license/mit",
+    "openmdw-1.1": "https://openmdw.ai/license/1-1/",
+}
+# Models whose licence requires the agreement and notices to travel with them,
+# as paths under packaging/notices/.
+MODEL_TEXTS = {
+    "nemotron-3-diarization-q8_0": [
+        "nemotron-3-diarization/LICENSE",
+        "nemotron-3-diarization/NOTICE",
+    ],
 }
 # Attribution for CC BY models. Parakeet Ultra's comes from README.md.
 MODEL_ATTRIBUTION = {
@@ -322,13 +332,15 @@ def readme_paragraph(prefix: str) -> str:
     fail(f"README.md has no attribution paragraph starting {prefix!r}")
 
 
-def models_section() -> list[str]:
+def models_section() -> tuple[list[str], list[dict]]:
+    """The model list, and the models whose licence texts are reproduced."""
     catalogue = json.loads((ROOT / "resources" / "models.json").read_text(encoding="utf-8"))
     lines = [
         "These models are not part of the app package. Minutist downloads them",
         "separately, from the repositories listed here, each under its own licence.",
         "",
     ]
+    with_texts = []
     for model in catalogue["models"]:
         model_id, licence = model["id"], model["license"]
         if licence not in MODEL_LICENCE_URLS:
@@ -343,8 +355,15 @@ def models_section() -> list[str]:
             lines.append(f"  Attribution: {MODEL_ATTRIBUTION[model_id]}")
         elif licence.startswith("cc-by"):
             fail(f"model {model_id} is {licence} and has no attribution text")
+        if model_id in MODEL_TEXTS:
+            paths = [NOTICES / file for file in MODEL_TEXTS[model_id]]
+            with_texts.append({
+                "name": model["display_name"],
+                "version": "model",
+                "texts": [(path.name, read_text(path)) for path in paths],
+            })
         lines.append("")
-    return lines
+    return lines, with_texts
 
 
 # --- Output -----------------------------------------------------------------
@@ -370,7 +389,8 @@ def generate() -> tuple[str, list[dict], list[dict], list[dict]]:
         "",
     ]
     out += heading("Models")
-    out += models_section()
+    model_lines, models = models_section()
+    out += model_lines
 
     out += heading("Native libraries, vendored code and bundled models")
     for c in native:
@@ -388,7 +408,7 @@ def generate() -> tuple[str, list[dict], list[dict], list[dict]]:
 
     # Texts that differ only in layout are one text; the first copy is printed.
     texts: dict[str, tuple[str, list[str]]] = {}
-    for item in (*native, *crates, *npm):
+    for item in (*models, *native, *crates, *npm):
         for source, text in item["texts"]:
             _, users = texts.setdefault(" ".join(text.split()), (text, []))
             users.append(f"{item['name']} {item['version']} ({source})")

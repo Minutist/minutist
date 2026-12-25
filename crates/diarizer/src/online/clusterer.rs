@@ -1,28 +1,8 @@
 //! Pure, FFI-free online speaker clusterer.
 //!
 //! Running-mean centroids + cosine similarity + sticky first-seen ordering.
-//! Holds NO sherpa state, so the clustering logic is fully unit-testable with
-//! synthetic `f32` vectors (mirrors the model-free suite in `lib.rs`). The
-//! sherpa `EmbeddingExtractor` lives one layer up in [`crate::online`]; this
-//! module never crosses into FFI.
-//!
-//! ## Why a pure clusterer rather than sherpa's `EmbeddingManager`
-//!
-//! The `EmbeddingManager` API in sherpa-rs 0.6.8 is unsuitable on three
-//! independent counts, all verified in its source (`embedding_manager.rs`):
-//! 1. NO running-mean centroids — `add(name, &mut [f32])` stores ONE vector
-//!    per name and rejects a duplicate name; there is no exposed remove or
-//!    update, so a centroid cannot evolve as more audio for a speaker arrives.
-//! 2. `search`/`get_best_matches` take the address of a temporary `Vec`
-//!    (`embedding.to_owned().as_mut_ptr()`) that is dropped before/while the C
-//!    call reads it — a use-after-free on the hot live path.
-//! 3. Every method crosses into `sherpa_rs_sys`, so the clustering logic could
-//!    never be exercised with synthetic vectors in the default (no-model) test
-//!    suite, which is this crate's established convention.
-//!
-//! The pure clusterer owns the centroid-update rule the design requires and is
-//! deterministic, FFI-free, and unit-testable. Sherpa is used ONLY for the
-//! embedding extraction, the one thing that genuinely needs the model.
+//! Holds no model, so it is tested with synthetic vectors. Embeddings are
+//! extracted one layer up, in [`crate::online`].
 
 use minutist_common::AppResult;
 
@@ -34,11 +14,8 @@ use crate::Error;
 /// (below it they merge), which maximises single-speaker merging — at 0.25 a
 /// real single-speaker recording resolves to 1, two distinct speakers to 2, a
 /// single-speaker control to 1. The old 0.5 badly over-split (a single speaker
-/// became 6 live labels). NOTE: this is a *similarity* (higher => more
-/// speakers), the OPPOSITE orientation to the offline
-/// `DiarizerConfig::cluster_threshold` (a *distance*). The greedy online path
-/// has little margin here; live labels are provisional and the authoritative
-/// on-stop `SherpaDiarizer` pass corrects them.
+/// became 6 live labels). The greedy online path has little
+/// margin here; the pass over the finished recording replaces these labels.
 const DEFAULT_SIMILARITY_THRESHOLD: f32 = 0.25;
 
 /// Configuration for the online sticky-label clusterer.
@@ -76,7 +53,7 @@ pub struct ClusterAssignment {
 }
 
 /// Pure, FFI-free online speaker clusterer: running-mean centroids, cosine
-/// similarity, sticky first-seen ordering. Holds NO sherpa state.
+/// similarity, sticky first-seen ordering.
 #[derive(Debug, Default)]
 pub struct OnlineClusterer {
     config: OnlineClustererConfig,

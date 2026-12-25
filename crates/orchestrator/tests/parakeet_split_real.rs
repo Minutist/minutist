@@ -8,13 +8,12 @@
 //! native word timestamps.
 //!
 //! Gated on `MINUTIST_RECORDINGS_DIR` + `MINUTIST_TC_PARAKEET_PATH` +
-//! `MINUTIST_DIARIZE_SEG_PATH` + `MINUTIST_DIARIZE_EMB_PATH`; skips cleanly
-//! otherwise.
+//! `MINUTIST_DIARIZE_MODEL_PATH`; skips cleanly otherwise.
 
 use std::path::{Path, PathBuf};
 
 use asr_transcribe_cpp::{Backend, ParakeetBackend, ParakeetConfig};
-use diarizer::{DiarizerConfig, SherpaDiarizer};
+use diarizer::NemotronDiarizer;
 use minutist_common::{AsrBackend, AudioChunk, Segment};
 use persistence::read_audio_pcm;
 use vad_chunker::{default_model_path, VadChunker, VadConfig, VadEvent};
@@ -98,22 +97,18 @@ fn parakeet_segments(pcm: &[f32], parakeet_path: &str) -> Vec<Segment> {
 
 #[test]
 #[ignore = "model-gated: set MINUTIST_RECORDINGS_DIR + MINUTIST_TC_PARAKEET_PATH + \
-            MINUTIST_DIARIZE_SEG_PATH + MINUTIST_DIARIZE_EMB_PATH"]
+            MINUTIST_DIARIZE_MODEL_PATH"]
 fn parakeet_split_on_real_recording() {
-    let (recordings, parakeet_path, seg, emb) = match (
+    let (Some(recordings), Some(parakeet_path), Some(diarize_path)) = (
         env_ne("MINUTIST_RECORDINGS_DIR"),
         env_ne("MINUTIST_TC_PARAKEET_PATH"),
-        env_ne("MINUTIST_DIARIZE_SEG_PATH"),
-        env_ne("MINUTIST_DIARIZE_EMB_PATH"),
-    ) {
-        (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
-        _ => {
-            eprintln!(
-                "skipping: set MINUTIST_RECORDINGS_DIR + MINUTIST_TC_PARAKEET_PATH \
-                 + MINUTIST_DIARIZE_SEG_PATH + MINUTIST_DIARIZE_EMB_PATH"
-            );
-            return;
-        }
+        env_ne("MINUTIST_DIARIZE_MODEL_PATH"),
+    ) else {
+        eprintln!(
+            "skipping: set MINUTIST_RECORDINGS_DIR + MINUTIST_TC_PARAKEET_PATH \
+             + MINUTIST_DIARIZE_MODEL_PATH"
+        );
+        return;
     };
 
     // `MINUTIST_RECORDING_ID` targets a specific meeting (busy/multi-speaker
@@ -157,25 +152,26 @@ fn parakeet_split_on_real_recording() {
     );
     assert!(with_words > 0, "Parakeet must emit word timestamps");
 
-    // 2. Diarize + split with the production default config, then the SAME turns
-    //    with the split disabled (multi_speaker_min_share = 0.0) as a baseline.
-    //    Splitting only grows the list, so (split ON) >= (split OFF); the delta is
-    //    the number of segments the Parakeet word-split produced on real audio.
-    let diar = SherpaDiarizer::open(Path::new(&seg), Path::new(&emb), DiarizerConfig::default())
-        .expect("open diarizer");
+    // 2. Diarize and overlay. Splitting only grows the list, and the input
+    //    length is the no-split count.
+    let diar = NemotronDiarizer::open(Path::new(&diarize_path), diarizer::Backend::Auto).expect("open diarizer");
     let input_len = para.len();
-    let (split_on, count_on) = diar
-        .assign_speakers(&pcm, 16_000, para)
-        .expect("assign_speakers");
+    let turns = diar.compute_turns(&pcm, 16_000).expect("compute turns");
+    let split_on = diarizer::overlay_speakers(&turns, para);
+    let mut speakers: Vec<&str> = split_on
+        .iter()
+        .filter_map(|s| s.speaker_id.as_deref())
+        .collect();
+    speakers.sort_unstable();
+    speakers.dedup();
 
     // overlay_speakers only ever KEEPS (1) or SPLITS (N) each input segment, so
     // the output is never shorter than the input; the delta is the number of
-    // sub-segments the Parakeet word-split produced on real audio (no separate
-    // split-off pass needed — the input length IS the no-split count).
+    // sub-segments the Parakeet word-split produced on real audio.
     let added = split_on.len() as i64 - input_len as i64;
     eprintln!(
         "diarize+split: {} speakers | {} input segs -> {} output segs (+{} from word-splits)",
-        count_on,
+        speakers.len(),
         input_len,
         split_on.len(),
         added
@@ -186,7 +182,7 @@ fn parakeet_split_on_real_recording() {
     );
 
     // Every emitted segment that got a label is single-speaker by construction
-    // (split sub-segments carry one cluster). Report the labelled coverage; a
+    // (split sub-segments carry one speaker). Report the labelled coverage; a
     // split sub-segment must carry no multi-speaker flag.
     let labelled = split_on.iter().filter(|s| s.speaker_id.is_some()).count();
     let flagged = split_on
@@ -214,8 +210,8 @@ fn parakeet_split_on_real_recording() {
         }
     } else {
         eprintln!(
-            "NOTE: no word-split fired on this recording (no VAD segment spanned >=2 \
-             surviving speakers above the 30% share). Try a busier recording."
+            "NOTE: no word-split fired on this recording (no VAD segment changed \
+             speaker). Try a busier recording."
         );
     }
 }

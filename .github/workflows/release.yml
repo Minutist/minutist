@@ -120,22 +120,20 @@ jobs:
         with:
           toolchain: ${{ steps.rust-version.outputs.channel }}
 
-      # sherpa-rs and ort download prebuilt shared libraries at build time into
-      # platform-specific cache dirs outside the cargo target tree (see the
+      # ort-sys downloads the static ONNX Runtime library at build time into a
+      # platform-specific cache dir outside the cargo target tree (see the
       # same note in build.yml). A `target/`-only cache hit can leave a build
       # script's fingerprint "clean" without ever re-running it on a fresh
       # runner, so its cached link-search paths point at files that were
-      # never actually downloaded here — a hard link failure (missing
-      # onnxruntime/cargs libs), not just a slow rebuild. Tying these dirs to
-      # the same cache key closes that gap.
+      # never actually downloaded here: a hard link failure, not just a slow
+      # rebuild. Tying these dirs to the same cache key closes that gap.
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           save-if: false
           cache-directories: |
-            ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
-            ~/Library/Caches/sherpa-rs
             ~/Library/Caches/ort.pyke.io
 
       - name: Set up Node
@@ -197,17 +195,14 @@ jobs:
           set_if_nonempty APPLE_PASSWORD "$INPUT_APPLE_PASSWORD"
           set_if_nonempty APPLE_TEAM_ID "$INPUT_APPLE_TEAM_ID"
 
-      # Warm the sherpa/onnxruntime caches and export the loader path so
-      # linuxdeploy embeds those libs in the published AppImage. Without this the
-      # downloaded artefact's loader cannot resolve libsherpa-onnx-c-api.so and
-      # fails to start on a clean machine. Shared with build.yml via the
-      # composite action so the two workflows cannot drift; see
+      # Export the loader path so linuxdeploy embeds the transcribe.cpp libs in
+      # the published AppImage. Without this the downloaded artefact fails to
+      # start on a clean machine. Shared with build.yml via the composite action
+      # so the two workflows cannot drift; see
       # .github/actions/linux-bundle-prep/action.yml.
       - name: Linux bundle prep
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-bundle-prep
-        with:
-          features: ${{ matrix.features }}
 
       # Build + sign + bundle, then create/attach to the GitHub Release named
       # after the pushed tag. includeUpdaterJson:true emits latest.json so
@@ -302,9 +297,9 @@ jobs:
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           save-if: false
           cache-directories: |
-            ~/AppData/Local/sherpa-rs
             ~/AppData/Local/ort.pyke.io
 
       - name: Set up Node
@@ -328,7 +323,7 @@ jobs:
           if (Test-Path $root) {
             Get-ChildItem -LiteralPath $root -Filter '*.dll' -File | Remove-Item -Force
           }
-          cargo clean -p sherpa-rs-sys -p ort-sys -p transcribe-cpp-sys
+          cargo clean -p ort-sys -p transcribe-cpp-sys
           if ($LASTEXITCODE -ne 0) { throw 'Could not refresh native dependency staging' }
 
       - name: Build Windows executable
@@ -442,8 +437,7 @@ jobs:
           }
           $dlls = @(Get-ChildItem -LiteralPath $root -Filter '*.dll' -File)
           foreach ($required in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
-              'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll',
-              'cargs.dll', 'onnxruntime.dll')) {
+              'ggml-vulkan.dll')) {
             if (-not ($dlls.Name -contains $required)) { throw "Missing runtime DLL: $required" }
           }
           foreach ($dll in $dlls) {

@@ -103,13 +103,12 @@ export async function openMeetingFolder(meetingId: MeetingId): Promise<void> {
  * testing policy); they do not fake the generated bindings file.
  *
  * The backend (`Orchestrator::reprocess`) re-runs ASR over the complete
- * `audio.opus` (rewriting `transcript.json`), then runs the `SherpaDiarizer`
- * over the FRESH transcript and finalises once — updating `metadata.json`'s
+ * `audio.opus`, then labels the speakers of the fresh text and writes once — updating `metadata.json`'s
  * `speaker_count` + `diarizer`, refreshing the index row, and emitting
  * `AppEvent::TranscriptSegment` + `AppEvent::DiarizationComplete` on the shared
  * bus. The diarize step clears `metadata.json`'s `speaker_names` (re-lettering
  * can change who each label is), so any user-assigned speaker names are reset.
- * Long-running (ASR + sherpa inference on `spawn_blocking` tasks); resolves once
+ * Long-running (ASR + diarization on `spawn_blocking` tasks); resolves once
  * the whole pass completes. Refuses unless the recorder is `Idle`.
  */
 export async function reprocess(meetingId: MeetingId): Promise<void> {

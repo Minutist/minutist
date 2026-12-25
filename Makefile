@@ -67,7 +67,7 @@ test-integration-asr: ## Gated ASR tests (real transcribe.cpp models)
 	set -a; . ./$(TEST_ENV); set +a; \
 		$(CARGO) test -p asr-transcribe-cpp $(ARGS) -- --include-ignored
 
-test-integration-diarize: ## Gated diarization tests (real ONNX models)
+test-integration-diarize: ## Gated diarization tests (real models)
 	@test -f $(TEST_ENV) || { echo "Missing $(TEST_ENV)"; exit 1; }
 	set -a; . ./$(TEST_ENV); set +a; \
 		$(CARGO) test -p diarizer -p orchestrator $(ARGS) -- --include-ignored

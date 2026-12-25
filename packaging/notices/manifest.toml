@@ -6,159 +6,10 @@
 # version: generation fails when the resolved version differs, so a dependency
 # bump cannot leave an outdated notice behind.
 
-# --- sherpa-onnx prebuilt libraries (tag v1.12.9, from sherpa-rs-sys dist.json) ---
-
-[[component]]
-name = "sherpa-onnx"
-version = "v1.12.9"
-license = "Apache-2.0"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/k2-fsa/sherpa-onnx/tree/v1.12.9"
-files = ["sherpa-onnx/LICENSE"]
-
-[[component]]
-name = "ONNX Runtime (shared library shipped with sherpa-onnx)"
-version = "v1.17.1"
-license = "MIT"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/microsoft/onnxruntime/tree/v1.17.1"
-files = ["onnxruntime-1.17.1/LICENSE", "onnxruntime-1.17.1/ThirdPartyNotices.txt"]
-
-[[component]]
-name = "cargs (Windows)"
-version = "v1.0.3"
-license = "MIT"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/likle/cargs/tree/v1.0.3"
-files = ["cargs/LICENSE.md"]
-
-# Libraries statically linked into the sherpa-onnx-c-api library. Versions are
-# the ones pinned by sherpa-onnx v1.12.9's cmake/ directory.
-
-[[component]]
-name = "eSpeak NG"
-version = "f6fed6c58b5e0998b8e68c6610125e2d07d595a7"
-license = "GPL-3.0-or-later"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/espeak-ng/tree/f6fed6c58b5e0998b8e68c6610125e2d07d595a7"
-files = ["espeak-ng/COPYING", "espeak-ng/COPYING.APACHE", "espeak-ng/COPYING.BSD2", "espeak-ng/COPYING.UCD"]
-
-[[component]]
-name = "piper-phonemize"
-version = "78a788e0b719013401572d70fef372e77bff8e43"
-license = "MIT"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/piper-phonemize/tree/78a788e0b719013401572d70fef372e77bff8e43"
-files = ["piper-phonemize/LICENSE.md"]
-
-[[component]]
-name = "uni-algo (in piper-phonemize)"
-version = "as bundled"
-license = "MIT OR Unlicense"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/piper-phonemize/tree/78a788e0b719013401572d70fef372e77bff8e43/licenses/uni-algo"
-files = ["uni-algo/LICENSE.md"]
-
-[[component]]
-name = "JSON for Modern C++ (nlohmann/json)"
-version = "v3.11.2 and v3.12.0"
-license = "MIT"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/nlohmann/json/blob/v3.12.0/LICENSE.MIT"
-files = ["nlohmann-json/LICENSE.MIT"]
-
-[[component]]
-name = "kaldi-native-fbank"
-version = "v1.21.3"
-license = "Apache-2.0"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/kaldi-native-fbank/tree/v1.21.3"
-files = ["kaldi-native-fbank/LICENSE"]
-
-[[component]]
-name = "KISS FFT"
-version = "febd4caeed32e33ad8b2e0bb5ea77542c40f18ec"
-license = "BSD-3-Clause"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/mborgerding/kissfft/tree/febd4caeed32e33ad8b2e0bb5ea77542c40f18ec"
-files = ["kissfft/COPYING", "kissfft/BSD-3-Clause"]
-
-[[component]]
-name = "kaldi-decoder"
-version = "v0.2.6"
-license = "Apache-2.0"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/k2-fsa/kaldi-decoder/tree/v0.2.6"
-files = ["kaldi-decoder/LICENSE"]
-
-[[component]]
-name = "kaldifst"
-version = "v1.7.13"
-license = "Apache-2.0"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/k2-fsa/kaldifst/tree/v1.7.13"
-files = ["kaldifst/LICENSE"]
-
-[[component]]
-name = "OpenFst"
-version = "sherpa-onnx-2024-06-19"
-license = "Apache-2.0"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/openfst/tree/sherpa-onnx-2024-06-19"
-files = ["openfst/COPYING"]
-
-[[component]]
-name = "Eigen"
-version = "3.4.0"
-license = "MPL-2.0"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://gitlab.com/libeigen/eigen/-/tree/3.4.0"
-files = ["eigen/COPYING.README", "eigen/COPYING.MPL2"]
-
-[[component]]
-name = "simple-sentencepiece"
-version = "v0.7"
-license = "Apache-2.0"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/pkufool/simple-sentencepiece/tree/v0.7"
-files = ["simple-sentencepiece/LICENSE"]
-
-[[component]]
-name = "darts-clone (in simple-sentencepiece)"
-version = "0.32"
-license = "BSD-2-Clause"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/pkufool/simple-sentencepiece/blob/v0.7/ssentencepiece/csrc/darts.h"
-files = ["darts-clone/darts.h.LICENSE"]
-
-[[component]]
-name = "cppjieba"
-version = "sherpa-onnx-2024-04-19"
-license = "MIT"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/cppjieba/tree/sherpa-onnx-2024-04-19"
-files = ["cppjieba/LICENSE"]
-
-[[component]]
-name = "limonp (in cppjieba)"
-version = "as bundled"
-license = "MIT"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/cppjieba/tree/sherpa-onnx-2024-04-19/deps/limonp"
-files = ["limonp/LICENSE"]
-
-[[component]]
-name = "hclust-cpp (fastcluster)"
-version = "2024-09-29"
-license = "BSD-2-Clause"
-crate = "sherpa-rs-sys@0.6.8"
-source = "https://github.com/csukuangfj/hclust-cpp/tree/2024-09-29"
-files = ["hclust-cpp/LICENSE"]
-
 # --- Statically linked by ort-sys ---
 
 [[component]]
-name = "ONNX Runtime (statically linked, voice activity detection)"
+name = "ONNX Runtime (statically linked)"
 version = "v1.24.2"
 license = "MIT"
 crate = "ort-sys@2.0.0-rc.12"
@@ -198,6 +49,14 @@ license = "Unlicense OR MIT-0"
 crate = "llama-cpp-sys-2@0.1.154"
 source = "vendor/llama-cpp-sys-2/llama.cpp/vendor/miniaudio/miniaudio.h"
 files = ["miniaudio/miniaudio.h.LICENSE"]
+
+[[component]]
+name = "JSON for Modern C++ (nlohmann/json, in llama.cpp)"
+version = "as bundled"
+license = "MIT"
+crate = "llama-cpp-sys-2@0.1.154"
+source = "vendor/llama-cpp-sys-2/llama.cpp/vendor/nlohmann/json.hpp"
+files = ["nlohmann-json/LICENSE.MIT"]
 
 [[component]]
 name = "subprocess.h (in llama.cpp)"

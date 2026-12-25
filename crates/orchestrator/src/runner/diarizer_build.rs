@@ -1,76 +1,53 @@
-//! Construction of the offline (on-stop / re-diarize) and live (Phase B) diarizer instances from the model registry.
+//! Construction of the offline (post-recording) and live (Phase B) diarizer instances from the model registry.
 
 use super::*;
-/// Resolve only weights declared for the sherpa-onnx runtime.
-pub(crate) fn diarizer_weights(
+
+/// Resolve only weights declared as `format`.
+fn declared_weights(
     entry: &minutist_common::ModelManifestEntry,
     dir: &std::path::Path,
+    format: minutist_common::ModelFormat,
 ) -> AppResult<std::path::PathBuf> {
-    if entry.runtime.as_ref().map(|runtime| runtime.format)
-        != Some(minutist_common::ModelFormat::SherpaOnnx)
-    {
+    if entry.runtime.as_ref().map(|runtime| runtime.format) != Some(format) {
         return Err(AppError::ModelLoad {
             model_id: entry.id.0.clone(),
-            context: "diarization requires declared sherpa_onnx runtime".into(),
+            context: format!("diarization requires a declared {format:?} runtime"),
         });
     }
     entry.weights_path(dir)
 }
 
-/// Lazily build the production `SherpaDiarizer`, mirroring
-/// [`build_asr_backend_for_retranscribe`].
-///
-/// Resolves both diarize model directories via `ModelRegistry::ensure`
-/// (downloading + hash-verifying when absent), resolves their declared weights,
-/// and opens a `SherpaDiarizer` over the
-/// `(segmentation, embedding)` pair with `DiarizerConfig::default()`.
-///
-/// Unlike the ASR runtime, the model directories are *ensured* (not merely
-/// checked for `Available`): both the on-stop pass and the user-triggered
-/// re-diarize are explicit operations, so a missing model is a downloadable
-/// dependency rather than a best-effort skip. A resolution / load failure is an
-/// error (`AppError::ModelLoad` / the registry's download error), surfaced to
-/// the caller.
-pub(crate) async fn build_diarizer(
+/// Weights of the speaker-embedding model, which must be declared ONNX.
+pub(crate) fn embedding_weights(
+    entry: &minutist_common::ModelManifestEntry,
+    dir: &std::path::Path,
+) -> AppResult<std::path::PathBuf> {
+    declared_weights(entry, dir, minutist_common::ModelFormat::Onnx)
+}
+
+/// Resolve the diarization model's weights, downloading and hash-verifying
+/// them when absent.
+pub(crate) async fn resolve_diarizer_weights(
     model_registry: &ModelRegistry,
-) -> AppResult<diarizer::SherpaDiarizer> {
-    let seg_id =
-        minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeSegmentation)
-            .id
-            .clone();
-    let emb_id =
-        minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
-            .id
-            .clone();
-
-    let seg_dir = model_registry.ensure(&seg_id).await?;
-    let emb_dir = model_registry.ensure(&emb_id).await?;
-
-    let seg_onnx = diarizer_weights(model_registry.model_entry(&seg_id)?, &seg_dir)?;
-    let emb_onnx = diarizer_weights(model_registry.model_entry(&emb_id)?, &emb_dir)?;
-
-    let diarizer =
-        diarizer::SherpaDiarizer::open(&seg_onnx, &emb_onnx, diarizer::DiarizerConfig::default())?;
-
-    tracing::info!(
-        target: "orchestrator",
-        seg = %seg_onnx.display(),
-        emb = %emb_onnx.display(),
-        "diarizer initialised"
-    );
-
-    Ok(diarizer)
+) -> AppResult<std::path::PathBuf> {
+    let id = &minutist_common::model_for_purpose(minutist_common::ModelPurpose::Diarize).id;
+    let dir = model_registry.ensure(id).await?;
+    declared_weights(
+        model_registry.model_entry(id)?,
+        &dir,
+        minutist_common::ModelFormat::TranscribeGguf,
+    )
 }
 
 /// Best-effort, local-only builder for the live [`OnlineDiarizer`] (Phase B).
 ///
-/// Unlike [`build_diarizer`] (which `ensure()`s the models — an explicit
+/// Unlike [`resolve_diarizer_weights`] (which `ensure()`s the model — an explicit
 /// operation may download), this is the LIVE path: it must NEVER download or
 /// block at record start. It resolves the embedding model purely from disk via
 /// the synchronous `Available`-check ([`ModelRegistry::list_models`] →
 /// `compute_status_sync`, a `std::fs` size-only check — the exact non-blocking,
 /// no-network precedent `init_asr_backend` uses), wraps ONLY the embedding model
-/// (no segmentation model — VAD upstream supplies segment boundaries), and opens
+/// (VAD upstream supplies segment boundaries), and opens
 /// `OnlineDiarizer::open(emb_onnx, OnlineDiarizerConfig::default())`.
 ///
 /// Returns `None` on EVERY non-happy path so a failure degrades to "no live
@@ -78,12 +55,11 @@ pub(crate) async fn build_diarizer(
 /// - embedding model not locally `Available` → `info` log, `None` (the explicit
 ///   locked-constraint behaviour: no mid/at-start multi-GB download, no block);
 /// - the `.onnx` cannot be located, or `OnlineDiarizer::open` fails (corrupt
-///   model / sherpa load error) → `warn` log, `None`.
+///   model / load error) → `warn` log, `None`.
 ///
 /// `list_models()` is synchronous, so this is a plain (non-async) fn; the heavy
 /// `EmbeddingModel::open` load inside `open` is the caller's responsibility to
-/// run off the async executor (the start path drives it on `spawn_blocking`,
-/// mirroring the on-stop diarizer build).
+/// run off the async executor (the start path drives it on `spawn_blocking`).
 pub(crate) fn build_online_diarizer(model_registry: &ModelRegistry) -> Option<Arc<OnlineDiarizer>> {
     let emb_id =
         minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
@@ -113,7 +89,7 @@ pub(crate) fn build_online_diarizer(model_registry: &ModelRegistry) -> Option<Ar
 
     let emb_onnx = match model_registry
         .model_entry(&emb_id)
-        .and_then(|entry| diarizer_weights(entry, std::path::Path::new(&local_dir)))
+        .and_then(|entry| embedding_weights(entry, std::path::Path::new(&local_dir)))
     {
         Ok(p) => p,
         Err(e) => {

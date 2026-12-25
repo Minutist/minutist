@@ -33,7 +33,6 @@
 //! License: the Parakeet models are CC-BY-4.0.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use minutist_common::{
     AppError, AppResult, AsrBackend, AsrProvenance, AudioChunk, Segment, WordTimestamp,
@@ -52,11 +51,6 @@ mod speech;
 /// speed and return plausible-looking, wrong output. Checked once, in
 /// [`run_chunk`], for both backends.
 const SAMPLE_RATE: u32 = 16_000;
-
-// GGML Vulkan publishes its device before finishing initialisation. Concurrent
-// model loads can observe an unset buffer interface or an invalid vk::Device.
-// Hold this through model/session construction, not through inference.
-static MODEL_LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // Shared: model-file preflight (both backends load a single GGUF)
@@ -309,7 +303,7 @@ fn load_session(
     n_threads: i32,
 ) -> AppResult<Session> {
     require_model_file(model_path, model_id)?;
-    let _load_guard = MODEL_LOAD_LOCK
+    let _load_guard = minutist_common::GGML_LOAD_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -1133,10 +1127,8 @@ mod tests {
         // splitting this clip should not fail a test that isn't about
         // segmentation. Concatenate across segments for the content checks.
         //
-        // Unlike the old sherpa-onnx path (which always claimed the whole
-        // chunk as one untrimmed segment), transcribe.cpp's own segmentation
-        // trims leading silence within the buffer (verified directly: this
-        // fixture's first segment starts ~240ms in, not at 0); bound the
+        // transcribe.cpp's own segmentation trims leading silence within the
+        // buffer (this fixture's first segment starts ~240ms in); bound the
         // upper end only. A lower bound of `chunk.start_ms` is tautological
         // given how `map_transcript` computes absolute offsets.
         assert!(

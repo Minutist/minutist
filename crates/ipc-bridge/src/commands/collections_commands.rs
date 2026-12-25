@@ -129,14 +129,14 @@ pub async fn reprocess(meeting_id: MeetingId, state: State<'_, IpcState>) -> App
     // User-triggered reprocess: `ReprocessMode::Explicit` — the #0075
     // live-text loss guard never applies; the user asked for a redo and
     // accepts whatever the re-transcribe produces.
-    state
+    let result = state
         .orchestrator
         .reprocess(
             &state.index,
             meeting_id,
             orchestrator::ReprocessMode::Explicit,
         )
-        .await?;
+        .await;
 
     // After a completed reprocess the diariser has re-lettered speakers, so
     // speaker_names was cleared by finalise_diarization. If voiceprint
@@ -144,7 +144,7 @@ pub async fn reprocess(meeting_id: MeetingId, state: State<'_, IpcState>) -> App
     // uncertain matches emit VoiceprintSuggestions for the UI affordance.
     // Best-effort: a failed match is logged and the meeting is left with
     // cleared names rather than propagating a match error.
-    if state.settings.current().voiceprint_enrolment_enabled {
+    if result.is_ok() && state.settings.current().voiceprint_enrolment_enabled {
         if let Some(store) = state.voiceprints.as_ref().as_ref() {
             if let Err(e) = state
                 .orchestrator
@@ -161,9 +161,9 @@ pub async fn reprocess(meeting_id: MeetingId, state: State<'_, IpcState>) -> App
         }
     }
 
-    // Re-index the (now-repaired) transcript for retrieval so meeting.db doesn't
-    // hold stale chunks after a manual reprocess (best-effort; mirrors the
-    // post-stop transcript-index pass — the transcript is finalised here too).
+    // Re-index the transcript for retrieval so meeting.db doesn't hold stale
+    // chunks (best-effort). A pass that fails to identify speakers has still
+    // saved the fresh text.
     if let Err(e) = crate::rag_index::index_transcript(&state.chat_handles(), meeting_id).await {
         tracing::warn!(
             target: "ipc-bridge",
@@ -173,6 +173,6 @@ pub async fn reprocess(meeting_id: MeetingId, state: State<'_, IpcState>) -> App
         );
     }
 
-    Ok(())
+    result.map(|_| ())
 }
 

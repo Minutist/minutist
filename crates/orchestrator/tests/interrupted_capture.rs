@@ -34,7 +34,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use audio_capture::{AudioFrameBatch, AudioStreams};
-use diarizer::{DiarizerConfig, SpeakerTurn};
+use diarizer::SpeakerTurn;
 use minutist_common::MeetingId;
 use orchestrator::test_support::{load_fixture_wav, test_orchestrator, StubAsrBackend};
 use persistence::MeetingIndex;
@@ -165,8 +165,7 @@ async fn killed_recording_is_recovered_by_orphan_reconcile() {
         &index,
         meeting_id,
         stub,
-        turns,
-        label_only_config(),
+        Ok(turns),
         orchestrator::ReprocessMode::Explicit,
     )
         .await
@@ -341,18 +340,3 @@ async fn wait_for_marker(child: &mut Child, marker_path: &Path) -> MeetingId {
     }
 }
 
-/// A `DiarizerConfig` with only the multi-speaker flag active (no prune/cap),
-/// so `overlay_speakers` labels every segment by its dominant cluster — the
-/// same label-only config `reprocess.rs` uses for its stub turns.
-fn label_only_config() -> DiarizerConfig {
-    DiarizerConfig {
-        num_clusters: None,
-        cluster_threshold: 0.75,
-        min_duration_on: 0.0,
-        min_duration_off: 0.0,
-        min_cluster_share: 0.0,
-        min_cluster_segments: 0,
-        max_speakers: None,
-        multi_speaker_min_share: 0.30,
-    }
-}

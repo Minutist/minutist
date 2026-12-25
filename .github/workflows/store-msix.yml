@@ -119,8 +119,8 @@ jobs:
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           cache-directories: |
-            ~/AppData/Local/sherpa-rs
             ~/AppData/Local/ort.pyke.io
 
       # tauri-windows-bundle's default `--runner cargo` shells out to
@@ -157,7 +157,7 @@ jobs:
           if (Test-Path -LiteralPath $root) {
             Get-ChildItem -LiteralPath $root -Filter '*.dll' -File | Remove-Item -Force
           }
-          cargo clean --target x86_64-pc-windows-msvc -p sherpa-rs-sys -p ort-sys -p transcribe-cpp-sys
+          cargo clean --target x86_64-pc-windows-msvc -p ort-sys -p transcribe-cpp-sys
           if ($LASTEXITCODE -ne 0) { throw 'Could not refresh native dependency staging' }
 
       - name: Build Store executable and native dependencies
@@ -212,8 +212,7 @@ jobs:
           }
           $dlls = @(Get-ChildItem -LiteralPath $stage -Filter '*.dll' -File)
           foreach ($required in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
-              'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll', 'cargs.dll',
-              'onnxruntime.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+              'ggml-vulkan.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
             if (-not ($dlls.Name -contains $required)) { throw "Missing Store runtime DLL: $required" }
           }
           $configPath = Join-Path $env:GITHUB_WORKSPACE 'src-tauri\tauri.conf.json'
@@ -270,8 +269,7 @@ jobs:
           if ($apps.Count -ne 1) { throw 'Expected exactly one application executable in Store bundle' }
           $appDir = $apps[0].DirectoryName
           foreach ($dll in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
-              'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll',
-              'cargs.dll', 'onnxruntime.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+              'ggml-vulkan.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path $appDir $dll) -PathType Leaf)) {
               throw "Store bundle is missing runtime DLL: $dll"
             }

@@ -9,7 +9,7 @@
 | **Webview UI** | React 19 + TypeScript + Tiptap, inside a Tauri webview | Per-window | Notes editor, transcript pane, meeting controls, audio meter, meeting-list view. No business logic. |
 | **Rust core** | Tauri 2 main process | Per app instance | All native subsystems — audio, ASR, diarization, summarisation, persistence, settings. Exposes a typed command + event surface to the webview, and (Phase 10, settings-gated/off-by-default) an in-process **Streamable HTTP MCP server** on loopback (`127.0.0.1:{mcp_port}/mcp`, bearer + Host/Origin) projecting the `agent-tools` registry to external agents. |
 | **llama.cpp** | Bundled native lib, Vulkan / Metal / CPU | Loaded per model | Summary-LLM inference and vision OCR. |
-| **transcribe.cpp** | Bundled native lib, Vulkan / Metal / CPU | Loaded per ASR model | Parakeet TDT v3/Ultra and Cohere Transcribe 2 (default) inference; VoxLingua107 language ID. |
+| **transcribe.cpp** | Bundled native lib, Vulkan / Metal / CPU | Loaded per model | Parakeet TDT v3/Ultra and Cohere Transcribe 2 (default) inference; VoxLingua107 language ID; Nemotron 3 speaker diarization. |
 | **libsql index** | SQLite file at `{app-data}/index.db` | Per app instance, persistent | Fast list / search over per-meeting metadata. |
 | **Meeting filesystem** | Per-meeting directories under `{app-data}/meetings/{uuid}/` | Persistent | Authoritative store for audio, transcript, notes, summary, metadata. |
 | **Minutist Server** | Rust headless binary (`minutist-hub`), tokio multi-threaded; systemd unit / OCI container | Always-on, user-installed (optional) | The user's own always-on node: a sync hub other devices converge through, and (post-launch) a GPU processing node. Pairs into the device mesh like a desktop; holds meeting plaintext in its OWN data root. The user owns the hardware, so it sits in the same trust boundary as the desktop — distinct from the hosted relay, which only ever brokers ciphertext. |
@@ -22,8 +22,9 @@ The model catalogue declares the runtime format and files each consumer opens:
 - llama.cpp loads summary/chat weights, retrieval embeddings and document
   vision projectors. These GGUFs are not interchangeable with transcribe.cpp
   ASR conversions.
-- sherpa-onnx loads the ONNX segmentation and speaker-embedding models used
-  for offline diarization. ONNX Runtime, linked through `ort`, loads the same
+- transcribe.cpp also loads the Nemotron 3 speaker-diarization GGUF for the
+  offline pass.
+- ONNX Runtime, linked statically through `ort`, loads the CAM++
   speaker-embedding model for live labels and voiceprints, and the Silero VAD.
 
 Runtime selection follows the declared catalogue format, not a `.gguf` or
@@ -39,9 +40,8 @@ mic ─▶ Rust core ─▶ webview              (audio meter; transcript events
        Rust core ─▶ libsql                (metadata index)
        Rust core ◀─ webview               (commands: start/stop, save notes,
                                             run summary, open meeting)
-       Rust core ◀▶ transcribe.cpp       (Parakeet v3/Ultra and Cohere ASR, VoxLingua107 language ID, FFI)
+       Rust core ◀▶ transcribe.cpp       (Parakeet v3/Ultra and Cohere ASR, VoxLingua107 language ID, diarization, FFI)
        Rust core ◀▶ llama.cpp             (summary + chat inference, embeddings, vision OCR, FFI)
-       Rust core ◀▶ sherpa-onnx           (diarization inference, FFI)
        Rust core ◀▶ Minutist Server       (notes + media sync over iroh QUIC;
                                             converges through the user's own box)
        Rust core ─▶ iroh relay            (NAT traversal / relay fallback;
@@ -95,7 +95,7 @@ needed; that decision is deferred until evidence demands it.
 
 **Partially wired.** `src-tauri/tauri.conf.json` now declares a
 `bundle.resources` entry shipping the Silero VAD ONNX model (see below); the
-native-lib sub-trees (`llama/`, `sherpa/`) and the `ui/` staging remain
+native-lib sub-tree (`llama/`) and the `ui/` staging remain
 intended-but-not-yet-wired. Productionising the rest of the bundle
 (per-platform native-lib staging) is open work.
 
@@ -108,7 +108,6 @@ minutist(.exe)                          Tauri binary (Rust core + webview host)
 │                                           "../resources/silero/..." config entry)
 ├── resources/                             (intended; not yet wired)
 │   ├── llama/                             llama.cpp shared libs (per platform)
-│   ├── sherpa/                            sherpa-onnx shared libs
 │   └── ui/                                Built React bundle
 └── (no LLM/ASR/diarizer models bundled — downloaded on first run)
 ```

@@ -159,7 +159,7 @@ pub(crate) struct FlushPayload {
     pub(crate) vad_segments: Vec<(u64, u64)>,
     /// Live provisional speaker label for each VAD segment, in lockstep with
     /// `vad_segments` (Phase B). `None` when no live diarizer is wired or the
-    /// per-segment `assign_segment` failed. The on-stop `SherpaDiarizer` pass
+    /// per-segment `assign_segment` failed. The offline diarization pass
     /// remains authoritative and overwrites these on stop.
     pub(crate) speaker_ids: Vec<Option<String>>,
     pub(crate) meeting_id: MeetingId,

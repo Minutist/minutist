@@ -93,13 +93,13 @@
 //! ## On-stop diarization (the `orchestrator → diarizer` edge)
 //!
 //! The orchestrator owns the diarizer's lifecycle end to end: it resolves
-//! both model directories via `model-registry` and opens a `SherpaDiarizer`,
+//! the diarization model via `model-registry` and opens a `NemotronDiarizer`,
 //! keeping the `model-registry` edge out of `diarizer` (which takes only
 //! resolved `&Path`s — see that crate's doc). Diarization is **decoupled**
 //! from `stop()`: `stop()` finalises and returns the meeting un-diarized the
 //! instant it is on disk, and — when the user's `diarization_enabled` setting
 //! (surfaced via [`Orchestrator::diarization_enabled`]) is true — `ipc-bridge`
-//! spawns [`Orchestrator::rediarize`] in the background afterward, so a slow
+//! spawns [`Orchestrator::reprocess`] in the background afterward, so a slow
 //! or hung diarization pass can never wedge `stop()` or hide the meeting.
 //!
 //! ## Offline surfaces
@@ -112,10 +112,9 @@
 //!   `audio.opus` through the same batched-VAD machinery the live path uses,
 //!   rewriting `transcript.json`. Also run as an automatic background repair
 //!   after `stop()` when the live transcript fell behind.
-//! - [`Orchestrator::rediarize`] — re-runs diarization over the existing
-//!   transcript; this IS the on-stop pass, auto-triggered.
-//! - [`Orchestrator::reprocess`] — re-transcribe THEN re-diarize under one
-//!   claim, so no `Idle` window opens between the two sub-steps.
+//! - [`Orchestrator::reprocess`] — re-transcribe THEN diarize under one
+//!   claim, so no `Idle` window opens between the two sub-steps. This is also
+//!   the post-stop pass.
 //! - [`Orchestrator::transcribe_pcm_window`] and
 //!   [`Orchestrator::extract_segment_wav`] — read-only, take no offline claim
 //!   (safe during a live recording), and back the agent `relisten_section`
@@ -134,7 +133,7 @@
 //!
 //! Test-only constructor and driver variants are consolidated behind one
 //! `#[cfg(any(test, feature = "test-source"))]` seam per production entry
-//! point (`re_transcribe_with_backend`, `rediarize_with_turns`,
+//! point (`re_transcribe_with_backend`, `diarize_with_turns`,
 //! `transcribe_pcm_window_with_backend`, `start_with_streams_and_backend`),
 //! each delegating to the same inner implementation the production path uses
 //! with a caller-supplied `AsrBackend`/turns stub in place of a resolved
@@ -189,12 +188,10 @@ use std::time::Duration;
 use audio_capture::AudioCaptureManager;
 use chrono::{DateTime, Utc};
 use diarize_pipeline::{
-    centroid_from_windows, run_diarization_blocking, timeline_jaccard, total_speech_ms,
-    voiceprint_windows_for_label, DiarizationJob, TIMELINE_JACCARD_THRESHOLD,
+    centroid_from_windows, overlay_and_merge, timeline_jaccard, total_speech_ms,
+    voiceprint_windows_for_label, TIMELINE_JACCARD_THRESHOLD,
 };
-use diarizer::OnlineDiarizer;
-#[cfg(feature = "test-source")]
-use diarizer::SpeakerTurn;
+use diarizer::{OnlineDiarizer, SpeakerTurn};
 use minutist_common::{
     AppError, AppEvent, AppResult, AsrBackend, AudioFormat, MeetingId, MeetingListEntry,
     MeetingMeta, ModelDescriptor, ModelId, ModelStatus, RecordingState, Segment,
@@ -990,7 +987,7 @@ impl Orchestrator {
         // instant the recording is on disk and the recorder is back to `Idle`,
         // so the `stop_recording` command can index it immediately — in-session
         // visibility no longer waits on diarization. When `diarization_enabled`
-        // is set, `ipc-bridge` spawns `Orchestrator::rediarize` in the
+        // is set, `ipc-bridge` spawns `Orchestrator::reprocess` in the
         // background; that pass re-writes the transcript + metadata, refreshes
         // the index row, and emits `AppEvent::DiarizationComplete` when done. A
         // slow or hung diarization can therefore never wedge `stop()` or hide
@@ -1048,7 +1045,7 @@ impl Orchestrator {
 
     /// Whether the on-stop diarization pass should run (the user's
     /// `diarization_enabled` setting). `ipc-bridge` reads this after `stop()` to
-    /// decide whether to spawn the background [`Self::rediarize`] pass; the
+    /// decide whether to spawn the background [`Self::reprocess`] pass; the
     /// decision lives here so the orchestrator stays the single owner of the
     /// settings read, but the *execution* is decoupled from `stop()`.
     pub fn diarization_enabled(&self) -> bool {
@@ -1128,7 +1125,7 @@ impl Orchestrator {
         meeting_id: MeetingId,
     ) -> AppResult<()> {
         // Atomically CLAIM the recorder (not just check Idle) so a concurrent
-        // start / re_transcribe / rediarize is rejected and cannot clobber the
+        // start / re_transcribe / reprocess is rejected and cannot clobber the
         // same `transcript.json` (TIMELINE-DRIFT #5). Released on every exit.
         self.claim_offline(meeting_id).await?;
         let result = self.re_transcribe_claimed(index, meeting_id).await;
@@ -1185,7 +1182,7 @@ impl Orchestrator {
 
         // Bound the (uninterruptible) offline ASR run with a length-relative
         // timeout sized for ASR (slower than diarization), mirroring the
-        // diarization timeout in `rediarize_inner`: a wedged or pathologically
+        // diarization timeout in `speaker_turns`: a wedged or pathologically
         // slow re-transcribe must not hold the offline claim — and thereby block
         // the next recording — without bound. On timeout we return before any
         // transcript write; the abandoned `spawn_blocking` thread's result is
@@ -1257,9 +1254,8 @@ impl Orchestrator {
     /// Re-run transcription THEN speaker diarization for a previously-recorded
     /// meeting in ONE offline operation (#0015 phase 5).
     ///
-    /// Merges [`Self::re_transcribe`] + [`Self::rediarize`] under a SINGLE
-    /// `claim_offline`/`release_offline`: a concurrent `start` / re-transcribe /
-    /// re-diarize is rejected for the WHOLE pass (no `Idle` window opens between
+    /// Runs both under a SINGLE `claim_offline`/`release_offline`: a concurrent
+    /// `start` / re-transcribe / reprocess is rejected for the WHOLE pass (no `Idle` window opens between
     /// the two sub-steps), so the fresh transcript can never be clobbered by a
     /// racing op.
     ///
@@ -1273,8 +1269,7 @@ impl Orchestrator {
     /// `finalise_diarization` clears `MeetingMeta.speaker_names` (a re-diarize can
     /// re-letter speakers, invalidating the old label→name map) every time — even
     /// a text-only repair loses user-assigned names. This is the accepted product
-    /// default (accept-and-warn, 2026-06-17): consistent with re-diarize's existing
-    /// behaviour; the durable fix is embedding-anchored retention (#0003
+    /// default (accept-and-warn, 2026-06-17); the durable fix is embedding-anchored retention (#0003
     /// voiceprints). The merged tool carries the "RESETS speaker names" warning
     /// (WU4). See `architecture/cross-cutting.md` — "Offline reprocessing".
     ///
@@ -1421,7 +1416,7 @@ impl Orchestrator {
         // as the contribution weight when refining an existing identity.
         let centroid_result = tokio::task::spawn_blocking(
             move || -> AppResult<Option<(diarizer::Voiceprint, u64)>> {
-                let emb_onnx = runner::diarizer_weights(
+                let emb_onnx = runner::embedding_weights(
                     registry.model_entry(&emb_id)?,
                     std::path::Path::new(&emb_dir),
                 )?;
@@ -1586,18 +1581,8 @@ impl Orchestrator {
     /// so [`Self::reprocess`] can guarantee the claim is released on every exit
     /// path (success and error).
     ///
-    /// Composes the re-transcribe + diarize CLAIMED bodies WITHOUT re-claiming:
-    /// 1. [`Self::re_transcribe_segments`] — decode + VAD + ASR → the FRESH
-    ///    transcript (no finalise here).
-    /// 2. The #0075 loss guard (`ReprocessMode::Automatic` only): when the
-    ///    fresh text is less than `1/`[`AUTO_REPROCESS_MIN_TEXT_RATIO`] of the
-    ///    live transcript's text size, the live text is preserved for
-    ///    diarization instead of being replaced
-    ///    ([`ReprocessOutcome::PreservedLiveText`]; the fresh ASR provenance
-    ///    is NOT stamped). Explicit mode always uses the fresh text.
-    /// 3. The chosen text is persisted so the diarize funnel — which re-reads
-    ///    `transcript.json` — diarizes it, then finalises ONCE via
-    ///    [`Self::finalise_diarization`] and refreshes the index row.
+    /// Re-transcribes, then hands over to [`Self::label_and_finalise_reprocess`]
+    /// without re-claiming. The two models are not resident at once.
     async fn reprocess_claimed(
         &self,
         index: &MeetingIndex,
@@ -1605,47 +1590,53 @@ impl Orchestrator {
         mode: ReprocessMode,
     ) -> AppResult<ReprocessOutcome> {
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-
-        // §2.6 snapshot: capture old speaker_names + transcript BEFORE the
-        // re-transcribe overwrites transcript.json. The snapshot is passed to
-        // `rediarize_inner_with_snapshot` so it can restore matched names after
-        // the fresh diarize pass. Best-effort: a snapshot failure is logged and
-        // the re-map is skipped for this run; the reprocess itself continues.
-        let pre_snapshot = self
-            .capture_reprocess_snapshot(meeting_id, &meeting_dir)
-            .await;
-
-        // Timeout budget under the single claim: each sub-step keeps its own
-        // `retranscribe_timeout(duration_ms)` watchdog (the ASR run inside
-        // `re_transcribe_segments`, and the diarize run inside
-        // `rediarize_inner` — already on `retranscribe_timeout` from WU2). They
-        // run SERIALLY, so the budgets compose additively (≈2× the per-step ASR
-        // budget) and neither blocking pass is cut off mid-run; no single
-        // watchdog straddles both. A wedged sub-step still releases the claim
-        // (each `spawn_blocking` is individually bounded).
-
-        // (a) Re-transcribe FIRST: produce the fresh segment list (no finalise).
         let segments = self
             .re_transcribe_segments(meeting_id, &meeting_dir)
             .await?;
+        self.label_and_finalise_reprocess(
+            index,
+            meeting_id,
+            &meeting_dir,
+            segments,
+            mode,
+            self.speaker_turns(meeting_id, &meeting_dir),
+        )
+        .await
+    }
 
-        // ASR provenance of the fresh transcript, stamped into metadata only once
-        // the whole reprocess succeeds (see `stamp_asr_model`).
+    /// Choose the text a reprocess keeps, label its speakers from `turns` and
+    /// finalise once.
+    ///
+    /// The #0075 loss guard ([`ReprocessMode::Automatic`] only): when the fresh
+    /// text is less than `1/`[`AUTO_REPROCESS_MIN_TEXT_RATIO`] of the live
+    /// transcript's text size, the live text is labelled and kept instead
+    /// ([`ReprocessOutcome::PreservedLiveText`]) and the fresh ASR provenance is
+    /// not stamped. Explicit mode always uses the fresh text.
+    ///
+    /// Nothing is written before `turns` resolves. When it fails, fresh text is
+    /// still saved, with the previous labels carried over by time so the speaker
+    /// names stay valid, and the error is returned.
+    async fn label_and_finalise_reprocess(
+        &self,
+        index: &MeetingIndex,
+        meeting_id: MeetingId,
+        meeting_dir: &std::path::Path,
+        segments: Vec<Segment>,
+        mode: ReprocessMode,
+        turns: impl std::future::Future<Output = AppResult<Vec<SpeakerTurn>>>,
+    ) -> AppResult<ReprocessOutcome> {
+        // The old names and transcript, to restore matched names after the fresh
+        // labelling. Best-effort: on failure the names are not restored.
+        let pre_snapshot = self
+            .capture_reprocess_snapshot(meeting_id, meeting_dir)
+            .await;
         let asr_model = transcript_asr_model(&segments);
 
-        // (b) #0075 loss guard — AUTOMATIC mode only: compare the fresh text
-        // against the current (live) transcript BEFORE the intermediate write.
-        // On that path a failed live-text read errors rather than being
-        // swallowed — without it there is nothing to compare, so the pass must
-        // not silently overwrite. Explicit reprocesses skip the guard. The
-        // chosen text is written to `transcript.json` before diarization so
-        // `run_diarization_blocking` (which re-reads the file) diarizes
-        // exactly that text; this is the ONLY transcript write before the
-        // diarize finalise.
-
-        let (segments_to_write, outcome) = match mode {
+        let (segments, outcome) = match mode {
             ReprocessMode::Automatic => {
-                let dir = meeting_dir.clone();
+                // A failed read is an error: with nothing to compare, the pass
+                // must not overwrite the live text.
+                let dir = meeting_dir.to_path_buf();
                 let live = tokio::task::spawn_blocking(move || persistence::read_transcript(&dir))
                     .await
                     .map_err(|e| AppError::Internal {
@@ -1669,53 +1660,22 @@ impl Orchestrator {
             ReprocessMode::Explicit => (segments, ReprocessOutcome::Fresh),
         };
 
-        // (b2) Persist the chosen transcript so the diarize funnel diarizes it.
-        let meeting_dir_for_write = meeting_dir.clone();
-        tokio::task::spawn_blocking(move || -> AppResult<()> {
-            persistence::write_transcript(&meeting_dir_for_write, &segments_to_write)
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            context: format!("reprocess transcript write join failed: {e}"),
-        })??;
+        let turns = match turns.await {
+            Ok(turns) => turns,
+            Err(e) => {
+                if outcome == ReprocessOutcome::Fresh {
+                    self.finalise_retranscribe(index, meeting_id, meeting_dir, segments)
+                        .await?;
+                } else {
+                    // Clears the progress indicator, as `finalise_retranscribe` does.
+                    self.emit(AppEvent::TranscriptReady { meeting_id });
+                }
+                return Err(e);
+            }
+        };
+        self.label_and_finalise(index, meeting_id, meeting_dir, segments, turns, pre_snapshot)
+            .await?;
 
-        // (c) Diarize/merge over the chosen transcript, then finalise ONCE
-        // (write transcript + speaker_count + diarizer + speaker_names.clear()).
-        // Build the production diarizer off the async worker threads, exactly as
-        // `rediarize_claimed` does.
-        let registry = Arc::clone(&self.model_registry);
-        let diarizer =
-            tokio::task::spawn_blocking(move || -> AppResult<diarizer::SherpaDiarizer> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| AppError::Internal {
-                        context: format!("reprocess diarizer runtime build failed: {e}"),
-                    })?;
-                rt.block_on(runner::build_diarizer(&registry))
-            })
-            .await
-            .map_err(|e| AppError::Internal {
-                context: format!("reprocess diarizer-build join failed: {e}"),
-            })??;
-
-        // The reprocess path does not pre-load the gallery; the prune-veto requires
-        // the store which is held by ipc-bridge. Pass Vec::new() here — the veto
-        // will be a no-op for the reprocess path. The ipc-bridge calls
-        // apply_voiceprint_matches after reprocess to handle post-diarize matching.
-        self.rediarize_inner_with_snapshot_and_gallery(
-            index,
-            meeting_id,
-            DiarizationJob::Production { diarizer },
-            pre_snapshot,
-            Vec::new(),
-        )
-        .await?;
-
-        // (d) Stamp the ASR provenance ONLY when the fresh transcript actually
-        // won (#0075): a preserved-live-text pass must not leave metadata
-        // implying a fresh transcription (let alone diarization of the fresh
-        // text) occurred. The preserved live text keeps its existing provenance.
         if outcome == ReprocessOutcome::Fresh {
             self.stamp_asr_model(meeting_id, asr_model).await?;
         }
@@ -1774,7 +1734,7 @@ impl Orchestrator {
     }
 
     /// Atomically claim the recorder for an offline operation (re-transcribe /
-    /// re-diarize), under the state lock (TIMELINE-DRIFT #5).
+    /// reprocess), under the state lock (TIMELINE-DRIFT #5).
     ///
     /// Returns `AppError::InvalidInput` if the recorder is not `Idle` — i.e. a
     /// live recording is in progress OR another offline op already holds the
@@ -2248,306 +2208,18 @@ impl Orchestrator {
         })?
     }
 
-    /// Re-run speaker diarization for a previously-recorded meeting offline
-    /// (FR-11 user action).
+    /// Speaker turns of the meeting's recording, on the transcript clock.
     ///
-    /// Mirrors [`Self::re_transcribe`]'s offline one-shot idiom: it refuses
-    /// unless the recorder is `Idle` (an offline diarization pass must not
-    /// contend with the live pipeline), then on a `spawn_blocking` thread it
-    /// decodes the meeting's `audio.opus` (pause-INCLUDING 16 kHz mono PCM via
-    /// `persistence::reader::read_audio_pcm`), reads `transcript.json`
-    /// (`persistence::read_transcript`), runs the bundled `SherpaDiarizer`'s
-    /// `compute_turns` over the audio, and overlays first-seen speaker labels.
-    /// The result is the speaker-labelled segment list plus the distinct speaker
-    /// count; the refreshed transcript replaces `transcript.json`
-    /// (`persistence::write_transcript`), `metadata.json` is updated
-    /// (`notes_crdt::write_metadata`, setting `speaker_count` + the `diarizer`
-    /// [`ModelDescriptor`]), the supplied [`MeetingIndex`] row's `speaker_count`
-    /// is refreshed (`upsert`), and `AppEvent::DiarizationComplete` is emitted on
-    /// the shared bus.
-    ///
-    /// The diarizer is built off the async worker threads (resolving model
-    /// directories via `model-registry`) so the heavy model load does not stall
-    /// the runtime.
-    ///
-    /// # Errors
-    ///
-    /// - `AppError::InvalidInput` if a recording is in progress (state is not
-    ///   `Idle`).
-    /// - `AppError::ModelLoad` / `AppError::ModelDownload` if a diarize model is
-    ///   not available or fails to load.
-    /// - `AppError::Inference` if sherpa diarization fails.
-    /// Re-diarize a completed meeting, overlaying fresh speaker labels on the
-    /// existing transcript.
-    ///
-    /// `voiceprint_store` is optional. When `Some`, the prune-veto pass (§2.5)
-    /// loads the enrolled gallery and may rescue low-share clusters that match an
-    /// enrolled speaker above `T_ACCEPT`. When `None` (or when
-    /// `voiceprint_enrolment_enabled` is OFF), the prune runs normally.
-    pub async fn rediarize(
-        &self,
-        index: &MeetingIndex,
-        meeting_id: MeetingId,
-        voiceprint_store: Option<&persistence::VoiceprintStore>,
-    ) -> AppResult<()> {
-        // Atomic claim/release (TIMELINE-DRIFT #5): rediarize also rewrites
-        // `transcript.json`, so it must claim the slot just like re_transcribe.
-        self.claim_offline(meeting_id).await?;
-        let result = self
-            .rediarize_claimed(index, meeting_id, voiceprint_store)
-            .await;
-        self.release_offline().await;
-        result
-    }
-
-    /// The re-diarize body, run while the offline claim is held (so the claim is
-    /// released on every exit path).
-    async fn rediarize_claimed(
-        &self,
-        index: &MeetingIndex,
-        meeting_id: MeetingId,
-        voiceprint_store: Option<&persistence::VoiceprintStore>,
-    ) -> AppResult<()> {
-        // Build the production diarizer off the async worker threads (the model
-        // load is heavy). It is handed to the shared inner path inside a
-        // `DiarizationJob::Production`.
-        let registry = Arc::clone(&self.model_registry);
-        let diarizer =
-            tokio::task::spawn_blocking(move || -> AppResult<diarizer::SherpaDiarizer> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| AppError::Internal {
-                        context: format!("rediarize runtime build failed: {e}"),
-                    })?;
-                rt.block_on(runner::build_diarizer(&registry))
-            })
-            .await
-            .map_err(|e| AppError::Internal {
-                context: format!("rediarize diarizer-build join failed: {e}"),
-            })??;
-
-        // Pre-load the voiceprint gallery for the §2.5 prune-veto pass. The gallery
-        // is a plain Vec so it can be moved into the spawn_blocking closure.
-        let gallery = load_voiceprint_gallery(voiceprint_store, meeting_id).await;
-
-        self.rediarize_inner_with_gallery(
-            index,
-            meeting_id,
-            DiarizationJob::Production { diarizer },
-            gallery,
-        )
-        .await
-    }
-
-    /// Build a `VoiceprintExtractor` for the §2.5 prune-veto pass, best-effort.
-    ///
-    /// Returns `None` on ANY failure (model not downloaded, `.onnx` not located,
-    /// open error) so the diarization pass degrades to no-veto — missing model
-    /// files must never block the diarization. The extractor is opened on a
-    /// `spawn_blocking` thread (the heavy `EmbeddingExtractor::new` load is
-    /// synchronous). The gallery is pre-loaded by the caller and passed separately.
-    async fn build_prune_veto_extractor(
+    /// Downloads the diarization model when it is absent. The time limit covers
+    /// the model run and is sized like re-transcription's; a pass that exceeds
+    /// it is cancelled.
+    async fn speaker_turns(
         &self,
         meeting_id: MeetingId,
-    ) -> Option<diarizer::VoiceprintExtractor> {
-        use minutist_common::ModelStatusState;
-
-        let emb_id =
-            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
-                .id
-                .clone();
-        let registry = Arc::clone(&self.model_registry);
-
-        let emb_onnx_opt: Option<std::path::PathBuf> =
-            tokio::task::spawn_blocking(move || -> Option<std::path::PathBuf> {
-                let local_dir = registry
-                    .list_models()
-                    .into_iter()
-                    .find(|s| s.id == emb_id)
-                    .and_then(|s| match s.status {
-                        ModelStatusState::Available { local_dir } => Some(local_dir),
-                        _ => None,
-                    });
-                let local_dir = local_dir?;
-                runner::diarizer_weights(
-                    registry.model_entry(&emb_id).ok()?,
-                    std::path::Path::new(&local_dir),
-                )
-                .ok()
-            })
-            .await
-            .unwrap_or(None);
-
-        let emb_onnx = match emb_onnx_opt {
-            Some(p) => p,
-            None => {
-                tracing::debug!(
-                    target: "orchestrator",
-                    meeting_id = %meeting_id.0,
-                    "prune-veto: embedding model not available; skipping"
-                );
-                return None;
-            }
-        };
-
-        // Open the extractor on spawn_blocking (heavy ONNX load).
-        match tokio::task::spawn_blocking(move || diarizer::VoiceprintExtractor::open(&emb_onnx))
-            .await
-        {
-            Ok(Ok(ext)) => Some(ext),
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    target: "orchestrator",
-                    meeting_id = %meeting_id.0,
-                    error = %e,
-                    "prune-veto: VoiceprintExtractor open failed; skipping"
-                );
-                None
-            }
-            Err(join_err) => {
-                tracing::warn!(
-                    target: "orchestrator",
-                    meeting_id = %meeting_id.0,
-                    error = %join_err,
-                    "prune-veto: extractor build join failed; skipping"
-                );
-                None
-            }
-        }
-    }
-
-    /// Shared diarization-and-persist core for the user-triggered re-diarize.
-    ///
-    /// Driven by the production [`Self::rediarize`] (a
-    /// `DiarizationJob::Production` with the bundled `SherpaDiarizer`) and the
-    /// test-only `rediarize_with_turns` (a `DiarizationJob::Stub` with
-    /// caller-supplied turns). On a `spawn_blocking` thread it decodes the
-    /// meeting's pause-INCLUDING PCM (`persistence::read_audio_pcm`), reads
-    /// `transcript.json` (`persistence::read_transcript`), and resolves the
-    /// turns from `job` to drive the `overlay_and_merge` core, which overlays
-    /// speaker labels and returns the segment list plus the distinct speaker
-    /// count. It then calls
-    /// [`Self::finalise_diarization`] to rewrite `transcript.json` + update
-    /// `metadata.json`, and finally refreshes the supplied index row's
-    /// `speaker_count` (`upsert`).
-    /// Convenience wrapper with no pre-snapshot and no gallery (stub/test paths).
-    #[cfg_attr(not(any(test, feature = "test-source")), allow(dead_code))]
-    async fn rediarize_inner(
-        &self,
-        index: &MeetingIndex,
-        meeting_id: MeetingId,
-        job: DiarizationJob,
-    ) -> AppResult<()> {
-        self.rediarize_inner_with_snapshot_and_gallery(index, meeting_id, job, None, Vec::new())
-            .await
-    }
-
-    /// Convenience wrapper with a pre-loaded gallery but no pre-snapshot (production
-    /// rediarize path where the store is available).
-    async fn rediarize_inner_with_gallery(
-        &self,
-        index: &MeetingIndex,
-        meeting_id: MeetingId,
-        job: DiarizationJob,
-        gallery: Vec<persistence::StoredVoiceprint>,
-    ) -> AppResult<()> {
-        self.rediarize_inner_with_snapshot_and_gallery(index, meeting_id, job, None, gallery)
-            .await
-    }
-
-    /// Inner re-diarize body that accepts an optional pre-computed snapshot of
-    /// `(old_speaker_names, old_segments)`.
-    ///
-    /// When `pre_snapshot` is `Some`, it was captured before a re-transcribe step
-    /// overwrote `transcript.json` (the `reprocess` path). When `None`, this
-    /// method reads the snapshot itself from the current on-disk state — correct
-    /// for the standalone `rediarize` path where the transcript has not yet been
-    /// overwritten.
-    ///
-    /// `gallery` is the voiceprint library for the §2.5 prune-veto pass. An empty
-    /// Vec disables the veto pass (the prune runs normally). The gallery is
-    /// pre-loaded by the caller (from `VoiceprintStore::all(model_id)`) so the
-    /// spawn_blocking thread has a plain Vec with no DB handle.
-    async fn rediarize_inner_with_snapshot_and_gallery(
-        &self,
-        index: &MeetingIndex,
-        meeting_id: MeetingId,
-        job: DiarizationJob,
-        pre_snapshot: Option<(std::collections::BTreeMap<String, String>, Vec<Segment>)>,
-        gallery: Vec<persistence::StoredVoiceprint>,
-    ) -> AppResult<()> {
-        let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-
-        // §2.6 re-map: when voiceprint enrolment is enabled, ensure we have a
-        // snapshot of old speaker_names + old transcript BEFORE the fresh diarize
-        // rewrites them. On the reprocess path the caller provides `pre_snapshot`
-        // (captured before re-transcribe); on the standalone rediarize path we read
-        // it here while the transcript still holds the pre-diarize state.
-        let old_snapshot: Option<(std::collections::BTreeMap<String, String>, Vec<Segment>)> =
-            if self.settings.current().voiceprint_enrolment_enabled {
-                match pre_snapshot {
-                    Some(snap) => {
-                        if snap.0.is_empty() {
-                            None
-                        } else {
-                            Some(snap)
-                        }
-                    }
-                    None => {
-                        let snap_dir = meeting_dir.clone();
-                        match tokio::task::spawn_blocking(move || -> AppResult<(std::collections::BTreeMap<String, String>, Vec<Segment>)> {
-                        let meta = persistence::read_metadata(&snap_dir)?;
-                        let segs = persistence::read_transcript(&snap_dir)?;
-                        Ok((meta.speaker_names, segs))
-                    })
-                    .await
-                    .map_err(|e| AppError::Internal {
-                        context: format!("rediarize pre-snapshot join failed: {e}"),
-                    })? {
-                        Ok(pair) => {
-                            if pair.0.is_empty() {
-                                None
-                            } else {
-                                Some(pair)
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "orchestrator",
-                                meeting_id = %meeting_id.0,
-                                error = %e,
-                                "rediarize pre-snapshot failed; proceeding without ephemeral re-map"
-                            );
-                            None
-                        }
-                    }
-                    }
-                }
-            } else {
-                None
-            };
-
-        // Read the recording length to size the timeout (a small metadata read on
-        // a blocking thread).
-        let duration_dir = meeting_dir.clone();
-        let duration_ms = tokio::task::spawn_blocking(move || {
-            persistence::read_metadata(&duration_dir).map(|m| m.duration_ms)
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            context: format!("diarize metadata read join failed: {e}"),
-        })??;
-        // Sized like `retranscribe_timeout`: deliberately generous, so a long
-        // recording is not cut off mid-pass.
-        let budget = retranscribe_timeout(recording_duration_for_budget(duration_ms));
-
-        // Live-test UX T4(c): the sherpa diarization compute is one opaque FFI
-        // call with no progress callback, so emit a single INDETERMINATE
-        // (`fraction = None`) progress event before it runs. The terminal
-        // `AppEvent::DiarizationComplete` (emitted by `finalise_diarization`)
-        // clears the per-row indicator. Labelled with the user-facing
-        // "Identifying speakers…" wording (T5 — internal name unchanged).
+        meeting_dir: &std::path::Path,
+    ) -> AppResult<Vec<SpeakerTurn>> {
+        // Diarization reports no progress, so this shows an indeterminate
+        // indicator until `AppEvent::DiarizationComplete`.
         self.emit(AppEvent::OperationProgress {
             meeting_id,
             op: minutist_common::OperationKind::Rediarize,
@@ -2555,107 +2227,78 @@ impl Orchestrator {
             label: "Identifying speakers…".to_string(),
         });
 
-        // §2.5 prune-veto: build the second VoiceprintExtractor best-effort, gated
-        // on voiceprint_enrolment_enabled and model availability. The gallery was
-        // pre-loaded by the caller from VoiceprintStore::all(model_id) and passed in
-        // as `gallery`; the extractor is built here (heavy ONNX load, blocking).
-        // When either is absent (model not downloaded, gallery empty), the veto pass
-        // is a no-op and the prune runs normally.
-        let prune_veto_extractor =
-            if self.settings.current().voiceprint_enrolment_enabled && !gallery.is_empty() {
-                self.build_prune_veto_extractor(meeting_id).await
-            } else {
-                None
-            };
-
-        // Bound the (uninterruptible) sherpa `compute`: a
-        // pathologically slow or hung pass on a long recording must not block
-        // forever (the original on-stop hang). On timeout we return BEFORE
-        // `finalise_diarization`, so nothing is written — the meeting is left
-        // un-diarized and the abandoned blocking thread's result (if it ever
-        // completes) is dropped. `tokio` cannot cancel a `spawn_blocking` thread,
-        // so a true infinite hang leaks one thread until process exit; the budget
-        // bounds the wait, not the thread.
-        let (segments, speaker_count, veto_names) = match tokio::time::timeout(
-            budget,
-            run_diarization_blocking(
-                meeting_dir.clone(),
-                job,
-                prune_veto_extractor,
-                gallery,
-                meeting_id,
-            ),
-        )
+        let weights = runner::resolve_diarizer_weights(&self.model_registry).await?;
+        let gpu_acceleration = self.settings.current().gpu_acceleration;
+        let meeting_dir = meeting_dir.to_path_buf();
+        let (diarizer, duration_ms) = tokio::task::spawn_blocking({
+            let meeting_dir = meeting_dir.clone();
+            move || -> AppResult<_> {
+                let (probe, _) = minutist_common::probe_and_resolve_gpu_plan(gpu_acceleration);
+                let backend = runner::placement(gpu_acceleration, probe.is_some());
+                let diarizer = diarizer::NemotronDiarizer::open(&weights, backend)?;
+                Ok((diarizer, persistence::read_metadata(&meeting_dir)?.duration_ms))
+            }
+        })
         .await
-        {
-            Ok(result) => result?,
+        .map_err(|e| AppError::Internal {
+            context: format!("diarizer load join failed: {e}"),
+        })??;
+
+        let cancel = diarizer.cancel_token();
+        let run = tokio::task::spawn_blocking(move || -> AppResult<Vec<SpeakerTurn>> {
+            let mut pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
+            // Turn times must be on the transcript clock.
+            runner::remove_pauses(&mut pcm);
+            diarizer.compute_turns(&pcm, 16_000)
+        });
+        let budget = retranscribe_timeout(recording_duration_for_budget(duration_ms));
+        match tokio::time::timeout(budget, run).await {
+            Ok(joined) => joined.map_err(|e| AppError::Internal {
+                context: format!("diarization join failed: {e}"),
+            })?,
             Err(_elapsed) => {
-                return Err(AppError::Inference {
+                cancel.cancel();
+                Err(AppError::Inference {
                     backend: "diarizer".to_string(),
                     context: format!(
-                        "diarization exceeded its {} s budget (recording {duration_ms} ms); \
-                         left un-diarized",
+                        "diarization exceeded its {} s budget (recording {duration_ms} ms)",
                         budget.as_secs(),
                     ),
-                });
-            }
-        };
-
-        self.finalise_diarization(meeting_id, &meeting_dir, &segments, speaker_count)
-            .await?;
-
-        // Write any prune-veto names (enrolled quiet speakers rescued by the veto
-        // pass) to speaker_names. This is a second metadata write after
-        // finalise_diarization's clear, the same pattern as apply_voiceprint_matches.
-        // The offline claim is still held throughout, so no concurrent op races this.
-        if !veto_names.is_empty() {
-            let root = self.persistence_root.clone();
-            let veto_names_copy = veto_names.clone();
-            let write_result = tokio::task::spawn_blocking(move || -> AppResult<()> {
-                // Guarded RMW (issue 0025): serialises with the lifecycle subscriber.
-                persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
-                    for (letter, name) in &veto_names_copy {
-                        meta.speaker_names.insert(letter.clone(), name.clone());
-                    }
                 })
-            })
-            .await;
-            match write_result {
-                Ok(Ok(())) => {
-                    tracing::info!(
-                        target: "orchestrator",
-                        meeting_id = %meeting_id.0,
-                        count = veto_names.len(),
-                        "prune-veto: wrote enrolled-speaker names to speaker_names"
-                    );
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        target: "orchestrator",
-                        meeting_id = %meeting_id.0,
-                        error = %e,
-                        "prune-veto: names write failed (best-effort); continuing"
-                    );
-                }
-                Err(join_err) => {
-                    tracing::warn!(
-                        target: "orchestrator",
-                        meeting_id = %meeting_id.0,
-                        error = %join_err,
-                        "prune-veto: names write join failed (best-effort); continuing"
-                    );
-                }
             }
         }
+    }
 
-        // §2.6 ephemeral re-map: if we snapshotted old names before the diarize,
-        // try to restore names to the fresh clusters via timeline-coherence and
-        // (when the embedding model is available) centroid matching. Best-effort:
-        // errors are logged; the meeting is left with cleared names, not failed.
-        if let Some((old_names, old_segments)) = old_snapshot {
+    /// Label `segments` from `turns` and persist the result, under the caller's
+    /// offline claim. `pre_snapshot` (the old `speaker_names` and transcript) is
+    /// used to restore names. The index row is refreshed last.
+    async fn label_and_finalise(
+        &self,
+        index: &MeetingIndex,
+        meeting_id: MeetingId,
+        meeting_dir: &std::path::Path,
+        segments: Vec<Segment>,
+        turns: Vec<SpeakerTurn>,
+        pre_snapshot: Option<(std::collections::BTreeMap<String, String>, Vec<Segment>)>,
+    ) -> AppResult<()> {
+        let (segments, speaker_count) =
+            tokio::task::spawn_blocking(move || overlay_and_merge(&turns, segments))
+                .await
+                .map_err(|e| AppError::Internal {
+                    context: format!("speaker labelling join failed: {e}"),
+                })?;
+
+        self.finalise_diarization(meeting_id, meeting_dir, &segments, speaker_count)
+            .await?;
+
+        // §2.6 ephemeral re-map: try to restore the snapshotted names to the fresh
+        // labels via timeline-coherence and (when the embedding model is
+        // available) centroid matching. Best-effort: errors are logged; the
+        // meeting is left with cleared names, not failed.
+        if let Some((old_names, old_segments)) = pre_snapshot {
             self.apply_ephemeral_remap(
                 meeting_id,
-                &meeting_dir,
+                meeting_dir,
                 old_names,
                 old_segments,
                 &segments,
@@ -2664,7 +2307,7 @@ impl Orchestrator {
         }
 
         // Refresh the index row's speaker_count (and keep the excerpt current).
-        let meeting_dir_for_meta = meeting_dir.clone();
+        let meeting_dir_for_meta = meeting_dir.to_path_buf();
         let entry: MeetingListEntry =
             tokio::task::spawn_blocking(move || -> AppResult<MeetingListEntry> {
                 let meta = persistence::read_metadata(&meeting_dir_for_meta)?;
@@ -2683,7 +2326,7 @@ impl Orchestrator {
             })
             .await
             .map_err(|e| AppError::Internal {
-                context: format!("rediarize metadata read join failed: {e}"),
+                context: format!("diarize metadata read join failed: {e}"),
             })??;
 
         index.upsert(&entry).await?;
@@ -2692,7 +2335,7 @@ impl Orchestrator {
             target: "orchestrator",
             meeting_id = %meeting_id.0,
             speaker_count,
-            "rediarize completed"
+            "diarization completed"
         );
 
         Ok(())
@@ -2700,17 +2343,12 @@ impl Orchestrator {
 
     /// Persist a diarization result and announce it (no index touch).
     ///
-    /// Shared by [`Self::rediarize_inner`] and the on-stop pass. Rewrites
-    /// `transcript.json` (with the overlaid `speaker_id`s) and updates
+    /// Rewrites `transcript.json` (with the overlaid `speaker_id`s) and updates
     /// `metadata.json`'s `{ speaker_count, diarizer }` via
     /// `notes_crdt::write_metadata`, keeping `persistence` the sole writer under
     /// `meetings/{uuid}/` (the diarizer never touches disk), then emits
     /// `AppEvent::DiarizationComplete` on the shared `event_tx`. The blocking
     /// `std::fs` writes run on `spawn_blocking`.
-    ///
-    /// The user-triggered re-diarize layers an index `upsert` on top of this; the
-    /// on-stop pass does not (the `stop_recording` command upserts from the
-    /// returned `MeetingMeta`, whose `speaker_count` this pass has updated).
     async fn finalise_diarization(
         &self,
         meeting_id: MeetingId,
@@ -2772,7 +2410,7 @@ impl Orchestrator {
     /// T_ACCEPT`), emits `AppEvent::VoiceprintSuggestions` so the UI can present
     /// the "is this \<Name\>?" affordance.
     ///
-    /// Called by ipc-bridge after `reprocess` or a standalone `rediarize`
+    /// Called by ipc-bridge after `reprocess`
     /// completes, gated on `voiceprint_enrolment_enabled`. Best-effort: errors
     /// are logged and the meeting is left with cleared names rather than
     /// propagated.
@@ -2944,7 +2582,7 @@ impl Orchestrator {
         // Extract a centroid for every label on spawn_blocking.
         let query_clusters: Vec<QueryCluster> =
             tokio::task::spawn_blocking(move || -> AppResult<Vec<QueryCluster>> {
-                let emb_onnx = runner::diarizer_weights(
+                let emb_onnx = runner::embedding_weights(
                     registry.model_entry(&emb_id)?,
                     std::path::Path::new(&emb_dir),
                 )?;
@@ -3284,7 +2922,7 @@ impl Orchestrator {
         let result = tokio::task::spawn_blocking(move || -> AppResult<std::collections::BTreeMap<String, String>> {
             use minutist_common::VoiceprintIdentityId;
 
-            let emb_onnx = runner::diarizer_weights(registry.model_entry(&emb_id)?, std::path::Path::new(&emb_dir))?;
+            let emb_onnx = runner::embedding_weights(registry.model_entry(&emb_id)?, std::path::Path::new(&emb_dir))?;
             let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
             let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?.pcm;
             // ONE pause scan for the whole meeting (B2), shared across both loops
@@ -3513,14 +3151,13 @@ fn transcribe_pcm_window_blocking(
 
 /// Length-relative timeout budget for a diarize-only pass.
 ///
-/// The offline sherpa `compute` is a single uninterruptible FFI call with no
-/// progress callback, so a true per-progress watchdog isn't available at that
-/// boundary; instead we bound it by wall-clock relative to the recording
+/// Diarization reports no progress, so a true per-progress watchdog isn't
+/// available; instead we bound it by wall-clock relative to the recording
 /// length: ≈1× real-time, floored at `FLOOR_SECS` (so short meetings still get
 /// a sane minimum) and capped at `CAP_SECS`. A normal diarization runs well
 /// under real-time, so this only fires on a pathologically slow or wedged pass.
 ///
-/// The production re-diarize pass budgets with the more generous
+/// The production diarization pass budgets with the more generous
 /// [`retranscribe_timeout`]; this curve is the documented diarize-compute
 /// baseline its `timeout_helpers_clamp_to_documented_bounds` test guards.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3732,28 +3369,16 @@ mod reprocess_loss_guard_tests {
     }
 }
 
-/// The `ModelDescriptor` recorded in `metadata.json` after a diarization pass.
-///
-/// Identifies the bundled segmentation model (the diarizer is a two-model
-/// pipeline; the segmentation model is the diarizer's primary identity for the
-/// `MeetingMeta.diarizer` field). The `version` mirrors the manifest id.
+/// The `ModelDescriptor` recorded in `metadata.json` after a diarization pass:
+/// the diarization model's manifest id as both name and version.
 fn diarizer_descriptor() -> ModelDescriptor {
+    let id = &minutist_common::model_for_purpose(minutist_common::ModelPurpose::Diarize)
+        .id
+        .0;
     ModelDescriptor {
-        name: minutist_common::model_for_purpose(
-            minutist_common::ModelPurpose::DiarizeSegmentation,
-        )
-        .id
-        .0
-        .as_str()
-        .to_string(),
+        name: id.clone(),
         quantisation: None,
-        version: minutist_common::model_for_purpose(
-            minutist_common::ModelPurpose::DiarizeSegmentation,
-        )
-        .id
-        .0
-        .as_str()
-        .to_string(),
+        version: id.clone(),
     }
 }
 
@@ -3792,42 +3417,6 @@ fn same_descriptor(a: Option<&ModelDescriptor>, b: Option<&ModelDescriptor>) -> 
             a.name == b.name && a.quantisation == b.quantisation && a.version == b.version
         }
         _ => false,
-    }
-}
-
-/// Load the voiceprint gallery for the §2.5 prune-veto pass.
-///
-/// Calls `VoiceprintStore::all(model_id)` and returns the result as a plain Vec
-/// so the spawn_blocking thread can own it without a DB handle. Returns an empty
-/// Vec when the store is `None` (enrolment not enabled or store not open) or on
-/// any read error (best-effort — a gallery read failure degrades to no-veto, not
-/// a hard error).
-async fn load_voiceprint_gallery(
-    store: Option<&persistence::VoiceprintStore>,
-    meeting_id: MeetingId,
-) -> Vec<persistence::StoredVoiceprint> {
-    let Some(store) = store else {
-        return Vec::new();
-    };
-    match store
-        .all(
-            minutist_common::model_for_purpose(minutist_common::ModelPurpose::DiarizeEmbedding)
-                .id
-                .0
-                .as_str(),
-        )
-        .await
-    {
-        Ok(gallery) => gallery,
-        Err(e) => {
-            tracing::warn!(
-                target: "orchestrator",
-                meeting_id = %meeting_id.0,
-                error = %e,
-                "prune-veto: gallery load failed (best-effort); skipping veto pass"
-            );
-            Vec::new()
-        }
     }
 }
 
@@ -4062,61 +3651,34 @@ impl Orchestrator {
         })?
     }
 
-    /// Offline re-diarize driven by caller-supplied turns, mirroring
-    /// [`Self::re_transcribe_with_backend`] for the diarization path.
-    ///
-    /// This is the stub-injectable seam for the re-diarize pipeline: it drives the
-    /// **same** [`Self::rediarize_inner`] → `overlay_and_merge` core the
-    /// production [`Self::rediarize`] uses (decode PCM + transcript →
-    /// `overlay_speakers` → merge → `transcript.json` rewrite + `metadata.json`
-    /// `{ speaker_count, diarizer }` update → index `upsert` →
-    /// `AppEvent::DiarizationComplete`), but with caller-supplied `turns` +
-    /// `config` instead of a real `SherpaDiarizer::compute_turns`. This lets the
-    /// DEFAULT test suite cover the pass with no sherpa model.
-    ///
-    /// Honours the same `Idle`-only invariant as the production path.
+    /// Offline diarization driven by caller-supplied turns on the transcript
+    /// clock: the model-free seam over `label_and_finalise`.
     ///
     /// Available only under the `test-source` feature.
-    pub async fn rediarize_with_turns(
+    pub async fn diarize_with_turns(
         &self,
         index: &MeetingIndex,
         meeting_id: MeetingId,
         turns: Vec<SpeakerTurn>,
-        config: diarizer::DiarizerConfig,
     ) -> AppResult<()> {
-        // Same atomic claim/release as the production path (TIMELINE-DRIFT #5).
         self.claim_offline(meeting_id).await?;
-        let result = self
-            .rediarize_inner(index, meeting_id, DiarizationJob::Stub { turns, config })
-            .await;
+        let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
+        let result = match persistence::read_transcript(&meeting_dir) {
+            Ok(segments) => {
+                self.label_and_finalise(index, meeting_id, &meeting_dir, segments, turns, None)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
         self.release_offline().await;
         result
     }
 
     /// Model-free reprocess driven by stub inputs (#0015 phase 5).
     ///
-    /// The stub-injectable seam for [`Self::reprocess`]: it takes ONE
-    /// `claim_offline`/`release_offline` and drives the SAME re-transcribe →
-    /// diarize/merge → finalise-once composition [`Self::reprocess_claimed`]
-    /// uses, but with stub inputs instead of real models:
-    /// - `asr_backend` re-transcribes (via `runner::re_transcribe_buffer`, real
-    ///   VAD + accumulator) → the FRESH segment list, which is persisted so the
-    ///   diarize step reads it;
-    /// - `turns` + `config` drive the diarize/merge via the
-    ///   `DiarizationJob::Stub` path, finalising ONCE
-    ///   ([`Self::finalise_diarization`] — transcript + `speaker_count` + diarizer
-    ///   + `speaker_names` clear) and refreshing the index row.
-    ///
-    /// `mode` selects the #0075 loss guard exactly as production
-    /// ([`ReprocessMode::Automatic`] preserves the live transcript when the
-    /// fresh text collapses far below it; [`ReprocessMode::Explicit`] never
-    /// consults the ratio), and the returned [`ReprocessOutcome`] tells the
-    /// caller which text won.
-    ///
-    /// No `Idle` window opens between the two sub-steps (a concurrent op is
-    /// rejected until the single release), exactly as production. This is the seam
-    /// the order + one-claim + names-cleared + loss-guard tests use — no real ASR
-    /// model, no sherpa model.
+    /// The seam for [`Self::reprocess`] without models: `asr_backend` supplies the
+    /// fresh text and `turns` the diarization result, or its failure. Everything
+    /// else, including the single claim, is the production path.
     ///
     /// Available only under the `test-source` feature.
     pub async fn reprocess_with_inputs(
@@ -4124,110 +3686,28 @@ impl Orchestrator {
         index: &MeetingIndex,
         meeting_id: MeetingId,
         asr_backend: Box<dyn minutist_common::AsrBackend + Send>,
-        turns: Vec<SpeakerTurn>,
-        config: diarizer::DiarizerConfig,
+        turns: AppResult<Vec<SpeakerTurn>>,
         mode: ReprocessMode,
     ) -> AppResult<ReprocessOutcome> {
-        // ONE claim for the whole serial pass, exactly as production `reprocess`.
         self.claim_offline(meeting_id).await?;
-        let result = self
-            .reprocess_with_inputs_claimed(index, meeting_id, asr_backend, turns, config, mode)
-            .await;
+        let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
+        let result = async {
+            let segments = self
+                .re_transcribe_segments_with_backend(meeting_id, &meeting_dir, asr_backend)
+                .await?;
+            self.label_and_finalise_reprocess(
+                index,
+                meeting_id,
+                &meeting_dir,
+                segments,
+                mode,
+                std::future::ready(turns),
+            )
+            .await
+        }
+        .await;
         self.release_offline().await;
         result
-    }
-
-    /// The `reprocess_with_inputs` body, run while the SINGLE offline claim is
-    /// held — the model-free mirror of [`Self::reprocess_claimed`], including
-    /// the #0075 loss guard.
-    async fn reprocess_with_inputs_claimed(
-        &self,
-        index: &MeetingIndex,
-        meeting_id: MeetingId,
-        asr_backend: Box<dyn minutist_common::AsrBackend + Send>,
-        turns: Vec<SpeakerTurn>,
-        config: diarizer::DiarizerConfig,
-        mode: ReprocessMode,
-    ) -> AppResult<ReprocessOutcome> {
-        let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-
-        // §2.6 snapshot: capture old speaker_names + transcript BEFORE the
-        // re-transcribe overwrites transcript.json. Mirrors `reprocess_claimed`.
-        let pre_snapshot = self
-            .capture_reprocess_snapshot(meeting_id, &meeting_dir)
-            .await;
-
-        // (a) Re-transcribe FIRST via the stub backend (no finalise).
-        let segments = self
-            .re_transcribe_segments_with_backend(meeting_id, &meeting_dir, asr_backend)
-            .await?;
-
-        // ASR provenance of the fresh transcript, stamped into metadata only once
-        // the whole reprocess succeeds (see `stamp_asr_model`).
-        let asr_model = transcript_asr_model(&segments);
-
-        // (b) #0075 loss guard — AUTOMATIC mode only, mirroring
-        // `reprocess_claimed`: read the current (live) transcript (a failed
-        // read errors, never swallowed, on this path); when the fresh text
-        // collapsed far below it, keep the live text for diarization instead
-        // of replacing it. Explicit mode skips the guard.
-        let (segments_to_write, outcome) = match mode {
-            ReprocessMode::Automatic => {
-                let dir = meeting_dir.clone();
-                let live =
-                    tokio::task::spawn_blocking(move || persistence::read_transcript(&dir))
-                        .await
-                        .map_err(|e| AppError::Internal {
-                            context: format!(
-                                "reprocess_with_inputs current-transcript read join failed: {e}"
-                            ),
-                        })??;
-                if auto_reprocess_is_degraded(&live, &segments) {
-                    tracing::warn!(
-                        target: "orchestrator",
-                        meeting_id = %meeting_id.0,
-                        live_chars = transcript_text_len(&live),
-                        fresh_chars = transcript_text_len(&segments),
-                        "auto post-stop reprocess produced drastically less text than the \
-                         live transcript (#0075); keeping the live transcript and \
-                         re-diarizing it instead of replacing it"
-                    );
-                    (live, ReprocessOutcome::PreservedLiveText)
-                } else {
-                    (segments, ReprocessOutcome::Fresh)
-                }
-            }
-            ReprocessMode::Explicit => (segments, ReprocessOutcome::Fresh),
-        };
-
-        // (b2) Persist the chosen transcript so the diarize funnel reads it.
-        let meeting_dir_for_write = meeting_dir.clone();
-        tokio::task::spawn_blocking(move || -> AppResult<()> {
-            persistence::write_transcript(&meeting_dir_for_write, &segments_to_write)
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            context: format!("reprocess_with_inputs transcript write join failed: {e}"),
-        })??;
-
-        // (c) Diarize/merge over the chosen transcript, finalise ONCE.
-        // Stub path (test-only): no gallery for the veto pass.
-        self.rediarize_inner_with_snapshot_and_gallery(
-            index,
-            meeting_id,
-            DiarizationJob::Stub { turns, config },
-            pre_snapshot,
-            Vec::new(),
-        )
-        .await?;
-
-        // (d) Stamp the ASR provenance ONLY when the fresh transcript won
-        // (#0075) — a preserved-live-text pass keeps the live text's existing
-        // provenance.
-        if outcome == ReprocessOutcome::Fresh {
-            self.stamp_asr_model(meeting_id, asr_model).await?;
-        }
-        Ok(outcome)
     }
 
     /// Borrow the orchestrator's `SettingsHandle` so a test can flip a setting

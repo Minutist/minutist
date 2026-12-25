@@ -237,21 +237,33 @@ See `crates/asr-transcribe-cpp/src/lib.rs` for implementation detail.
 
 ### `diarizer`
 **Crate:** `crates/diarizer`
-**Owns:** the sherpa-onnx diarization binding — the offline (authoritative)
-`SherpaDiarizer` embedding + clustering pipeline that assigns `speaker_id`
-to ASR segments, the additive live `OnlineDiarizer` hint, and the
-voiceprint centroid maths (`Voiceprint`/`VoiceprintExtractor`) built on
-`common::voiceprint_math`. Live labels and voiceprints run the CAM++ model on
-ONNX Runtime through `ort`, the same runtime `vad-chunker` uses, not through
-sherpa-onnx. The audio front end reproduces sherpa-onnx's, so voiceprints from
-either are interchangeable (`tests/embedding_parity.rs`).
+**Owns:** offline speaker diarization, the live speaker-label hint and the
+voiceprint centroid maths.
 
-**Inputs:** the full buffered audio + the segment array from ASR, plus
-resolved model paths. **Outputs:** mutates segments in place, setting
-`speaker_id`.
+- **Offline (authoritative).** `NemotronDiarizer` runs Nemotron 3 (GGUF)
+  through `transcribe-cpp` and returns speaker turns, for at most eight
+  speakers (`common::MAX_TRACKED_SPEAKERS`). There is no clustering stage,
+  tuning config or cluster prune. `compute_turns` can be cancelled through
+  `cancel_token()`. `overlay_speakers` gives each timed word the speaker whose
+  turns overlap it most and splits a segment into same-speaker runs, merging
+  runs shorter than 300 ms into a neighbour.
+- **Live (provisional).** `OnlineDiarizer` embeds each VAD segment with CAM++
+  on ONNX Runtime (`ort`, the same runtime `vad-chunker` uses) and clusters
+  online.
+- **Voiceprints.** `Voiceprint`/`VoiceprintExtractor` use the same CAM++ model,
+  built on `common::voiceprint_math`.
+
+**Inputs:** 16 kHz PCM, the segment array from ASR and resolved model paths.
+The offline pass is given the audio with pauses removed, so turns are on the
+transcript clock. **Outputs:** speaker turns, and segments with `speaker_id`
+set.
+
+**Native runtime:** shares transcribe.cpp with `asr-transcribe-cpp`; model
+loads are serialised by `common::GGML_LOAD_LOCK`. GPU features reach it by
+Cargo feature unification.
 
 **Dependency boundary: `common` only** (deliberate). It takes RESOLVED
-model paths — it never resolves a model id itself, and never touches
+model paths, never resolves a model id itself, and never touches
 `persistence` at runtime (dev-dependency only, for gated fixture tests).
 All `model-registry` resolution and `persistence` audio-decoding live in
 the orchestrator (`runner::build_diarizer`, `runner::build_online_diarizer`),
@@ -483,7 +495,7 @@ one actionable error and retries later flushes so a completed download can
 recover transcription.
 
 Kicks off `diarizer`'s on-stop pass, and offers offline companion operations
-(re-transcribe, re-diarize, reprocess, read-only relisten/window extraction,
+(re-transcribe, reprocess, read-only relisten/window extraction,
 voiceprint enrolment) over a finished meeting. Fans out `AppEvent` (transcript
 segments, meter level, state changes, recording clock, diarization complete,
 …) on a shared broadcast channel that `ipc-bridge` forwards to the webview.
@@ -499,7 +511,7 @@ cannot settle it without an architecture-doc update.
 asr-transcribe-cpp, diarizer, model-registry, persistence, settings }`. It is
 the only crate below `ipc-bridge` allowed to depend on `model-registry`,
 `diarizer`, and `persistence` simultaneously — the live pipeline needs model
-resolution, audio persistence, and diarization clustering together, which keeps
+resolution, audio persistence, and diarization together, which keeps
 the `model-registry` edge out of `diarizer` and `agent-tools`.
 No `orchestrator → summariser` edge (the summariser is loaded by `ipc-bridge`)
 and no `tauri::*` import (Tauri glue stays in `ipc-bridge`/`app-main`).
@@ -840,7 +852,7 @@ without a running Tauri app.
 list/ensure; notes (JSON + CRDT/Yjs binding) and note images; attachments
 (add/list/open/remove + conversion); meeting list/open/rename/
 delete(soft)/restore/purge/collections; reprocess (re-transcribe +
-re-diarize); summarise; summary / transcript export; chat
+diarize); summarise; summary / transcript export; chat
 (send/cancel/session CRUD) and the live in-meeting co-pilot; translation;
 voiceprint/identity management; diagnostics; and the connected-tier tunnel
 pairing, account erasure, and sync commands. `stop_recording` also upserts
@@ -1059,7 +1071,7 @@ meeting's restored transcript; otherwise the live recording store's.
 segments currently in view (an out-of-range index is dropped rather than
 mapped to the wrong row). The cache clears whenever the segment array it was
 built against is replaced (`transcript_ready` / `diarization_complete` for
-the open meeting), since a re-diarize rewrites `transcript.json` and clears
+the open meeting), since a reprocess rewrites `transcript.json` and clears
 `translations.json` server-side (see the `persistence` translations-sidecar
 invariant). An untranslated row falls back to `seg.text`; "Show original"
 returns to verbatim.

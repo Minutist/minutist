@@ -203,22 +203,22 @@
       ]
     },
     {
-      "id": "pyannote-segmentation-3-0",
+      "id": "nemotron-3-diarization-q8_0",
       "kind": "diarize",
-      "purpose": "diarize_segmentation",
+      "purpose": "diarize",
       "runtime": {
-        "format": "sherpa_onnx",
-        "weights": "model.onnx"
+        "format": "transcribe_gguf",
+        "weights": "Nemotron-3-Diarization-Q8_0.gguf"
       },
-      "display_name": "pyannote segmentation 3.0",
-      "license": "mit",
-      "total_size_bytes": 5992913,
+      "display_name": "Nemotron 3 Diarization (Q8_0)",
+      "license": "openmdw-1.1",
+      "total_size_bytes": 108664384,
       "files": [
         {
-          "filename": "model.onnx",
-          "url": "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx",
-          "size": 5992913,
-          "sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
+          "filename": "Nemotron-3-Diarization-Q8_0.gguf",
+          "url": "https://huggingface.co/handy-computer/Nemotron-3-Diarization-gguf/resolve/dfb4385f5adcd8a108821404b787dbf3835b4590/Nemotron-3-Diarization-Q8_0.gguf",
+          "size": 108664384,
+          "sha256": "8bb6dbb3de10c94f2b413e83e0219f6a7c4a86e3a9be3074e2b46e17b9770028"
         }
       ]
     },
@@ -227,7 +227,7 @@
       "kind": "diarize",
       "purpose": "diarize_embedding",
       "runtime": {
-        "format": "sherpa_onnx",
+        "format": "onnx",
         "weights": "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
       },
       "display_name": "3D-Speaker CAM++ (zh-en 16k common, advanced)",

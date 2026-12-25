@@ -115,7 +115,7 @@ Cohere and VoxLingua107 language ID), diarization (`diarizer`), summarisation
 the chat-agent turn engine (`chat-agent`) — see the domain table above for the
 authoritative list.
 Knowledge expected: `transcribe-cpp`, `llama-cpp-2` text and vision APIs,
-`sherpa-onnx`, model file formats, and ONNX vs GGUF tradeoffs.
+`ort` (ONNX Runtime), model file formats, and ONNX vs GGUF tradeoffs.
 
 A single agent can hold this role across these crates *if* changes are
 sequential. Parallelising within the role requires splitting the crates

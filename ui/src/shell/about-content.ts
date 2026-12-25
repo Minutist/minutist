@@ -28,6 +28,7 @@ export function spdxDisplay(license: string): string {
     mit: "MIT",
     openrail: "OpenRAIL",
     "cc-by-4.0": "CC-BY-4.0",
+    "openmdw-1.1": "OpenMDW-1.1",
   };
   return known[license.toLowerCase()] ?? license;
 }
@@ -45,7 +46,6 @@ export const OSS_COMPONENTS: OssComponent[] = [
   { name: "ggml", spdx: "MIT" },
   { name: "transcribe.cpp", spdx: "MIT" },
   { name: "ONNX Runtime", spdx: "MIT" },
-  { name: "sherpa-onnx", spdx: "Apache-2.0" },
   { name: "Tiptap", spdx: "MIT" },
   { name: "React", spdx: "MIT" },
 ];

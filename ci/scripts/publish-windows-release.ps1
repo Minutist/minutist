@@ -53,8 +53,7 @@ Assert-SignedByPublisher $payload[0].FullName
     $appDir = $payload[0].DirectoryName
     $dlls = @(Get-ChildItem -LiteralPath $root -Filter '*.dll' -File)
     foreach ($required in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll',
-            'ggml-vulkan.dll', 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll',
-            'cargs.dll', 'onnxruntime.dll')) {
+            'ggml-vulkan.dll')) {
         if (-not ($dlls.Name -contains $required)) { throw "Missing build DLL: $required" }
     }
     foreach ($dll in $dlls) {

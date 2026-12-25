@@ -129,7 +129,7 @@ allow-git = [
 [bans]
 # Warn (not error) on multiple versions of the same crate: the tree has
 # intentional duplication (e.g. windows-sys 0.45/0.48/0.52/0.59/0.60/0.61)
-# from the Tauri/hyper/reqwest/sherpa-rs stack.  Erroring on every duplicate
+# from the Tauri/hyper/reqwest stack.  Erroring on every duplicate
 # would generate noise without actionable remediation.
 multiple-versions = "warn"
 

@@ -131,32 +131,24 @@ jobs:
         with:
           toolchain: ${{ steps.rust-version.outputs.channel }}
 
-      # sherpa-rs and ort download prebuilt shared libraries at build time into
-      # platform-specific cache dirs outside the cargo target tree.
-      #
-      # sherpa-rs-sys (via dirs::cache_dir()):
-      #   Linux:   ~/.cache/sherpa-rs
-      #   macOS:   ~/Library/Caches/sherpa-rs
-      #   Windows: ~/AppData/Local/sherpa-rs   (LOCALAPPDATA)
-      #
-      # ort-sys (via ORT_CACHE_DIR or its internal dirs module):
+      # ort-sys downloads the static ONNX Runtime library at build time into a
+      # platform-specific cache dir outside the cargo target tree (via
+      # ORT_CACHE_DIR or its internal dirs module):
       #   Linux:   ~/.cache/ort.pyke.io
       #   macOS:   ~/Library/Caches/ort.pyke.io
       #   Windows: ~/AppData/Local/ort.pyke.io
       #
       # When a cargo cache hit restores compiled artifacts whose link-search
-      # paths reference these dirs, the linker (and the runtime loader) fails if
-      # the .so/.dylib/.dll files are absent. Including them ties their lifetime
-      # to the cargo cache key. Non-existent paths are silently skipped.
+      # paths reference these dirs, the linker fails if the files are absent.
+      # Including them ties their lifetime to the cargo cache key. Non-existent
+      # paths are silently skipped.
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           cache-directories: |
-            ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
-            ~/Library/Caches/sherpa-rs
             ~/Library/Caches/ort.pyke.io
-            ~/AppData/Local/sherpa-rs
             ~/AppData/Local/ort.pyke.io
 
       - name: Set up Node
@@ -190,42 +182,6 @@ jobs:
           "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append
         shell: pwsh
 
-      # Export runtime library search paths so test binaries can dlopen
-      # sherpa-onnx shared libs when the cargo build script was skipped on a
-      # cache hit. The build script copies libs into target/.../deps/ on first
-      # build, but that copy is absent if only the compiled artifacts were
-      # restored from cache. The glob finds the versioned subdirectory without
-      # hardcoding the hash, and exports the path via GITHUB_ENV so it persists
-      # to the cargo test step.
-      - name: Export sherpa-rs lib path (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          lib=$(ls -d ~/.cache/sherpa-rs/x86_64-unknown-linux-gnu/*/*/lib 2>/dev/null | head -1 || true)
-          if [ -n "$lib" ]; then
-            echo "LD_LIBRARY_PATH=${lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          fi
-
-      - name: Export sherpa-rs lib path (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          lib=$(ls -d ~/Library/Caches/sherpa-rs/aarch64-apple-darwin/*/*/lib 2>/dev/null | head -1 || true)
-          if [ -n "$lib" ]; then
-            echo "DYLD_FALLBACK_LIBRARY_PATH=${lib}${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          fi
-
-      - name: Export sherpa-rs lib path (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $root = "$env:LOCALAPPDATA\sherpa-rs"
-          $lib = Get-ChildItem -Path $root -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue |
-                   Select-Object -First 1 -ExpandProperty DirectoryName
-          if ($lib) {
-            "$lib" | Out-File -FilePath $env:GITHUB_PATH -Append
-          }
-
       # Linux: the shared script runs cargo test + UI build + UI test in one
       # step, keeping the commands in sync with `make ci-local`.
       - name: Run tests (Linux)
@@ -236,8 +192,7 @@ jobs:
       # Windows/macOS: run steps individually (Windows needs DLL staging; macOS
       # can share the plain steps).
       #
-      # CPU-only workspace tests. sherpa-rs pulls its prebuilt libs via the
-      # `download-binaries` feature on first build (network access required).
+      # CPU-only workspace tests.
       #
       # Windows: stage native DLLs beside the test executables, ahead of PATH
       # and System32 in the loader search order.
@@ -245,20 +200,15 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo build --workspace --tests --locked --release
 
-      - name: Stage sherpa/onnxruntime DLLs beside test executables (Windows)
+      - name: Stage native DLLs beside test executables (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $deps = "target\release\deps"
-          $sources = @("$env:LOCALAPPDATA\ort.pyke.io", "$env:LOCALAPPDATA\sherpa-rs", "target\release")
 
-          foreach ($root in $sources) {
-            if (Test-Path $root) {
-              Get-ChildItem -Path $root -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue |
-                Where-Object { $_.DirectoryName -ne (Resolve-Path $deps -ErrorAction SilentlyContinue).Path } |
-                ForEach-Object { Copy-Item $_.FullName -Destination $deps -Force -ErrorAction SilentlyContinue }
-            }
-          }
+          Get-ChildItem -Path "target\release" -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -ne (Resolve-Path $deps -ErrorAction SilentlyContinue).Path } |
+            ForEach-Object { Copy-Item $_.FullName -Destination $deps -Force -ErrorAction SilentlyContinue }
       - name: cargo test --workspace (macOS)
         if: runner.os == 'macOS'
         run: cargo test --workspace --locked
@@ -419,16 +369,15 @@ jobs:
         with:
           toolchain: ${{ steps.rust-version.outputs.channel }}
 
-      # sherpa-rs and ort download prebuilt shared libraries at build time into
-      # platform-specific cache dirs outside the cargo target tree. See the
+      # ort-sys downloads the static ONNX Runtime library at build time into a
+      # platform-specific cache dir outside the cargo target tree. See the
       # same note in the test job's rust-cache step for the full explanation.
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           cache-directories: |
-            ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
-            ~/Library/Caches/sherpa-rs
             ~/Library/Caches/ort.pyke.io
 
       - name: Set LIBCLANG_PATH (Linux)

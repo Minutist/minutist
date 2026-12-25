@@ -204,7 +204,7 @@ async fn re_transcribe_rewrites_transcript_over_fixture() {
     let manifest_entry = stage_model(&model_path, &model_cache);
 
     let (orch, mut event_rx) =
-        e2e_orchestrator(persistence_root.clone(), model_cache, manifest_entry);
+        e2e_orchestrator(persistence_root.clone(), model_cache, vec![manifest_entry]);
 
     orch.ensure_model(&model_id)
         .await

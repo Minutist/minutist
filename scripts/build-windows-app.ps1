@@ -3,11 +3,12 @@
 # Build a portable native Windows build of minutist for local testing.
 # Unsigned by default; -Sign signs only the staged copy. Produces
 # target\release\minutist.exe with the frontend embedded and the
-# sherpa-onnx + onnxruntime DLLs beside it (Windows resolves same-dir
-# DLLs at runtime), then stages + zips the runnable folder.
+# transcribe.cpp + GGML DLLs beside it (Windows resolves same-dir DLLs at
+# runtime), then stages + zips the runnable folder. ONNX Runtime is linked
+# into the exe.
 #
 # This sidesteps the installer/.dll-bundling gap (an MSI/NSIS would not auto-
-# include the sherpa DLLs): a run-from-folder build just keeps them adjacent.
+# include those DLLs): a run-from-folder build just keeps them adjacent.
 #
 # Source is robocopy-mirrored from WSL INCLUDING the prebuilt ui/dist, because
 # Node is not installed on the Windows side - build the frontend in WSL first
@@ -191,6 +192,11 @@ $stage = "$build\dist-windows\minutist$suffix"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item $exe $stage
+# The target directory persists, so it can still hold DLLs that earlier versions
+# needed.
+$obsolete = 'sherpa-onnx-c-api.dll', 'sherpa-onnx-cxx-api.dll', 'cargs.dll',
+    'onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'DirectML.dll'
+$obsolete | ForEach-Object { Remove-Item -Force "$rel\$_" -ErrorAction SilentlyContinue }
 Copy-Item "$rel\*.dll" $stage -ErrorAction SilentlyContinue
 # Bundled resources (the Silero VAD model) live under target\release\_up_\ at the
 # same relpath the app resolves via BaseDirectory::Resource; include the tree so

@@ -327,7 +327,7 @@ pub struct VoiceprintSuggestion {
 /// Stable identifier for a model in the registry.
 ///
 /// Examples: `"cohere-transcribe-2.0-nano-q8_0"`, `"qwen2.5-3b-instruct-q4_k_m"`,
-/// `"silero-vad-v4"`, `"sherpa-pyannote-segmentation-3-0"`.
+/// `"silero-vad-v4"`, `"nemotron-3-diarization-q8_0"`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -554,6 +554,17 @@ pub enum ModelKind {
     Embed,
 }
 
+/// Hold while loading a transcribe.cpp model and opening its session, not while
+/// running it. GGML's Vulkan backend publishes its device before it has finished
+/// initialising, so concurrent loads can see an unset buffer interface or an
+/// invalid device.
+pub static GGML_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The most speakers the offline diarizer can tell apart in one recording. It
+/// merges further voices into these without any signal, so a meeting with this
+/// many labels may have had more people.
+pub const MAX_TRACKED_SPEAKERS: u32 = 8;
+
 /// The application's role for a bundled model, independent of its versioned id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -563,7 +574,7 @@ pub enum ModelPurpose {
     ParakeetUltra,
     DefaultLlm,
     DefaultEmbed,
-    DiarizeSegmentation,
+    Diarize,
     DiarizeEmbedding,
     CohereNano,
     CohereFull,
@@ -577,7 +588,7 @@ pub enum ModelPurpose {
 pub enum ModelFormat {
     TranscribeGguf,
     LlamaGguf,
-    SherpaOnnx,
+    Onnx,
 }
 
 /// Exact downloaded files used by the inference loader.
@@ -1497,7 +1508,7 @@ pub enum AppEvent {
         op: OperationKind,
         /// `Some(f)` with `0.0 <= f <= 1.0` for a determinate bar; `None` for an
         /// indeterminate spinner (the op is one opaque FFI call with no progress
-        /// callback, e.g. sherpa re-diarization).
+        /// callback, e.g. diarization).
         fraction: Option<f32>,
         /// A short human-readable label for the in-flight op (e.g.
         /// "Re-transcribing…", "Summarising…", "Identifying speakers…").

@@ -106,52 +106,29 @@ safety argument at the impl site):
   `cross-cutting.md` — "Held model serves vision".
 
 **Live vs. offline diarization.** There are two independent
-diarization paths. The offline `SherpaDiarizer` / `common::Diarizer`
-on-stop (and re-diarize) pass is the SOURCE OF TRUTH for the finished
-transcript. The live `OnlineDiarizer` (in `crates/diarizer`,
-`src/online`) is an ADDITIVE hint: it emits a sticky first-seen label
-("A"/"B"/…) per VAD segment as the segment closes and NEVER
-retroactively relabels — live labels are provisional and may disagree
-with the authoritative on-stop pass. Like the offline diarizer it is
-driven from `spawn_blocking`; its public `&self` methods
-(`assign_segment`, `speaker_count`) hold a single `Mutex` over the
-`(EmbeddingModel, OnlineClusterer)` pair because
-`EmbeddingModel::embed` is `&mut self` (the same `&self`-trait-over-
-`&mut`-engine pattern the offline `Mutex<Diarize>` uses). The clustering
-itself is a pure, FFI-free running-mean-centroid clusterer; only the
-embedding extraction crosses into ONNX Runtime. Its cosine-SIMILARITY threshold
-(`OnlineClustererConfig::default` = 0.25) is the OPPOSITE orientation to the
-offline distance `cluster_threshold` (0.75) and was tuned by a separate sweep
-(2026-06-05) on the same real recording + fixtures: 0.25 is the lowest value
-that still separates two distinct speakers, maximising single-speaker merging.
-The greedy online path has little margin, so live labels stay provisional — the
-on-stop pass is the safety net.
+diarization paths. The offline `NemotronDiarizer` pass (on stop and on
+reprocess) is the SOURCE OF TRUTH for the finished transcript. The live
+`OnlineDiarizer` (in `crates/diarizer`, `src/online`) is an ADDITIVE hint: it
+emits a sticky first-seen label ("A"/"B"/…) per VAD segment as the segment
+closes and NEVER retroactively relabels. Live labels are provisional and may
+disagree with the authoritative pass. Live labelling is driven from
+`spawn_blocking`; its public `&self` methods (`assign_segment`,
+`speaker_count`) hold a single `Mutex` over the `(EmbeddingModel,
+OnlineClusterer)` pair because `EmbeddingModel::embed` is `&mut self`. The
+clustering itself is a pure, FFI-free running-mean-centroid clusterer; only the
+CAM++ embedding extraction crosses into ONNX Runtime. Its cosine-similarity
+threshold (`OnlineClustererConfig::default` = 0.25) is the lowest value that
+still separated two distinct speakers in a sweep on a real recording and
+fixtures, so it maximises single-speaker merging.
 
-**Offline over-split prune.** On long, acoustically-
-varied recordings (room coloration + system-audio loopback + a podcast over a
-loudspeaker) the offline pass over-split: one speaker's embeddings drift past the
-single distance `cluster_threshold`, minting extra clusters — the field saw 19 /
-29 speakers where the truth was a handful. A distance threshold alone cannot
-separate "same speaker, drifted" from "different speaker", so the robust fix is a
-**post-cluster prune** in `overlay_speakers`, NOT a higher threshold. The
-shipped `DiarizerConfig::default()` carries three additional knobs:
-`min_duration_on` / `min_duration_off` (`0.3` / `0.5`, sherpa's own example
-values, bridging short intra-speaker gaps and dropping sub-300 ms turns inside
-sherpa) and `min_cluster_share` (`0.02`):
-after the interval-join, any cluster winning under 2 % of the attributed speech
-DURATION is dropped and its segments reassigned to the nearest surviving cluster
-(mirroring pyannote's production `min_cluster_size` reassignment and the 2026
-relative-min-cluster-size result, f ≈ 0.01–0.02). A `min_cluster_segments`
-floor and a `max_speakers` cap exist but are OFF by default (`0` / `None`) — the
-duration-share prune is the primary lever; the segment-count floor would wrongly
-fold a genuine speaker who utters one long, high-share segment. The prune is pure
-post-processing over sherpa's turns (sherpa-onnx's `FastClustering` exposes no
-such knob and returns every cluster it forms). On a 6-min slice of the reported-
-19 meeting the shipped config takes the count 9 → 5; the effect compounds over
-the full recording. See the journal sweep (2026-06-10) for the count-vs-knob
-table and `crates/diarizer/tests/oversplit_eval.rs` for the gated eval harness.
-The clean-fixture accuracy test still gives 2 / 1 (balanced speakers sit well
-above the 2 % floor).
+**Offline pass.** Nemotron 3 runs through transcribe.cpp with the
+`VeryHighLatency` preset and returns speaker turns directly; there is no
+clustering stage, threshold or cluster prune. It runs on the recording with
+pauses removed, so its turns are on the transcript clock. It tracks at most
+eight speakers (`MAX_TRACKED_SPEAKERS`): a meeting with exactly eight labels is
+shown as "8+ speakers", and its transcript and summary say that one label can
+stand for several people. A CPU fallback is accepted. A pass that exceeds its
+time budget is cancelled through the diarizer's cancel token.
 
 The live path is wired into the orchestrator (see
 `components.md` — `orchestrator` "live diarization wiring").
@@ -165,7 +142,7 @@ authoritative: when `diarization_enabled` is true, the whole-transcript
 rewrite on stop overwrites the live labels with the offline result. The
 wiring adds no dependency edge (the `orchestrator → diarizer` edge pre-exists)
 and no `common`-level trait for either path — the live `OnlineDiarizer` and the
-offline `SherpaDiarizer` are both concrete structs.
+offline `NemotronDiarizer` are both concrete structs.
 
 **Real-time capture-callback invariant.** The cpal audio callback — and, on
 Windows, the WASAPI communications-mode capture thread that substitutes for it
@@ -489,32 +466,28 @@ misclassified; a persisted pause-interval map (a `common`/schema change) would
 make this exact rather than heuristic — not implemented.
 
 **Diarization makes no ASR pass.** The offline pass labels the stored
-transcript from the speaker turns. A mixed segment with word timestamps is split
-at word boundaries into one sub-segment per contiguous same-speaker run. A
-segment stored without words stays whole on its dominant speaker and lists the
-others in `shared_speakers`. Such transcripts load and show their stored model
-name.
+transcript from the speaker turns. Each timed word takes the speaker whose
+turns overlap it most, and a segment is split into one row per same-speaker
+run; runs shorter than 300 ms join a neighbour. A segment stored without words
+stays whole on its dominant speaker and lists the others in `shared_speakers`.
+Such transcripts load and show their stored model name.
 
 **Offline ops are serialized — but a new recording preempts them.**
-`re_transcribe`, `rediarize`, and the merged `reprocess` atomically CLAIM an
+`re_transcribe` and the merged `reprocess` atomically CLAIM an
 internal `Offline` state under the orchestrator lock (rejecting a concurrent
 offline op with `AppError::InvalidInput`) and release it on every exit path, so
 two offline ops can't race and clobber the SAME meeting's `transcript.json`.
 
 **`reprocess` takes ONE claim for a re-transcribe + diarize
-pass.** It merges `re_transcribe` and `rediarize` into a single offline op under
+pass.** It runs re-transcription and diarization as a single offline op under
 ONE `claim_offline`/`release_offline`, never re-claiming between the two
-sub-steps: it drives their CLAIMED bodies (the post-claim logic, factored out so
-the standalone commands and `reprocess` share it) so NO `Idle` window opens
-mid-pass. The internal order is **re-transcribe FIRST, then diarize and merge
-over the fresh transcript, then finalise ONCE** with `finalise_diarization`
-semantics (write transcript + `speaker_count` + diarizer descriptor +
-`speaker_names` clear). Order matters: a diarize-first order is a guaranteed
-lost-update — the re-transcribe finalise's `write_transcript` would clobber the
-just-written split. The fresh transcript is persisted between the steps because
-the diarize funnel (`run_diarization_blocking`) re-reads `transcript.json` from
-disk; that intermediate write is overwritten by the single diarize finalise, so
-the re-transcribe is never separately finalised. The timeout budget is NOT
+sub-steps, so NO `Idle` window opens mid-pass. The order is **re-transcribe,
+then find the speaker turns, then label and write ONCE** with
+`finalise_diarization` semantics (transcript + `speaker_count` + diarizer
+descriptor + `speaker_names` clear). Nothing is written before the turns are
+known. When diarization fails (no model, load error, timeout), the fresh text is
+still written, with the previous labels carried over by time so `speaker_names`
+stay valid, and the pass returns the error. The timeout budget is NOT
 collapsed into one watchdog: each sub-step keeps its own
 `retranscribe_timeout(duration_ms)` bound (the ASR run, and the diarize
 run), and because the two run serially the budgets compose additively — neither
@@ -849,7 +822,7 @@ indicator. Producers + determinism:
   buffer is a lossy preview: `SummaryReady` replaces it with the persisted
   `summary.md`, and `SummaryUnavailable` discards it. `run_held_summarise` emits
   `SummaryUnavailable` on every error, whichever caller drove it.
-- **`Rediarize` (indeterminate)** — the sherpa diarization `compute` is one opaque
+- **`Rediarize` (indeterminate)** — the diarization run is one opaque
   FFI call with no progress callback, so `fraction = None`. Cleared by
   `DiarizationComplete`.
 - **`Finalise` (indeterminate)** — the post-stop drain is opaque, `fraction =
@@ -867,7 +840,7 @@ On stop the meeting is finalised + index-upserted immediately (the orchestrator
 emits `MeetingFinalised` and returns to `Idle` the instant the recording is on
 disk); the heavy background passes run AFTER. They run in order in one
 fire-and-forget task: (1) re-transcribe if the live transcript fell behind, then
-(2) re-diarize — both under the `Offline` claim (which reports the public
+(2) diarize — both under the `Offline` claim (which reports the public
 **`Idle`** state, so Start stays enabled — see "Offline ops are serialized") —
 then (3) **auto-summarise**, gated on `settings.auto_summarise_on_stop`
 (default ON; serde-default so an older store adopts it). The auto-summarise step
@@ -877,7 +850,7 @@ re-diarize), drives the SAME held-summariser path as the user-triggered
 `OperationProgress { op: Summarise }` + `SummaryReady`. It does NOT claim the
 offline slot (it reads, never rewrites `transcript.json`); errors are best-effort
 (logged — the meeting is left without a summary, recoverable via the Summarise
-action). **A new recording preempts the chain**: re-transcribe / re-diarize
+action). **A new recording preempts the chain**: re-transcribe / diarize
 self-skip once a recording is live (their fresh `Offline` claim then fails), and
 auto-summarise — which takes no claim — checks `recorder_is_live()` and defers
 (the manual Summarise action is the recovery), so the previous meeting's repair
@@ -894,7 +867,7 @@ store refreshes on the terminal `MeetingFinalised` / `TranscriptReady` /
 on its finished screen immediately (`MeetingFinalised`), so the user is looking
 at the summary pane *before* the determinate `OperationProgress { op: Summarise }`
 stream begins — which can be minutes later, since auto-summarise runs LAST, after
-any re-transcribe / re-diarize. To stop the pane offering a manual "Summarise"
+any re-transcribe / diarize. To stop the pane offering a manual "Summarise"
 button (a redundant, racing second run) during that gap, the auto-summary has its
 own lifecycle event pair, distinct from the single-slot operation-progress bus
 (whose slot the reprocess pass owns while it runs):
@@ -949,7 +922,7 @@ rules, binding on the engine:
   is `Send + Sync` (see `components.md` — `common`).
 - **`speaker_names` and re-diarization.** `MeetingMeta.speaker_names` maps a
   diarizer label (`A`/`B`/…) to a user-set display name. Because re-diarization
-  re-clusters and can re-letter speakers, a `rediarize` pass CLEARS `speaker_names`
+  can re-letter speakers, a `reprocess` pass CLEARS `speaker_names`
   (the old label→name mapping is no longer valid); the `set_speaker_name` tool
   re-establishes names afterward. Names are an overlay applied at read time, never
   baked into `transcript.json`. The merged `reprocess` ALWAYS
@@ -1418,7 +1391,7 @@ revision 2025-11-25). Binding controls:
 - **The destructive-write exposure policy (a binding control).** The `Tool`
   trait's `expose_over_mcp()` (default `!is_write()`) is the server-side gate.
   `set_speaker_name` / `rename_meeting` are MCP-allowlisted (reversible, low blast
-  radius); `retranscribe_meeting` / `rediarize_meeting` are internal-only (heavy;
+  radius); `reprocess_meeting` is internal-only (heavy;
   holding the offline claim via MCP would block the user's recording); the
   record-control tools (`start_recording` / `stop_recording` / `pause_recording`
   / `resume_recording`) are MCP-allowlisted **write-gated** control tools —
@@ -1453,11 +1426,10 @@ revision 2025-11-25). Binding controls:
   uses** (binding control): an external caller talking through the bridge must get
   NO broader a write surface than a direct MCP call under the active
   `settings.mcp_write_tools`. The `v1(false)` internal registry still INCLUDES the
-  destructive `retranscribe_meeting` / `rediarize_meeting` ops (the internal UI
-  agent uses them), so the bridge driver threads `allow_writes` from settings and
+  destructive `reprocess_meeting` op (the internal UI
+  agent uses it), so the bridge driver threads `allow_writes` from settings and
   bounds the turn to the gated surface — the engine is offered only
-  `mcp_tool_descriptors_gated(allow_writes)` (the model never sees retranscribe/
-  rediarize) AND the per-call dispatch rejects a non-allowed tool via
+  `mcp_tool_descriptors_gated(allow_writes)` (the model never sees it) AND the per-call dispatch rejects a non-allowed tool via
   `mcp_call_allowed` (defence in depth, mirroring `McpToolHandler::call_tool`).
   Both layers reuse the single gate policy in `agent-tools` — the bridge does not
   duplicate it.
@@ -1771,8 +1743,7 @@ calibrating them needs a labelled multi-session corpus, which does not exist yet
 
 **Refinement thresholds (placeholders):**
 - `FOLD_GATE = 0.70` — cosine similarity floor for folding a new contribution
-  into an existing centroid rather than creating a new condition entry. Not the
-  offline clustering distance `0.75`; a different metric for a different purpose.
+  into an existing centroid rather than creating a new condition entry.
 - `GALLERY_CAP = 4` — per-identity cap on the number of condition centroids.
   Cap-and-merge merges the two closest centroids only if their cosine clears
   `FOLD_GATE`; if no pair clears the gate, the cap is allowed to grow rather
@@ -1871,7 +1842,7 @@ for `reject_match`), and `similarity`. Rides the existing `AppEventPayload`
 newtype — no new event registration needed.
 
 **Enrolment-enabled gate (consent obligation — §4 obligation 1).** Enrolment,
-re-identification, and the prune-veto are all gated on
+and re-identification are gated on
 `settings.voiceprint_enrolment_enabled` (default `false`). The default-OFF
 contract satisfies the collection-time consent obligation (BIPA / GDPR Art. 9):
 no voiceprint is created or stored for any speaker until the user has
@@ -1959,10 +1930,6 @@ the second metadata write.
 `TIMELINE_JACCARD_THRESHOLD = 0.50` is a placeholder pending calibration against a
 labelled corpus. It is named as a constant (not a magic literal) so the value can be
 swapped at one call site.
-The standalone `rediarize` path (no re-transcribe) also runs the ephemeral re-map via
-`rediarize_inner_with_snapshot`, but reads the snapshot itself from disk at the top of
-the pass (before `run_diarization_blocking` overwrites `transcript.json`).
-
 **Clock-mapper reuse (§2.3 — binding).** Transcript `Segment::start_ms` /
 `end_ms` are on the **pause-EXCLUDING** clock (recording wall time minus all
 accumulated pause durations at that point). `read_audio_pcm` returns
@@ -1984,90 +1951,6 @@ the enrolment from reading a partially-written transcript mid-reprocess.
 functions used by both `diarizer` and `persistence`: `unit_normalise`,
 `cosine_unit`, and `weighted_merge`. No new crate edge is introduced — both
 crates already depend on `common`.
-
-**Prune-veto (§2.5).** A low-share diarizer cluster that would normally
-be dropped by the share-floor or speaker-count cap is kept when the orchestrator
-determines it matches an enrolled voiceprint. The veto is computed entirely
-OUTSIDE the diarizer (the diarizer must not read the store — no
-`diarizer → persistence` edge is created); the orchestrator computes a verdict
-list and passes it in as `veto_ids: &[i32]`.
-
-**Library-informed merge.** Extends the same extractor pass
-to also detect when ≥2 diarizer clusters both match the same enrolled identity
-and unify them before the prune/cap. The merge is computed in `compute_prune_veto_verdicts`
-alongside the veto; a `merge_map: Vec<(i32, i32)>` (source → canonical pairs) is
-threaded through `overlay_and_merge` → `overlay_speakers`. An empty `merge_map`
-leaves behaviour bit-identical to a call with no merge. Gated on `voiceprint_enrolment_enabled`.
-
-**Orchestrator flow (inside `run_diarization_blocking`):**
-
-1. Before the overlay, `compute_prune_veto_verdicts` embeds every
-   cluster from the raw `SpeakerTurn` tally (not only low-share ones — the merge
-   pass needs centroids for all clusters). It runs `matcher::match_each_cluster`
-   (per-cluster independent argmax, collisions allowed) against the gallery.
-
-   - **Veto verdicts**: clusters that are low-share (would be pruned) AND have
-     an accept-band match are collected as `Vec<(i32, String)>` (cluster id,
-     display name).
-   - **Merge map**: clusters grouped by matched identity where the group has
-     ≥2 members. Canonical = the group member with the greatest turn-duration
-     speech mass (tie-break: lowest cluster id). Non-canonical members become
-     `(source, canonical)` pairs in `Vec<(i32, i32)>`.
-
-   Both outputs come from the same single extractor pass — no third pass is added.
-
-2. The `VoiceprintExtractor` is consumed (dropped) before `overlay_and_merge`
-   runs.
-
-3. `overlay_and_merge` extracts `veto_ids` from the verdict list, receives
-   `merge_map`, and passes both into `diarizer::overlay_speakers`. After the
-   overlay it resolves vetoed cluster ids back to their first-seen letters via
-   the returned cluster→letter map and assembles `veto_names: Vec<(String, String)>`
-   (letter → matched display name).
-
-4. After `finalise_diarization` (which always clears `speaker_names`), the
-   veto names are written in a second metadata write — the same append-after
-   pattern `apply_voiceprint_matches` uses. The offline claim is held throughout,
-   so no concurrent op can race the second write.
-
-**Gallery loading.** `load_voiceprint_gallery` is an async free function in
-the orchestrator that resolves the catalogue's `diarize_embedding` purpose and
-calls `VoiceprintStore::all` with that model ID
-and returns a `Vec<StoredVoiceprint>` (best-effort; empty on error). The
-`rediarize` public method accepts `voiceprint_store: Option<&persistence::VoiceprintStore>`,
-loads the gallery at the top of the call, and threads it down through the chain.
-Paths that have no access to the store (the `reprocess` path, stub/test paths)
-pass `None`; the prune-veto and merge are then no-ops (empty veto_ids, empty
-merge_map).
-
-**Extractor instantiation.** `build_prune_veto_extractor` is an async method
-on `Orchestrator` that opens a `VoiceprintExtractor` from the embedding model
-path (resolved from the catalogue's `diarize_embedding` entry). It is best-effort: it returns
-`None` on any failure. When `gallery` is empty (no enrolled speakers) or
-`voiceprint_enrolment_enabled` is OFF, the orchestrator skips the extractor call
-entirely and passes `None` to `run_diarization_blocking`.
-
-**Diarizer-side invariant (binding).** Vetoed clusters pass through
-`surviving_clusters` with two specific exemptions:
-- They are not subject to the share-floor or segment-count-floor check.
-- They are not subject to the `max_speakers` cap; the cap yields one slot to
-  each vetoed cluster by dropping the lowest-share non-vetoed cluster first.
-A vetoed cluster that would otherwise survive (share above the floor) is unaffected —
-the veto only matters at the boundary.
-
-**Library-merge invariant (binding).** Groups in `merge_map` are keyed by
-`identity_id`, so only clusters matching the SAME enrolled identity ever share
-a canonical. Two clusters matched to different identities can never be merged.
-This is enforced by `compute_prune_veto_verdicts` and must not be bypassed.
-
-**`PRUNE_VETO_MIN_WINDOWS: u64 = 3` (diarizer constant — placeholder).** Matches
-`matcher::NOISE_GUARD_MIN_WINDOWS`. Pending calibration alongside the acceptance
-thresholds.
-
-**Enrolment-enabled gate (inherited from §4).** Both the prune-veto and the
-library-informed merge are gated on `settings.voiceprint_enrolment_enabled`
-(default `false`). When OFF, `gallery` is never loaded and the extractor is
-never opened; `veto_ids` and `merge_map` are both always `&[]`.
 
 **Identity management (§2.9.4, §4).** Five IPC commands
 and two `VoiceprintStore` methods complete the management surface:
@@ -2356,8 +2239,8 @@ internal C state through a shared pointer and runs on the same GPU as
 summarise/ASR, so concurrent `eval_chunks` would race that state and contend on
 the device. The one bounded conversion worker processes OCR jobs sequentially, so
 the mutex is uncontended in practice — a single lock/unlock per image. This
-mirrors the offline `SherpaDiarizer`'s `Mutex<Diarize>`: a `&self` trait method
-hiding a `Mutex`-guarded `&mut` resource.
+mirrors the offline `NemotronDiarizer`'s `Mutex`-guarded session: a `&self`
+method hiding a `Mutex`-guarded `&mut` resource.
 
 ## OCR policy for image attachments
 
@@ -2545,10 +2428,9 @@ SDK installed. Feature names match the backend they enable:
 - `vulkan` / `metal` / `cuda` / `rocm` forward to
   `llama-cpp-2/<backend>` (summariser, chat, embeddings, and document VLM), plus
   `asr-transcribe-cpp/<backend>` (Parakeet and Cohere ASR).
-- `cuda` also forwards to `diarizer/cuda`. There is no Vulkan/Metal
-  diarization backend, so diarization stays on the ONNX Runtime CPU EP on those
-  platforms. No `directml` feature is exposed until diarizer provider selection
-  is actually wired to it.
+- Offline diarization uses the same transcribe.cpp build, so it gets the
+  backend by Cargo feature unification. CAM++ and the Silero VAD stay on the
+  ONNX Runtime CPU EP.
 
 Enabling a feature makes a GPU backend available, but runtime placement is
 selected by the tri-state `settings.gpu_acceleration: GpuAcceleration` (default
@@ -2793,7 +2675,7 @@ to it as follows:
   claim is about Minutist-operated servers seeing content; this is the user's own
   machine). It is NOT the relay, which only ever brokers ciphertext.
 - **GPU features (post-launch).** The GPU node forwards backend features to
-  `llama-cpp-2` / `sherpa-rs` behind the same Cargo feature names as the desktop,
+  `llama-cpp-2` / `transcribe-cpp` behind the same Cargo feature names as the desktop,
   conditional on the target GPU (a CPU-only build needs no GPU SDK); see "GPU
   portability". That phase adds the ML-runtime crate edges as a separate
   architecture-doc update.
@@ -2818,5 +2700,5 @@ These need decisions but are not yet binding:
 - Whether `tracing` ships with a structured-JSON formatter (for future
   log analysis) or stays human-readable. Defer until first time we need
   to grep production logs.
-- Auto-update mechanics for native libs (llama.cpp / sherpa-onnx) vs
+- Auto-update mechanics for native libs (llama.cpp / transcribe.cpp) vs
   models. Currently both ride the app bundle.

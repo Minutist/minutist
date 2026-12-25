@@ -27,7 +27,7 @@
 
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('asr', 'llm', 'vad-loop', 'diarize')]
+    [ValidateSet('asr', 'llm', 'vad-loop')]
     [string]$Spike,
 
     [string]$Features = '',
@@ -127,16 +127,6 @@ switch ($Spike) {
             --asr-model  'C:\Users\anl\qwen3-asr-gguf\Qwen3-ASR-0.6B-Q8_0-ggml-org.gguf' `
             --mmproj     'C:\Users\anl\qwen3-asr-gguf\Qwen3-ASR-0.6B.mmproj-Q8_0.gguf' `
             --wav        'C:\Users\anl\transcribe-rs-test\fixtures\librispeech_30s.wav'
-    }
-    'diarize' {
-        $seg = 'C:\Users\anl\sherpa-onnx-cache\diarization\sherpa-onnx-pyannote-segmentation-3-0\model.onnx'
-        $emb = 'C:\Users\anl\sherpa-onnx-cache\diarization\nemo_en_titanet_small.onnx'
-        $wav = 'C:\Users\anl\sherpa-onnx-cache\fixtures\2-two-speakers-en.wav'
-        foreach ($p in @($seg, $emb, $wav)) {
-            if (-not (Test-Path $p)) { throw "Missing: $p (copy from ~/.cache/sherpa-onnx/ on the WSL side)" }
-        }
-        Write-Host "==> Running spike-diarize"
-        & $bin --segmentation $seg --embedding $emb --wav $wav
     }
 }
 

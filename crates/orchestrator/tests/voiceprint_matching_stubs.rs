@@ -1,7 +1,7 @@
 //! Unit tests for WU3 (enrolment), WU3b (refinement), and WU5 (matching).
 //!
 //! Tests the decision logic and behaviour of the voiceprint re-map builder and
-//! the stub-injectable DiarizationJob::Stub pattern used to test model-free
+//! the supplied-turns pattern used to test model-free
 //! matching without requiring embeddings or models.
 //!
 //! **Test coverage:**
@@ -22,7 +22,6 @@
 
 use std::sync::Arc;
 
-use diarizer::DiarizerConfig;
 use minutist_common::{AppResult, AsrBackend, AudioChunk, Segment};
 use orchestrator::test_support::{build_meeting, load_fixture_wav, test_orchestrator};
 
@@ -48,20 +47,6 @@ impl AsrBackend for StubAsr {
         }])
     }
 }
-
-fn label_only_config() -> DiarizerConfig {
-    DiarizerConfig {
-        num_clusters: None,
-        cluster_threshold: 0.75,
-        min_duration_on: 0.0,
-        min_duration_off: 0.0,
-        min_cluster_share: 0.0,
-        min_cluster_segments: 0,
-        max_speakers: None,
-        multi_speaker_min_share: 0.30,
-    }
-}
-
 
 fn seg(start_ms: u64, end_ms: u64, label: &str) -> Segment {
     Segment {

@@ -74,12 +74,5 @@ fi
 
 export PATH="$CARGO_HOME/bin:$PATH"
 
-# Export sherpa-rs lib path if a cached download exists (mirrors the workflow
-# "Export sherpa-rs lib path" step).
-lib=$(ls -d ~/.cache/sherpa-rs/x86_64-unknown-linux-gnu/*/*/lib 2>/dev/null | head -1 || true)
-if [ -n "$lib" ]; then
-    export LD_LIBRARY_PATH="${lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-fi
-
 exec ci/scripts/run-linux-tests.sh
 '

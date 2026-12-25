@@ -5,11 +5,8 @@
 //! [`OnlineClusterer`]. It emits sticky first-seen labels ("A", "B", …) per VAD
 //! segment as the segment closes and NEVER retroactively relabels.
 //!
-//! This is an ADDITIVE live hint, not a replacement: the on-stop
-//! [`crate::SherpaDiarizer`] / `common::Diarizer` pass remains AUTHORITATIVE for
-//! the finished transcript. The two are independent code paths sharing only
-//! [`alpha_label`] and the 16 kHz guard. Phase A does NOT wire into the
-//! orchestrator (that is Phase B) and adds no `common`-level trait.
+//! These labels are a live hint. The [`crate::NemotronDiarizer`] pass after the
+//! recording stops is authoritative and replaces them.
 
 pub mod clusterer;
 
@@ -43,17 +40,11 @@ struct OnlineInner {
 /// Live, streaming-style speaker labeller. Wraps an [`EmbeddingModel`]
 /// (CAM++ embedding model) behind a `Mutex` and delegates clustering to a pure
 /// [`OnlineClusterer`]. Produces sticky first-seen labels ("A", "B", …); NEVER
-/// retroactively relabels. The on-stop `SherpaDiarizer` pass remains
-/// authoritative for the final transcript — this is an additive live hint, not
-/// a replacement.
+/// retroactively relabels.
 pub struct OnlineDiarizer {
     embedding_path: PathBuf,
-    #[allow(dead_code)] // retained for symmetry with SherpaDiarizer and Phase-B introspection
-    config: OnlineDiarizerConfig,
-    // Mutex because `EmbeddingModel::embed` takes `&mut self` and the public
-    // `assign_segment` takes `&self` (matches the
-    // `SherpaDiarizer` `Mutex<Diarize>` pattern). `OnlineClusterer` is also
-    // `&mut`, so one Mutex guards the (extractor, clusterer) pair together.
+    // `EmbeddingModel::embed` and `OnlineClusterer::assign` both take `&mut self`,
+    // and run in lockstep.
     inner: Mutex<OnlineInner>,
 }
 
@@ -72,11 +63,10 @@ impl OnlineDiarizer {
             "opened online diarizer"
         );
 
-        let clusterer = OnlineClusterer::new(config.clusterer.clone());
+        let clusterer = OnlineClusterer::new(config.clusterer);
 
         Ok(Self {
             embedding_path: embedding_path.to_path_buf(),
-            config,
             inner: Mutex::new(OnlineInner {
                 extractor,
                 clusterer,

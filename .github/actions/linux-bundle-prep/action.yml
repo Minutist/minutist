@@ -1,10 +1,10 @@
 # linux-bundle-prep — shared Linux AppImage bundling prerequisites.
 #
 # Used by both build.yml and release.yml so the steps that make linuxdeploy
-# EMBED the sherpa-onnx / onnxruntime shared libraries in the AppImage cannot
-# drift between the two workflows. Without these steps the bundled AppImage's
-# loader cannot resolve libsherpa-onnx-c-api.so and fails to start on a clean
-# machine.
+# EMBED the transcribe.cpp shared libraries in the AppImage cannot drift
+# between the two workflows. Without these steps the bundled AppImage's loader
+# cannot resolve them and fails to start on a clean machine. ONNX Runtime is
+# linked statically by ort-sys and needs no step here.
 #
 # This action must run AFTER the Rust toolchain + system deps are installed and
 # BEFORE the tauri-action bundle step. It writes APPIMAGE_EXTRACT_AND_RUN and
@@ -12,15 +12,7 @@
 # them. The caller is responsible for gating the whole action on Linux
 # (`if: runner.os == 'Linux'`); the steps themselves do not re-check the OS.
 name: Linux bundle prep
-description: Warm the sherpa/onnxruntime caches and export the loader path so linuxdeploy embeds them in the AppImage.
-
-inputs:
-  features:
-    description: Cargo feature flag selecting the GPU backend (e.g. vulkan).
-    required: true
-  cargo-args:
-    description: Extra cargo build arguments (e.g. --no-default-features).
-    default: ""
+description: Export the loader path so linuxdeploy embeds the transcribe.cpp libraries in the AppImage.
 
 runs:
   using: composite
@@ -34,41 +26,11 @@ runs:
       shell: bash
       run: echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
 
-    # custom-protocol embeds frontendDist during the pre-build.
-    - name: Build UI
+    # linuxdeploy resolves the binary's dynamic dependencies while bundling.
+    # The app build script stages the transcribe-cpp shared libraries into
+    # target/release/transcribe-libs during the bundle step, which runs after
+    # this export. Only transcribe-libs is added from the target tree;
+    # llama/GGML libraries are not exported here.
+    - name: Export transcribe lib path
       shell: bash
-      working-directory: ui
-      run: npm run build
-
-    # Pre-build so the sherpa/onnxruntime libraries are downloaded into their
-    # caches BEFORE the lib-path export below globs for them — on a cold
-    # cache the download happens mid-build, after a too-early export step
-    # has already no-opped. Match Tauri's package and features so its bundle
-    # build can reuse the result without compiling unrelated workspace crates.
-    - name: Pre-build
-      shell: bash
-      run: cargo build -p minutist --bins --release ${{ inputs.cargo-args }} --features "${{ inputs.features }},tauri/custom-protocol" --locked
-
-    # linuxdeploy resolves the binary's dynamic dependencies while bundling;
-    # the sherpa-onnx / onnxruntime shared libraries live in the build-time
-    # download caches, and the transcribe-cpp shared libraries are staged into
-    # target/release/transcribe-libs by the app build script. Exporting them
-    # lets linuxdeploy find AND EMBED them in the AppImage (required for the
-    # artifact to run on user machines). The transcribe-libs directory is
-    # exported unconditionally: the app build script populates it during the
-    # bundle step, which runs after this export. Only transcribe-libs is added
-    # from the target tree; llama/GGML libraries are not exported here.
-    - name: Export sherpa-rs and transcribe lib paths
-      shell: bash
-      run: |
-        dirs=()
-        for d in ~/.cache/sherpa-rs/x86_64-unknown-linux-gnu/*/*/lib ~/.cache/ort.pyke.io/dfbin/x86_64-unknown-linux-gnu/*/onnxruntime/lib; do
-          if [ -d "$d" ]; then
-            dirs+=("$d")
-          fi
-        done
-        dirs+=("${GITHUB_WORKSPACE}/target/release/transcribe-libs")
-        for d in "${dirs[@]}"; do
-          echo "LD_LIBRARY_PATH=${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-          export LD_LIBRARY_PATH="${d}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-        done
+      run: echo "LD_LIBRARY_PATH=${GITHUB_WORKSPACE}/target/release/transcribe-libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"

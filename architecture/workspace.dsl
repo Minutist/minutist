@@ -96,7 +96,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
                 vadChunker = component "vad-chunker" "Silero VAD via vad-rs, plus the smoothing wrapper. Converts a frame stream into silence-bounded AudioChunks with start_ms / end_ms." "Rust crate: crates/vad-chunker"
                 asrTranscribeCpp = component "asr-transcribe-cpp" "Parakeet TDT v3/Ultra, Cohere Transcribe 2 (default), and VoxLingua107 language ID. Owns local sessions, optional routed Auto language switching (Cohere ↔ Ultra) and transcript provenance." "Rust crate: crates/asr-transcribe-cpp"
 
-                diarizer = component "diarizer" "sherpa-onnx integration. Offline SherpaDiarizer (implements Diarizer) is the authoritative post-hoc pass on buffered audio after stop. Additive live OnlineDiarizer labels VAD segments during recording via embedding + a pure online clusterer (orchestrator-wired in Phase B, best-effort, overwritten by the on-stop pass)." "Rust crate: crates/diarizer"
+                diarizer = component "diarizer" "Speaker diarization. Offline NemotronDiarizer (Nemotron 3 through transcribe.cpp, up to eight speakers, no clustering stage) is the authoritative pass on the recording with pauses removed, and word runs under 300 ms are merged into a neighbour. Additive live OnlineDiarizer labels VAD segments during recording with CAM++ on ONNX Runtime; CAM++ also makes voiceprints." "Rust crate: crates/diarizer"
 
                 summariser = component "summariser" "llama-cpp-2 (text) for summary generation. Implements Summariser. Owns the text-LLM model lifecycle; also exposes the optional external-LLM dispatcher." "Rust crate: crates/summariser"
 
@@ -139,11 +139,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
                 tags "Container" "Native"
             }
 
-            transcribeCppNative = container "transcribe.cpp" "Native CPU and GPU inference for Parakeet TDT v3/Ultra, Cohere Transcribe 2 and VoxLingua107." "C++ / Vulkan / Metal / CUDA / ROCm" {
-                tags "Container" "Native"
-            }
-
-            sherpaNative = container "sherpa-onnx" "Bundled native library for diarization (pyannote/segmentation-3.0 segmentation + 3D-Speaker CAM++ embeddings + clustering)." "C++ / ONNX Runtime" {
+            transcribeCppNative = container "transcribe.cpp" "Native CPU and GPU inference for Parakeet TDT v3/Ultra, Cohere Transcribe 2, VoxLingua107 and Nemotron 3 diarization." "C++ / Vulkan / Metal / CUDA / ROCm" {
                 tags "Container" "Native"
             }
 
@@ -186,8 +182,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         minutist.webview -> minutist.core "Tauri commands + events (typed via tauri-specta)"
         minutist.core -> microphone "Captures audio frames"
         minutist.core -> minutist.llamaNative "LLM inference" "FFI via llama-cpp-2"
-        minutist.core -> minutist.transcribeCppNative "ASR inference" "FFI via transcribe-cpp"
-        minutist.core -> minutist.sherpaNative "Diarization" "FFI via sherpa-rs"
+        minutist.core -> minutist.transcribeCppNative "ASR and diarization inference" "FFI via transcribe-cpp"
         minutist.core -> minutist.sqliteDb "Reads/writes meeting index" "libsql"
         minutist.core -> minutist.meetingFs "Reads/writes per-meeting files" "std::fs"
         minutist.core -> modelHost "Reads / downloads model files"
@@ -225,7 +220,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         minutist.core.orchestrator -> minutist.core.vadChunker "Feeds frames; consumes AudioChunks"
         minutist.core.orchestrator -> minutist.core.asrTranscribeCpp "Dispatches speech chunks via AsrBackend"
         minutist.core.orchestrator -> minutist.core.persistence "Streams audio + segments to disk"
-        minutist.core.orchestrator -> minutist.core.diarizer "On stop: assigns speakers via Diarizer trait (authoritative); during recording: live per-segment labels via OnlineDiarizer (additive)"
+        minutist.core.orchestrator -> minutist.core.diarizer "On stop: assigns speakers from Nemotron turns (authoritative); during recording: live per-segment labels via OnlineDiarizer (additive)"
         minutist.core.orchestrator -> minutist.core.ipcBridge "Emits transcript / meter / state events"
 
         // Model lifecycle. ASR and diarizer implementations depend only on
@@ -237,7 +232,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         // FFI boundaries.
         minutist.core.summariser  -> minutist.llamaNative "Inference" "llama-cpp-2 FFI"
         minutist.core.embedder    -> minutist.llamaNative "Embedding inference" "llama-cpp-2 FFI"
-        minutist.core.diarizer    -> minutist.sherpaNative "Inference" "sherpa-rs FFI"
+        minutist.core.diarizer    -> minutist.transcribeCppNative "Inference" "transcribe-cpp FFI"
         minutist.core.asrTranscribeCpp -> minutist.transcribeCppNative "Inference" "transcribe-cpp FFI"
 
         // Persistence.
@@ -262,7 +257,7 @@ workspace "Minutist" "Local-first desktop meeting-notes application." {
         // Shared tool layer (Phase 9). One Tool trait + ToolRegistry, driven by
         // both the chat agent and (Phase 10) the MCP server. Reads meeting
         // artefacts through persistence. Recording-lifecycle tools (re-transcribe /
-        // rediarize / transcribe_pcm_window / start / stop / pause / resume) drive
+        // reprocess / transcribe_pcm_window / start / stop / pause / resume) drive
         // RecordingControl, a trait object ipc-bridge/app-main implement over a
         // real orchestrator — no agentTools -> orchestrator edge (which also keeps
         // the model-registry edge out of agent-tools).

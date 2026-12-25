@@ -51,7 +51,7 @@ pub(crate) enum InternalState {
     },
     /// An offline operation (re-transcribe / re-diarize, including the automatic
     /// post-stop repair passes) is running. The recorder is not live, but the
-    /// slot is **claimed** so a concurrent `re_transcribe` / `rediarize` (or a
+    /// slot is **claimed** so a concurrent `re_transcribe` / `reprocess` (or a
     /// user-triggered one) is rejected and cannot clobber the SAME meeting's
     /// `transcript.json` (TIMELINE-DRIFT #5). Restored to `Idle` when the op
     /// completes (including on error). `meeting_id` is surfaced as the public

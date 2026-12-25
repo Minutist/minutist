@@ -2059,7 +2059,7 @@ export type ModelDescriptor = { name: string; quantisation: string | null; versi
  * Stable identifier for a model in the registry.
  * 
  * Examples: `"cohere-transcribe-2.0-nano-q8_0"`, `"qwen2.5-3b-instruct-q4_k_m"`,
- * `"silero-vad-v4"`, `"sherpa-pyannote-segmentation-3-0"`.
+ * `"silero-vad-v4"`, `"nemotron-3-diarization-q8_0"`.
  */
 export type ModelId = string
 /**

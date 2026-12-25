@@ -63,19 +63,19 @@ fn link_or_copy(src: &Path, dst: &Path) {
 }
 
 /// Build an `Orchestrator` over `persistence_root` with a registry backed by
-/// `manifest_entry` in `model_cache`. Default settings, so the `Auto` model
+/// `manifest` in `model_cache`. Default settings, so the `Auto` model
 /// selection resolves to Cohere Nano as it does in production.
 pub fn e2e_orchestrator(
     persistence_root: std::path::PathBuf,
     model_cache: std::path::PathBuf,
-    manifest_entry: ModelManifestEntry,
+    manifest: Vec<ModelManifestEntry>,
 ) -> (Orchestrator, broadcast::Receiver<AppEvent>) {
     let settings_path = persistence_root.join(".e2e_settings.json");
     let store = JsonFileStore::new(settings_path);
     let settings = SettingsHandle::new(store).expect("SettingsHandle construction");
 
     let (event_tx, event_rx) = broadcast::channel::<AppEvent>(512);
-    let registry = ModelRegistry::new(model_cache, vec![manifest_entry], event_tx.clone())
+    let registry = ModelRegistry::new(model_cache, manifest, event_tx.clone())
         .expect("ModelRegistry construction");
 
     let orch =

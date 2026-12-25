@@ -7,7 +7,7 @@
 //! `snip_edges = false`, no dither, DC removal, 0.97 preemphasis, 20 Hz to
 //! 7600 Hz, followed by the `global-mean` feature normalisation of
 //! `csrc/speaker-embedding-extractor-general-impl.h`.
-//! `tests/embedding_parity.rs` holds the two to each other.
+//! `tests/embedding_parity.rs` checks this against vectors sherpa-onnx made.
 
 use std::path::Path;
 use std::sync::Arc;

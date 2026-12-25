@@ -13,8 +13,6 @@
 #   LIBCLANG_PATH      Path to the directory containing libclang.so.  The
 #                      workflow sets /usr/lib/llvm-18/lib before calling this
 #                      script; ci-local passes the same value.
-#   LD_LIBRARY_PATH    Prepend by the caller when sherpa-rs shared libs are
-#                      pre-cached at a path the linker cannot find automatically.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

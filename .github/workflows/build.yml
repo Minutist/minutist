@@ -150,15 +150,9 @@ jobs:
         with:
           toolchain: ${{ steps.rust-version.outputs.channel }}
 
-      # sherpa-rs and ort download prebuilt shared libraries at build time into
-      # platform-specific cache dirs outside the cargo target tree.
-      #
-      # sherpa-rs-sys (via dirs::cache_dir()):
-      #   Linux:   ~/.cache/sherpa-rs
-      #   macOS:   ~/Library/Caches/sherpa-rs
-      #   Windows: ~/AppData/Local/sherpa-rs   (LOCALAPPDATA)
-      #
-      # ort-sys (via its internal dirs module):
+      # ort-sys downloads the static ONNX Runtime library at build time into a
+      # platform-specific cache dir outside the cargo target tree (via
+      # ORT_CACHE_DIR or its internal dirs module):
       #   Linux:   ~/.cache/ort.pyke.io
       #   macOS:   ~/Library/Caches/ort.pyke.io
       #   Windows: ~/AppData/Local/ort.pyke.io
@@ -170,12 +164,10 @@ jobs:
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           cache-directories: |
-            ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
-            ~/Library/Caches/sherpa-rs
             ~/Library/Caches/ort.pyke.io
-            ~/AppData/Local/sherpa-rs
             ~/AppData/Local/ort.pyke.io
 
       # GPU feature-graph guard for the backends NOT bundled on this leg
@@ -259,15 +251,13 @@ jobs:
           set_if_nonempty APPLE_PASSWORD                    "${{ secrets.APPLE_PASSWORD }}"
           set_if_nonempty APPLE_TEAM_ID                     "${{ secrets.APPLE_TEAM_ID }}"
 
-      # Warm the sherpa/onnxruntime caches and export the loader path so
-      # linuxdeploy embeds those libs in the AppImage. Shared with release.yml
-      # via the composite action so the two workflows cannot drift; see
+      # Export the loader path so linuxdeploy embeds the transcribe.cpp libs in
+      # the AppImage. Shared with release.yml via the composite action so the
+      # two workflows cannot drift; see
       # .github/actions/linux-bundle-prep/action.yml.
       - name: Linux bundle prep
         if: runner.os == 'Linux'
         uses: ./.github/actions/linux-bundle-prep
-        with:
-          features: ${{ matrix.features }}
 
       # A restored cargo cache can hold an earlier bundle. Remove it so the
       # upload captures only this run's artifacts.
@@ -349,8 +339,8 @@ jobs:
       - name: Cache cargo build + registry
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           cache-directories: |
-            ~/.cache/sherpa-rs
             ~/.cache/ort.pyke.io
 
       - name: Set LIBCLANG_PATH (Linux)
@@ -368,14 +358,9 @@ jobs:
         working-directory: ui
         run: npm ci
 
-      # Shared with the connected build. VITE_CONNECTED="" from the job env keeps
-      # the connected-only UI out, and --no-default-features drops the connected
-      # Rust features.
+      # Shared with the connected build.
       - name: Linux bundle prep
         uses: ./.github/actions/linux-bundle-prep
-        with:
-          features: vulkan
-          cargo-args: --no-default-features
 
       # See the connected build job above.
       - name: Clear stale bundle output

@@ -1948,12 +1948,12 @@ async fn reprocess_then_held_summary_stamps_both_model_ids() {
     let model_cache = tempdir.path().join("models");
     let nano_entry = model_for_purpose(ModelPurpose::CohereNano);
     let llm_entry = model_for_purpose(ModelPurpose::DefaultLlm);
-    let seg_entry = model_for_purpose(ModelPurpose::DiarizeSegmentation);
+    let diarize_entry = model_for_purpose(ModelPurpose::Diarize);
     let emb_entry = model_for_purpose(ModelPurpose::DiarizeEmbedding);
     for (kind, entry) in [
         ("asr", nano_entry),
         ("llm", llm_entry),
-        ("diarize", seg_entry),
+        ("diarize", diarize_entry),
         ("diarize", emb_entry),
     ] {
         let relative = PathBuf::from(kind).join(&entry.id.0);
@@ -1979,7 +1979,7 @@ async fn reprocess_then_held_summary_stamps_both_model_ids() {
             vec![
                 nano_entry.clone(),
                 llm_entry.clone(),
-                seg_entry.clone(),
+                diarize_entry.clone(),
                 emb_entry.clone(),
             ],
             event_tx.clone(),

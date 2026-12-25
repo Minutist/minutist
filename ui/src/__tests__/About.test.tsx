@@ -162,7 +162,7 @@ describe("About dialog content (Phase 7 S6)", () => {
     expect(await screen.findByText("Version 1.2.3")).toBeInTheDocument();
 
     // Major OSS components.
-    for (const name of ["Tauri", "llama.cpp", "sherpa-onnx", "Tiptap", "React"]) {
+    for (const name of ["Tauri", "llama.cpp", "transcribe.cpp", "ONNX Runtime", "Tiptap", "React"]) {
       expect(screen.getByText(name)).toBeInTheDocument();
     }
   });

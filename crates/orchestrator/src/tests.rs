@@ -525,32 +525,16 @@ async fn audio_meter_events_arrive_within_one_second() {
 // ---------------------------------------------------------------------------
 // Phase 6 — diarization wiring (DEFAULT suite, no model)
 //
-// The model-free `rediarize_with_turns` seam supplies synthetic `SpeakerTurn`s
-// to drive the re-diarize pass over a synthetic meeting folder, and a toggle-OFF
-// `stop()` test proves the on-stop pass is gated. No sherpa model, no ASR model.
+// The model-free `diarize_with_turns` seam supplies synthetic `SpeakerTurn`s
+// to drive diarization over a synthetic meeting folder, and a toggle-ON
+// `stop()` test proves `stop()` does not diarize. No models.
 // ---------------------------------------------------------------------------
 
 mod diarization {
     use super::*;
-    use diarizer::{DiarizerConfig, SpeakerTurn};
+    use diarizer::SpeakerTurn;
     use minutist_common::{AudioFormat, MeetingId, MeetingMeta, Segment};
     use persistence::{MeetingIndex, MeetingWriter};
-
-    /// A `DiarizerConfig` whose multi-speaker flag is the only post-processing
-    /// active: no prune, no cap, flag a segment as mixed when a second cluster
-    /// covers ≥ 30% of it.
-    fn mixed_config() -> DiarizerConfig {
-        DiarizerConfig {
-            num_clusters: None,
-            cluster_threshold: 0.75,
-            min_duration_on: 0.0,
-            min_duration_off: 0.0,
-            min_cluster_share: 0.0,
-            min_cluster_segments: 0,
-            max_speakers: None,
-            multi_speaker_min_share: 0.30,
-        }
-    }
 
     /// Build a synthetic meeting folder on disk: `audio.opus` encoded from
     /// `samples` via the production `MeetingWriter`, a `metadata.json` with
@@ -617,13 +601,13 @@ mod diarization {
         }
     }
 
-    /// The re-diarize inner path (driven via the `rediarize_with_turns` seam)
+    /// Diarization (driven via the `diarize_with_turns` seam)
     /// overlays first-seen labels onto single-speaker segments, rewrites
     /// `transcript.json`, updates `metadata.json`'s `speaker_count` + `diarizer`,
     /// refreshes the index row, and emits `DiarizationComplete`, all without a
-    /// sherpa model.
+    /// model.
     #[tokio::test]
-    async fn rediarize_with_stub_writes_speaker_ids_and_emits() {
+    async fn diarize_with_stub_writes_speaker_ids_and_emits() {
         let _ = tracing_subscriber::fmt::try_init();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
@@ -661,8 +645,8 @@ mod diarization {
         ];
 
         // Seed a user-set speaker_names map (mapping the OLD letters). A
-        // re-diarization can re-letter speakers, so the map must be cleared by
-        // the rediarize metadata write (Phase 9 §4.4).
+        // new pass can re-letter speakers, so the map must be cleared by
+        // the diarization metadata write (Phase 9 §4.4).
         {
             let mut meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
             meta.speaker_names
@@ -673,9 +657,9 @@ mod diarization {
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
-        orch.rediarize_with_turns(&index, meeting_id, turns, mixed_config())
+        orch.diarize_with_turns(&index, meeting_id, turns)
             .await
-            .expect("rediarize_with_turns must succeed");
+            .expect("diarize_with_turns must succeed");
 
         // 1. transcript.json rewritten with first-seen speaker_ids (7→A, 3→B).
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
@@ -695,7 +679,7 @@ mod diarization {
         );
         assert!(
             meta.speaker_names.is_empty(),
-            "rediarize must clear speaker_names (re-lettering invalidates the map)"
+            "diarization must clear speaker_names (re-lettering invalidates the map)"
         );
 
         // 3. index row speaker_count refreshed.
@@ -728,7 +712,7 @@ mod diarization {
     /// and bounds, on its dominant speaker, with the other speaker recorded in
     /// `shared_speakers`.
     #[tokio::test]
-    async fn rediarize_keeps_mixed_untimed_segment_whole() {
+    async fn diarize_keeps_mixed_untimed_segment_whole() {
         let _ = tracing_subscriber::fmt::try_init();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
@@ -761,9 +745,9 @@ mod diarization {
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
-        orch.rediarize_with_turns(&index, meeting_id, turns, mixed_config())
+        orch.diarize_with_turns(&index, meeting_id, turns)
             .await
-            .expect("rediarize_with_turns must succeed");
+            .expect("diarize_with_turns must succeed");
 
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
         assert_eq!(after.len(), 2);
@@ -777,12 +761,12 @@ mod diarization {
     /// diarization: it returns the meeting un-diarized (`speaker_count` 0,
     /// `diarizer` None), does NOT rewrite the transcript, and emits no
     /// `DiarizationComplete`. The on-stop pass is run in the BACKGROUND by
-    /// `ipc-bridge` (via [`Orchestrator::rediarize`]) AFTER the meeting is
+    /// `ipc-bridge` (via [`Orchestrator::reprocess`]) AFTER the meeting is
     /// indexed, so a slow or hung diarization can never wedge `stop()` or hide
     /// the meeting (the original failure mode). `stop()` only surfaces the
     /// toggle via [`Orchestrator::diarization_enabled`] for ipc to act on; the
-    /// actual diarize + persist + index path is covered by the `rediarize`
-    /// tests.
+    /// actual diarize + persist + index path is covered by the
+    /// `diarize_with_turns` tests.
     #[tokio::test]
     async fn stop_with_diarization_enabled_is_decoupled_from_stop() {
         let _ = tracing_subscriber::fmt::try_init();

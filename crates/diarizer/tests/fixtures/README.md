@@ -15,7 +15,7 @@ Regenerate deterministically (pure Python, no external tools / no network) with:
 ## Source clips (committed)
 
 Two GENUINELY DISTINCT LibriSpeech readers — so the gated accuracy test
-measures real speaker discrimination, not a self-similar trick:
+measures real speaker discrimination:
 
 - `speaker_a.wav` — LibriSpeech reader **1089** (male), `sha256 =
   f8e9f5c202a8e1e9c7c4070a44d52d6d6ce0ae8e66693f57ab69612d33a64562`.
@@ -44,14 +44,8 @@ Two distinct speakers concatenated with a 0.4 s silence gap:
 
 `sha256 = 141522837d560ca8775c1e0fa008f7422ddeaa673fcb225c1f460dd24a56c74c`
 
-Ground truth (the label list the test scores against, one entry per ASR-style
-segment): windows whose midpoint is `< 5000 ms` are speaker A, the rest are
-speaker B (windows in the gap are skipped). `tests/accuracy.rs` builds a
-`Vec<Segment>` tiling the timeline in ~1 s windows, runs `assign_speakers` under
-the **production** `DiarizerConfig::default()` (threshold/auto-count mode — the
-config the shipped app uses, since the speaker count is unknown at record time),
-and asserts **≥ 80 % permutation-invariant segment accuracy** (the two distinct
-labels may come back as A/B or B/A) plus a discovered count of exactly 2.
+Expected labels: every one-second window of the first clip is one speaker, and
+every window of the second clip is another.
 
 ## `single_speaker_control.wav`
 
@@ -59,15 +53,11 @@ Speaker A repeated (same reader) with the same 0.4 s gap, `[0 ms, 10400 ms)`.
 
 `sha256 = 0c01903dcd1cd4f28c2652ddf7196653c1d2aca10162c9897fa80bc476d2ea9a`
 
-The control asserts the diarizer reports **exactly one** distinct label over a
-single-speaker recording under the same production `DiarizerConfig::default()` —
-a genuine over-segmentation guard (threshold mode must not split one speaker in
-two), not an oracle `num_clusters = Some(1)` that would pass by construction.
+Every window must have the same label.
 
-## Why concatenated real clips rather than the Spike-4 fixtures?
+## `campplus_sherpa_vectors.f32`
 
-The Spike-4 two-speaker WAVs (`1/2/3-two-speakers-en.wav`) are referenced by
-URL + SHA only and not committed (see `spikes/diarize/fixtures/README.md`), so
-they cannot run in the default checkout, and their speaker boundaries would have
-to be hand-annotated. Concatenating two committed distinct single-speaker clips
-gives committed, reproducible audio with exact self-authored ground truth.
+Speaker embeddings of these clips and `tests/fixtures/librispeech_0.wav`, made by
+sherpa-onnx v1.12.9 with the CAM++ zh-en model: 72 vectors of 192 little-endian
+`f32`. `tests/embedding_parity.rs` defines the windows and their order. They keep
+the app's own embedding code compatible with stored voiceprints.

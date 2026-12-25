@@ -1,13 +1,14 @@
 //! Integration tests for the #0015-phase-5 offline `Orchestrator::reprocess` —
 //! the merged re-transcribe + diarize one-shot under a SINGLE offline claim.
 //!
-//! Model-free (DEFAULT suite): driven through the `reprocess_with_inputs`
+//! Model-free (DEFAULT suite), apart from the gated end-to-end run at the end of
+//! this file: driven through the `reprocess_with_inputs`
 //! test-source seam, which composes the SAME re-transcribe → diarize/split/merge
 //! → finalise-once path the production `reprocess` uses, but with a stub ASR
 //! backend (for the re-transcribe step) and stub `SpeakerTurn`s (for the
 //! diarize step). The real Silero VAD (vendored at
 //! `resources/silero/silero_vad_v4.onnx`) drives the re-transcribe segmentation
-//! over a committed real-speech fixture, so no ASR or sherpa model is required.
+//! over a committed real-speech fixture, so no ASR or diarization model is required.
 //!
 //! Coverage (WU3):
 //! 1. **One claim / release, no `Idle` window between the sub-steps.** While a
@@ -21,14 +22,31 @@
 //!    a re-transcribe finalise, the lost-update the verifiers flagged).
 //! 3. **`speaker_names` cleared.** A reprocess always diarizes, so a seeded
 //!    `speaker_names` map is cleared every run (accept-and-warn product default).
+//!
+//! When diarization fails, fresh text is saved with the previous labels and
+//! names; kept live text is left alone.
+//!
+//! The gated run drives the production `reprocess` with real models:
+//!
+//! ```text
+//! MINUTIST_TC_COHERE_NANO_PATH=/path/to/cohere-nano.gguf \
+//! MINUTIST_DIARIZE_MODEL_PATH=/path/to/nemotron-3-diarization.gguf \
+//! cargo test -p orchestrator --test reprocess -- --ignored
+//! ```
 
 use std::sync::Arc;
 
-use diarizer::{DiarizerConfig, SpeakerTurn};
-use minutist_common::{AppError, AppResult, AsrBackend, AudioChunk, Segment};
+use diarizer::SpeakerTurn;
+use minutist_common::{
+    model_for_purpose, AppError, AppEvent, AppResult, AsrBackend, AudioChunk, ModelManifestEntry,
+    ModelPurpose, Segment,
+};
 use orchestrator::test_support::{build_meeting, load_fixture_wav, test_orchestrator};
 use orchestrator::{ReprocessMode, ReprocessOutcome};
 use persistence::MeetingIndex;
+
+#[path = "support/asr.rs"]
+mod asr;
 
 // ---------------------------------------------------------------------------
 // Stub backends + fixture helpers
@@ -70,23 +88,6 @@ impl AsrBackend for SingleTextBackend {
             .map(|text| stale_seg(chunk.start_ms, chunk.end_ms, &text))
             .into_iter()
             .collect())
-    }
-}
-
-/// A `DiarizerConfig` with only the multi-speaker flag active (no prune/cap), so
-/// `overlay_speakers` labels every segment by its dominant cluster without
-/// folding any cluster away. Single-cluster turns therefore letter every
-/// re-transcribed segment "A".
-fn label_only_config() -> DiarizerConfig {
-    DiarizerConfig {
-        num_clusters: None,
-        cluster_threshold: 0.75,
-        min_duration_on: 0.0,
-        min_duration_off: 0.0,
-        min_cluster_share: 0.0,
-        min_cluster_segments: 0,
-        max_speakers: None,
-        multi_speaker_min_share: 0.30,
     }
 }
 
@@ -169,8 +170,7 @@ async fn reprocess_holds_one_claim_with_no_idle_window() {
                 text: "op-1".into(),
                 delay_ms: 50,
             }),
-            single_cluster_turns(&s1),
-            label_only_config(),
+            Ok(single_cluster_turns(&s1)),
             ReprocessMode::Explicit,
         )
         .await
@@ -186,8 +186,7 @@ async fn reprocess_holds_one_claim_with_no_idle_window() {
                 text: "op-2".into(),
                 delay_ms: 50,
             }),
-            single_cluster_turns(&s2),
-            label_only_config(),
+            Ok(single_cluster_turns(&s2)),
             ReprocessMode::Explicit,
         )
         .await
@@ -219,8 +218,7 @@ async fn reprocess_holds_one_claim_with_no_idle_window() {
             text: "op-3".into(),
             delay_ms: 0,
         }),
-        single_cluster_turns(&samples),
-        label_only_config(),
+        Ok(single_cluster_turns(&samples)),
         ReprocessMode::Explicit,
     )
     .await
@@ -263,8 +261,7 @@ async fn reprocess_retranscribes_then_labels_not_diarize_first() {
         &index,
         meeting_id,
         asr,
-        single_cluster_turns(&samples),
-        label_only_config(),
+        Ok(single_cluster_turns(&samples)),
         ReprocessMode::Explicit,
     )
     .await
@@ -343,8 +340,7 @@ async fn reprocess_clears_speaker_names() {
             text: "fresh".into(),
             delay_ms: 0,
         }),
-        single_cluster_turns(&samples),
-        label_only_config(),
+        Ok(single_cluster_turns(&samples)),
         ReprocessMode::Explicit,
     )
     .await
@@ -409,8 +405,7 @@ async fn automatic_normal_fresh_replaces_and_reports_fresh() {
                 text: "one two three four five six seven eight nine".into(),
                 delay_ms: 0,
             }),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -467,8 +462,7 @@ async fn automatic_drastically_shorter_fresh_preserves_live_text() {
             &index,
             meeting_id,
             Box::new(SingleTextBackend(Some("um".into()))),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -532,8 +526,7 @@ async fn automatic_threshold_boundary_decides_preserve_or_replace() {
             &index,
             below_id,
             Box::new(SingleTextBackend(Some("abcde".into()))),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -563,8 +556,7 @@ async fn automatic_threshold_boundary_decides_preserve_or_replace() {
             &index,
             at_id,
             Box::new(SingleTextBackend(Some("abcdef".into()))),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -616,8 +608,7 @@ async fn automatic_empty_fresh_preserves_live_text() {
                 text: String::new(),
                 delay_ms: 0,
             }),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -670,8 +661,7 @@ async fn automatic_cjk_live_text_is_preserved_not_word_counted() {
                 text: String::new(),
                 delay_ms: 0,
             }),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -717,8 +707,7 @@ async fn automatic_very_short_live_text_is_still_protected() {
                 text: String::new(),
                 delay_ms: 0,
             }),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -772,8 +761,7 @@ async fn automatic_unreadable_live_transcript_errors_without_overwriting() {
                 text: "one two three four five six seven eight nine".into(),
                 delay_ms: 0,
             }),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await;
@@ -802,8 +790,7 @@ async fn automatic_unreadable_live_transcript_errors_without_overwriting() {
                 text: "one two three four five six seven eight nine".into(),
                 delay_ms: 0,
             }),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Automatic,
         )
         .await
@@ -838,8 +825,7 @@ async fn explicit_drastically_shorter_fresh_replaces_and_reports_fresh() {
                 text: "um".into(),
                 delay_ms: 0,
             }),
-            single_cluster_turns(&samples),
-            label_only_config(),
+            Ok(single_cluster_turns(&samples)),
             ReprocessMode::Explicit,
         )
         .await
@@ -860,4 +846,157 @@ async fn explicit_drastically_shorter_fresh_replaces_and_reports_fresh() {
         after.iter().all(|s| !s.text.contains("alpha")),
         "Explicit must replace the live text, not preserve it; got {after:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Failed diarization
+// ---------------------------------------------------------------------------
+
+/// When the speakers cannot be identified, an explicit reprocess still saves the
+/// fresh text, with the previous labels and names, and reports the failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_diarization_keeps_fresh_text_and_previous_speakers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let orch = test_orchestrator(root.clone());
+    let samples = fixture_samples();
+    let end_ms = samples.len() as u64 / 16;
+    let mut live = stale_seg(0, end_ms, "live words");
+    live.speaker_id = Some("B".into());
+    let meeting_id = build_meeting(&root, "No model", &samples, &[live], &[("B", "Bob")]);
+    let meeting_dir = root.join(meeting_id.0.to_string());
+    let index = MeetingIndex::open(":memory:").await.expect("open index");
+
+    let failure = || AppError::ModelLoad {
+        model_id: "diarizer".into(),
+        context: "offline".into(),
+    };
+    let err = orch
+        .reprocess_with_inputs(
+            &index,
+            meeting_id,
+            Box::new(SingleTextBackend(Some("fresh words".into()))),
+            Err(failure()),
+            ReprocessMode::Explicit,
+        )
+        .await
+        .expect_err("the failure must be reported");
+    assert!(matches!(err, AppError::ModelLoad { .. }), "{err:?}");
+
+    let rows = persistence::read_transcript(&meeting_dir).expect("read transcript");
+    assert!(rows.iter().any(|s| s.text == "fresh words"), "{rows:?}");
+    assert!(rows.iter().all(|s| s.speaker_id.as_deref() == Some("B")));
+    let meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
+    assert_eq!(meta.speaker_names.get("B").map(String::as_str), Some("Bob"));
+    assert_eq!(meta.speaker_count, 1);
+}
+
+/// When the live text is kept and the speakers cannot be identified, nothing
+/// changes on disk and the progress indicator is cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_diarization_leaves_kept_live_text_alone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let orch = test_orchestrator(root.clone());
+    let samples = fixture_samples();
+    let live = stale_seg(0, samples.len() as u64 / 16, "a long live transcript to keep");
+    let meeting_id = build_meeting(&root, "Kept", &samples, &[live], &[("A", "Alice")]);
+    let transcript = root.join(meeting_id.0.to_string()).join("transcript.json");
+    let before = std::fs::read(&transcript).expect("read transcript");
+    let index = MeetingIndex::open(":memory:").await.expect("open index");
+    let mut events = orch.subscribe_events();
+
+    orch.reprocess_with_inputs(
+        &index,
+        meeting_id,
+        Box::new(SingleTextBackend(Some("um".into()))),
+        Err(AppError::Cancelled),
+        ReprocessMode::Automatic,
+    )
+    .await
+    .expect_err("the failure must be reported");
+
+    assert_eq!(std::fs::read(&transcript).expect("read transcript"), before);
+    let mut cleared = false;
+    while let Ok(event) = events.try_recv() {
+        cleared |= matches!(event, AppEvent::TranscriptReady { .. });
+    }
+    assert!(cleared, "TranscriptReady must clear the indicator");
+}
+
+// ---------------------------------------------------------------------------
+// Gated end-to-end reprocess with real models
+// ---------------------------------------------------------------------------
+
+/// Stage the diarization GGUF under its bundled catalogue entry.
+fn stage_diarizer(model_path: &std::path::Path, cache_dir: &std::path::Path) -> ModelManifestEntry {
+    let entry = model_for_purpose(ModelPurpose::Diarize).clone();
+    let weights = entry
+        .runtime
+        .as_ref()
+        .expect("diarization entry declares a runtime")
+        .weights
+        .clone();
+    let model_cache = cache_dir.join("diarize").join(&entry.id.0);
+    std::fs::create_dir_all(&model_cache).expect("create model cache dir");
+    let target = model_cache.join(weights);
+    if std::fs::hard_link(model_path, &target).is_err() {
+        std::fs::copy(model_path, &target).expect("copy diarization model");
+    }
+    entry
+}
+
+/// A committed 16 kHz mono diarizer fixture as f32 PCM.
+fn diarizer_fixture(filename: &str) -> Vec<f32> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../diarizer/tests/fixtures")
+        .join(filename);
+    hound::WavReader::open(&path)
+        .unwrap_or_else(|e| panic!("cannot open {path:?}: {e}"))
+        .samples::<i16>()
+        .map(|s| s.expect("read sample") as f32 / i16::MAX as f32)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "model-gated: set MINUTIST_TC_COHERE_NANO_PATH + MINUTIST_DIARIZE_MODEL_PATH"]
+async fn reprocess_labels_the_speakers_of_real_audio() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let diarize_path = std::env::var_os("MINUTIST_DIARIZE_MODEL_PATH").filter(|v| !v.is_empty());
+    let (Some(asr_path), Some(diarize_path)) = (asr::model_path(), diarize_path) else {
+        eprintln!("skipping: set MINUTIST_TC_COHERE_NANO_PATH and MINUTIST_DIARIZE_MODEL_PATH");
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("meetings");
+    std::fs::create_dir_all(&root).expect("create persistence root");
+    let cache = dir.path().join("models");
+    let manifest = vec![
+        asr::stage_model(&asr_path, &cache),
+        stage_diarizer(std::path::Path::new(&diarize_path), &cache),
+    ];
+    let (orch, _events) = asr::e2e_orchestrator(root.clone(), cache, manifest);
+    orch.ensure_model(&asr::model_id())
+        .await
+        .expect("staged ASR model");
+    let index = MeetingIndex::open(":memory:").await.expect("open index");
+
+    for (fixture, speakers) in [
+        ("two_speakers_synth.wav", 2),
+        ("single_speaker_control.wav", 1),
+    ] {
+        let meeting_id = build_meeting(&root, fixture, &diarizer_fixture(fixture), &[], &[]);
+        let meeting_dir = root.join(meeting_id.0.to_string());
+
+        orch.reprocess(&index, meeting_id, ReprocessMode::Explicit)
+            .await
+            .expect("reprocess with real models");
+
+        let rows = persistence::read_transcript(&meeting_dir).expect("read transcript");
+        assert!(rows.iter().any(|s| s.speaker_id.is_some()), "{rows:?}");
+        let meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
+        assert_eq!(meta.speaker_count, speakers, "{fixture}");
+        assert!(meta.diarizer.is_some());
+    }
 }

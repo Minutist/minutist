@@ -28,7 +28,7 @@ use crate::Orchestrator;
 /// Load the shared real-speech fixture (mono, 16 kHz) as `f32` samples.
 ///
 /// The single loader for `tests/fixtures/librispeech_0.wav`, used across the
-/// gated real-audio integration suites (rediarize, transcription, voiceprint
+/// gated real-audio integration suites (reprocess, transcription, voiceprint
 /// enrolment/matching, timeline coherence, ...) so the WAV-reading logic and
 /// the mono/16 kHz assertions exist in exactly one place.
 pub fn load_fixture_wav() -> Vec<f32> {

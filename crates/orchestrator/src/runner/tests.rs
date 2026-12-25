@@ -1183,7 +1183,7 @@ fn build_online_diarizer_returns_none_when_model_absent() {
         kind: ModelKind::Diarize,
         purpose: None,
         runtime: Some(minutist_common::ModelRuntime {
-            format: minutist_common::ModelFormat::SherpaOnnx,
+            format: minutist_common::ModelFormat::Onnx,
             weights: "model.onnx".into(),
             projector: None,
         }),
@@ -1214,6 +1214,43 @@ fn build_online_diarizer_returns_none_when_model_absent() {
 // -----------------------------------------------------------------------
 // pcm_window_for_excluding_range (W1, Phase 9 — gating)
 // -----------------------------------------------------------------------
+
+/// Speech after a pause of over 4 s moves to its transcript-clock offset, and
+/// shorter quiet stretches stay.
+#[test]
+fn remove_pauses_puts_audio_on_the_transcript_clock() {
+    let mut pcm = vec![0.0f32; ms_to_samples(5000)];
+    pcm.extend(vec![0.5f32; ms_to_samples(1000)]);
+    pcm.extend(vec![0.0f32; ms_to_samples(6000)]);
+    pcm.extend(vec![0.25f32; ms_to_samples(2000)]);
+    pcm.extend(vec![0.0f32; ms_to_samples(3000)]);
+
+    remove_pauses(&mut pcm);
+    assert_eq!(pcm.len(), ms_to_samples(6000));
+    assert!(pcm[..ms_to_samples(1000)].iter().all(|&s| s == 0.5));
+    assert!(pcm[ms_to_samples(1000)..ms_to_samples(3000)]
+        .iter()
+        .all(|&s| s == 0.25));
+    assert!(pcm[ms_to_samples(3000)..].iter().all(|&s| s == 0.0));
+}
+
+/// Regions of a fractional number of milliseconds do not shift later speech off
+/// the transcript clock.
+#[test]
+fn remove_pauses_does_not_accumulate_rounding() {
+    let mut pcm = Vec::new();
+    for _ in 0..200 {
+        pcm.extend(vec![0.5f32; ms_to_samples(100) + 15]);
+        pcm.extend(vec![0.0f32; ms_to_samples(4000)]);
+    }
+    pcm.extend(vec![0.25f32; ms_to_samples(100)]);
+    let last_ms = pause_excluding_segments(&pcm).last().unwrap().excl_start_ms;
+
+    remove_pauses(&mut pcm);
+    let start = pcm.iter().position(|&s| s == 0.25).unwrap();
+    assert_eq!(start, ms_to_samples(last_ms));
+    assert_eq!(pcm.len(), start + ms_to_samples(100));
+}
 
 /// A window wholly inside a single kept region maps to the matching PCM
 /// sample range on the pause-INCLUDING clock (no pause present).

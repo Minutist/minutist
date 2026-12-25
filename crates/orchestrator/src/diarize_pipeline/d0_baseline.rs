@@ -1,7 +1,6 @@
 //! D0 baseline: the reprocess word-to-turn split over frozen ASR words and
 //! diarizer turns.
-//! Asserts text and timings survive. Speaker straddling below the split
-//! threshold is reported as a count.
+//! Asserts text and timings survive, and reports rows and assigned words.
 //!
 //! Env-gated and `#[ignore]`d because the inputs are private recordings:
 //!
@@ -140,32 +139,6 @@ fn build_segments(words: &[InputWord]) -> Vec<Segment> {
     out
 }
 
-/// Label of the labelled cluster overlapping `word` the most (lower cluster id
-/// on a tie), or `None` when no labelled cluster overlaps it.
-fn word_label<'a>(
-    turns: &[SpeakerTurn],
-    labels: &'a [(i32, String)],
-    word: &WordTimestamp,
-) -> Option<&'a str> {
-    labels
-        .iter()
-        .map(|(cluster, label)| {
-            let overlap: u64 = turns
-                .iter()
-                .filter(|t| t.cluster == *cluster)
-                .map(|t| {
-                    word.end_ms
-                        .min(t.end_ms)
-                        .saturating_sub(word.start_ms.max(t.start_ms))
-                })
-                .sum();
-            (overlap, *cluster, label.as_str())
-        })
-        .filter(|(overlap, _, _)| *overlap > 0)
-        .max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
-        .map(|(_, _, label)| label)
-}
-
 #[test]
 #[ignore = "needs MINUTIST_D0_WORDS and MINUTIST_D0_TURNS"]
 fn d0_baseline_split_preserves_words_and_speaker_boundaries() {
@@ -173,44 +146,16 @@ fn d0_baseline_split_preserves_words_and_speaker_boundaries() {
     let turns = read_turns();
     let segments = build_segments(&words);
     let segments_before = segments.len();
-    let config = diarizer::DiarizerConfig::default();
 
-    // The cluster to letter map is internal to the funnel; the overlay is pure,
-    // so running it on a copy yields the same letters.
-    let (_, _, labels) = diarizer::overlay_speakers(&turns, segments.clone(), &config, &[], &[]);
+    let (out, _) = overlay_and_merge(&turns, segments);
 
-    let (out, _, _) = overlay_and_merge(&turns, segments, &config, &[], &[]);
-
-    let (mut assigned, mut unassigned, mut shared, mut single_speaker) = (0, 0, 0, 0);
-    let (mut shared_words, mut straddling, mut mislabelled_words) = (0, 0, 0);
+    let (mut assigned, mut unassigned) = (0, 0);
     for seg in &out {
         let tokens = seg.text.split_whitespace().count();
         if seg.speaker_id.is_some() {
             assigned += tokens;
         } else {
             unassigned += tokens;
-        }
-
-        let mut seen: Vec<&str> = Vec::new();
-        for word in &seg.words {
-            let Some(label) = word_label(&turns, &labels, word) else {
-                continue;
-            };
-            if !seen.contains(&label) {
-                seen.push(label);
-            }
-            if seg.speaker_id.as_deref() != Some(label) {
-                mislabelled_words += 1;
-            }
-        }
-
-        if !seg.shared_speakers.is_empty() {
-            shared += 1;
-            shared_words += tokens;
-        } else if seen.len() > 1 {
-            straddling += 1;
-        } else if seg.speaker_id.is_some() {
-            single_speaker += 1;
         }
     }
 
@@ -230,17 +175,12 @@ fn d0_baseline_split_preserves_words_and_speaker_boundaries() {
         .collect();
 
     println!("segments before: {segments_before}");
-    println!("segments after: {}", out.len());
+    println!("rows: {}", out.len());
     println!("words in: {}", expected_tokens.len());
     println!("words out: {}", actual_tokens.len());
     println!("untimed words in: {}", words.len() - expected_timed.len());
     println!("words assigned: {assigned}");
     println!("words unassigned: {unassigned}");
-    println!("shared segments: {shared}");
-    println!("words in shared segments: {shared_words}");
-    println!("single-speaker segments: {single_speaker}");
-    println!("unmarked straddling segments: {straddling}");
-    println!("timed words whose turn differs from their segment: {mislabelled_words}");
 
     assert!(
         actual_tokens == expected_tokens,

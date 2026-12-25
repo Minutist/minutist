@@ -274,7 +274,8 @@ export function SyncSettingsPane() {
             {syncNowPending ? "Syncing…" : "Sync this meeting now"}
           </button>
           <p className="settings-drawer__hint">
-            Pushes and pulls notes for the open meeting to all paired devices.
+            Syncs the open meeting&rsquo;s notes, recording, transcript and
+            summary with your linked devices.
             Progress appears in the meeting list row while the transfer runs.
           </p>
         </div>

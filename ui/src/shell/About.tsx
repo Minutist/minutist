@@ -166,9 +166,10 @@ export function About({ onClose }: AboutProps) {
                 Report a problem
               </h2>
               <p className="about__report-note">
-                Opens a pre-filled issue in your browser. The report carries the
-                app version, platform, and a redacted log excerpt, never your
-                meeting content. Nothing is sent until you submit it yourself.
+                Opens a pre-filled GitHub issue in your browser. The report
+                carries the app version, platform, and a redacted log excerpt,
+                never your meeting content. GitHub receives it when the page
+                opens, and it is public only if you submit it.
               </p>
               <button
                 type="button"

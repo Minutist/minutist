@@ -458,7 +458,7 @@ via new granular `meta_crdt::set_started_at`/`set_audio_format` setters:
 `notes.ydoc` now always already exists by the time it runs (seeded at draft
 creation, for every meeting, no exceptions) — it mirrors `ended_at` /
 `duration_ms` / `speaker_count` / `asr_model` / `llm_model` / `diarizer` /
-`speaker_names` via `edit_meta_ydoc` + the existing granular setters, same
+`speaker_names` / `pauses` via `edit_meta_ydoc` + the existing granular setters, same
 lock-ordering rule as `meeting_ops::rename_meeting` (RMW first, un-nested).
 `title`/`started_at`/`audio_format` are untouched at finalise — they are
 draft-creation/promotion-owned, so a concurrent rename during a live
@@ -495,7 +495,7 @@ one actionable error and retries later flushes so a completed download can
 recover transcription.
 
 Kicks off `diarizer`'s on-stop pass, and offers offline companion operations
-(re-transcribe, reprocess, read-only relisten/window extraction,
+(re-transcribe, reprocess, label speakers, read-only relisten/window extraction,
 voiceprint enrolment) over a finished meeting. Fans out `AppEvent` (transcript
 segments, meter level, state changes, recording clock, diarization complete,
 …) on a shared broadcast channel that `ipc-bridge` forwards to the webview.

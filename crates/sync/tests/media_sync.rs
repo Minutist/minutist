@@ -363,6 +363,7 @@ async fn media_sync_projects_already_known_descriptive_metadata_over_the_placeho
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.1.0".to_string(),
     };
     notes_crdt::meta_crdt::initialise_notes_with_meta(root_b, meeting, None, "", &real)

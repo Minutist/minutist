@@ -42,6 +42,7 @@ use std::time::Instant;
 
 use audiopus::coder::Encoder as OpusEncoder;
 use audiopus::{Application, Bitrate, Channels, SampleRate};
+use minutist_common::AudioPause;
 use ogg::{PacketWriteEndInfo, PacketWriter};
 
 use crate::error::{Error, Result};
@@ -89,6 +90,9 @@ pub struct OggOpusEncoder<W: Write> {
     pending: Vec<f32>,
     /// Pause state.
     pause_state: PauseState,
+    /// The pauses so far, including the zero-padding that completes the frame
+    /// open when each one began.
+    pauses: Vec<AudioPause>,
     /// Whether the Ogg/Opus headers have been written.
     headers_written: bool,
     /// Reused encode target for `OpusEncoder::encode_float`, sized once to
@@ -125,6 +129,7 @@ impl<W: Write> OggOpusEncoder<W> {
             granule: 0,
             pending: Vec::new(),
             pause_state: PauseState::Recording,
+            pauses: Vec::new(),
             headers_written: false,
             scratch: vec![0u8; MAX_PACKET_BYTES],
         })
@@ -139,13 +144,17 @@ impl<W: Write> OggOpusEncoder<W> {
             return Ok(());
         }
 
+        // The decoder delays the audio by the encoder lookahead. Declaring exactly
+        // that much pre-skip, in 48 kHz units, puts decoded sample 0 at recorded
+        // sample 0.
+        let pre_skip = self.encoder.lookahead()? * 48_000 / SAMPLE_RATE;
+
         // --- OpusHead packet (RFC 7845 §5.1) ---
         let mut head = Vec::with_capacity(19);
         head.extend_from_slice(b"OpusHead");
         head.push(1); // version
         head.push(1); // channel count (mono)
-                      // pre-skip: 3840 samples (80 ms) — the Opus encoder lookahead.
-        head.extend_from_slice(&3840u16.to_le_bytes());
+        head.extend_from_slice(&(pre_skip as u16).to_le_bytes());
         // input sample rate (informational field; not the Opus internal rate).
         head.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
         head.extend_from_slice(&0u16.to_le_bytes()); // output gain
@@ -210,12 +219,18 @@ impl<W: Write> OggOpusEncoder<W> {
             return Err(Error::InvalidState("pause called while already paused"));
         }
 
+        let start_sample = self.encoded_samples() + self.pending.len() as u64;
+
         // Flush pending partial frame, zero-padded to a full frame.
         if !self.pending.is_empty() {
             let mut padded = self.pending.drain(..).collect::<Vec<_>>();
             padded.resize(FRAME_SAMPLES, 0.0f32);
             self.encode_frame(&padded)?;
         }
+        self.pauses.push(AudioPause {
+            start_sample,
+            end_sample: self.encoded_samples(),
+        });
 
         self.pause_state = PauseState::Paused {
             paused_at: Instant::now(),
@@ -228,6 +243,11 @@ impl<W: Write> OggOpusEncoder<W> {
         );
 
         Ok(())
+    }
+
+    /// Samples encoded into the stream so far.
+    fn encoded_samples(&self) -> u64 {
+        self.granule / GRANULE_PER_FRAME * FRAME_SAMPLES as u64
     }
 
     /// Resume after a pause.
@@ -306,6 +326,10 @@ impl<W: Write> OggOpusEncoder<W> {
             self.bulk_silent_run(pause_frames - warmup, &last_packet)?;
         } else {
             self.writer.inner_mut().flush().map_err(Error::Io)?;
+        }
+        let end_sample = self.encoded_samples();
+        if let Some(pause) = self.pauses.last_mut() {
+            pause.end_sample = end_sample;
         }
 
         tracing::debug!(
@@ -391,7 +415,8 @@ impl<W: Write> OggOpusEncoder<W> {
     }
 
     /// Flush remaining samples as a zero-padded frame and end the Ogg stream.
-    pub fn finalise(mut self) -> Result<()> {
+    /// Returns where the recording was paused.
+    pub fn finalise(mut self) -> Result<Vec<AudioPause>> {
         self.write_headers()?;
 
         if !self.pending.is_empty() {
@@ -404,7 +429,7 @@ impl<W: Write> OggOpusEncoder<W> {
             self.encode_frame_end(silent)?;
         }
 
-        Ok(())
+        Ok(self.pauses)
     }
 
     /// Encode one full frame and append it to the Ogg stream (non-final).
@@ -580,8 +605,6 @@ mod tests {
         const PAUSE_FRAMES: u64 = 4_000; // 4,000 × 320 = 1,280,000 samples = 80 s
         let pause_samples = PAUSE_FRAMES as usize * FRAME_SAMPLES;
         let pre = vec![0.5f32; FRAME_SAMPLES * 2]; // 2 frames = 640 samples
-                                                   // Longer than the 1280-sample pre-skip trim, which shifts decoded
-                                                   // positions earlier than input positions.
         let post = vec![0.5f32; FRAME_SAMPLES * 50];
 
         let mut buf = Vec::<u8>::new();
@@ -600,11 +623,11 @@ mod tests {
         // Exact sample count. Every encoded frame contributes exactly one
         // 320-sample decode (the reused silence packet is a valid single-frame
         // packet), `finalise` appends exactly one zero-padded frame, and the
-        // decoder trims the 1280-sample (80 ms @48 kHz) pre-skip declared in
-        // OpusHead. No frame may be dropped or duplicated.
-        const PRE_SKIP_16K: usize = 1280; // 3840 @48 kHz / 3
+        // decoder trims the encoder lookahead declared as pre-skip in OpusHead.
+        // No frame may be dropped or duplicated.
+        const LOOKAHEAD: usize = 104; // 6.5 ms
         let frames = 2 + PAUSE_FRAMES as usize + 50 + 1; // pre + pause + post + final pad
-        let expected = frames * FRAME_SAMPLES - PRE_SKIP_16K;
+        let expected = frames * FRAME_SAMPLES - LOOKAHEAD;
         assert_eq!(
             decoded.len(),
             expected,

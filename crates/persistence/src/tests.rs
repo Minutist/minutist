@@ -120,6 +120,7 @@ fn dummy_meta(id: MeetingId, duration_ms: u64) -> MeetingMeta {
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.0.0-test".to_string(),
     }
 }
@@ -2939,5 +2940,80 @@ mod asr_provenance_roundtrip {
         assert_eq!(asr.routing_language.as_deref(), Some("fr"));
         assert_eq!(asr.requested_language, None);
         assert_eq!(asr.detected_language.as_deref(), Some("en"));
+    }
+}
+
+/// Repeatable noise with content across the speech band, so that a shift of one
+/// sample changes the correlation.
+fn noise_samples(len: usize) -> Vec<f32> {
+    let (mut seed, mut level) = (1u32, 0.0f32);
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            level = 0.8 * level + 0.2 * ((seed >> 16) as f32 / 32_768.0 - 1.0);
+            level
+        })
+        .collect()
+}
+
+/// How many samples later in `recorded` than in `decoded` the audio of
+/// `decoded[at..at + 8000]` sits, searched within 1500 samples either way.
+fn offset_at(decoded: &[f32], recorded: &[f32], at: usize) -> i64 {
+    let score = |shift: i64| -> f32 {
+        let from = (at as i64 + shift) as usize;
+        decoded[at..at + 8000]
+            .iter()
+            .zip(&recorded[from..from + 8000])
+            .map(|(d, r)| d * r)
+            .sum()
+    };
+    (-1500..=1500)
+        .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+        .unwrap()
+}
+
+/// The saved pauses are exactly the silence written for them: cutting them out of
+/// the decoded audio leaves the recorded samples in their recorded positions.
+/// Covers a pause part way through a frame, one shorter than a frame, and a stop
+/// while paused.
+#[test]
+fn saved_pauses_locate_the_recorded_audio_exactly() {
+    use crate::opus_encoder::FRAME_SAMPLES;
+
+    let recorded = noise_samples(72_000);
+    let tempdir = TempDir::new().expect("tempdir");
+    let id = MeetingId::new();
+    let mut writer = MeetingWriter::open(tempdir.path(), id, opus_format()).expect("open");
+    writer.push_samples(&recorded[..24_100]).expect("push");
+    writer.pause().expect("pause");
+    writer.resume_with_pause_frames(100).expect("resume");
+    writer.push_samples(&recorded[24_100..48_000]).expect("push");
+    writer.pause().expect("pause");
+    writer.resume_with_pause_frames(0).expect("resume");
+    writer.push_samples(&recorded[48_000..]).expect("push");
+    writer.pause().expect("pause");
+    let folder = writer.finalise(dummy_meta(id, 6_500)).expect("finalise");
+
+    let pauses = reader::read_metadata(folder.path())
+        .expect("metadata")
+        .pauses
+        .expect("a finalised recording saves its pauses");
+    assert_eq!(pauses.len(), 3);
+    assert_eq!(pauses[0].start_sample, 24_100);
+    assert_eq!(
+        pauses[0].end_sample,
+        (24_100usize.next_multiple_of(FRAME_SAMPLES) + 100 * FRAME_SAMPLES) as u64
+    );
+
+    let decoded = reader::read_audio_pcm(folder.path()).expect("decode").pcm;
+    let mut kept = Vec::new();
+    let mut from = 0;
+    for pause in &pauses {
+        kept.extend_from_slice(&decoded[from..pause.start_sample as usize]);
+        from = (pause.end_sample as usize).min(decoded.len());
+    }
+    assert_eq!(kept.len(), recorded.len());
+    for at in [2_000, 14_000, 26_000, 38_000, 50_000, 62_000] {
+        assert_eq!(offset_at(&kept, &recorded, at), 0, "at sample {at}");
     }
 }

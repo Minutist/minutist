@@ -112,6 +112,7 @@ pub(super) fn run_drain_loop(
                 Some(c)
             }
             Err(e) => {
+                flush_queue.incomplete.store(true, Ordering::Release);
                 tracing::warn!(
                     target: "orchestrator",
                     "VAD chunker unavailable (model missing?): {e}; ASR disabled for this session"
@@ -135,7 +136,15 @@ pub(super) fn run_drain_loop(
                         &mut vad_opt,
                         &mut acc,
                         online_diarizer.as_ref(),
+                        &flush_queue.incomplete,
                         "pre-pause drain",
+                    );
+                    // Speech after the pause is not a continuation of this one.
+                    close_vad_segment(
+                        &mut vad_opt,
+                        &mut acc,
+                        online_diarizer.as_ref(),
+                        &flush_queue.incomplete,
                     );
                     if let Err(e) = writer.pause() {
                         tracing::warn!(
@@ -169,6 +178,7 @@ pub(super) fn run_drain_loop(
                             &mut vad_opt,
                             &mut acc,
                             online_diarizer.as_ref(),
+                            &flush_queue.incomplete,
                             "stop drain",
                         );
                     }
@@ -290,6 +300,7 @@ pub(super) fn run_drain_loop(
                             }
                         }
                         Err(e) => {
+                            flush_queue.incomplete.store(true, Ordering::Release);
                             tracing::warn!(
                                 target: "orchestrator",
                                 "VAD process_samples error: {e}"
@@ -312,13 +323,7 @@ pub(super) fn run_drain_loop(
             }
             Err(mpsc::error::TryRecvError::Empty) => {
                 // Nothing queued; check latency window, then sleep briefly.
-                let should_flush_latency = !acc.is_empty()
-                    && acc
-                        .last_vad_end_at
-                        .map(|t| t.elapsed() >= latency_window)
-                        .unwrap_or(false);
-
-                if should_flush_latency {
+                if acc.should_latency_flush(latency_window) {
                     tracing::debug!(target: "orchestrator", "runner: latency-window flush");
                     let (samples, vad_segments, speaker_ids) = acc.drain();
                     let payload = FlushPayload {
@@ -339,50 +344,17 @@ pub(super) fn run_drain_loop(
                 );
                 drain_meter(&mut streams.meter, &event_tx);
                 if let Some(RunnerCommand::Stop { meta, reply }) = cmd_rx.blocking_recv() {
-                    // End-of-stream VAD flush.
-                    if let Some(ref mut vad) = vad_opt {
-                        match vad.flush_end_of_stream() {
-                            Ok(events) => {
-                                for ev in events {
-                                    if let VadEvent::SegmentEnd {
-                                        start_ms,
-                                        end_ms,
-                                        samples,
-                                        continues,
-                                    } = ev
-                                    {
-                                        // Live label from the un-padded slice (Phase B).
-                                        let label =
-                                            live_segment_label(online_diarizer.as_ref(), &samples);
-                                        acc.append(start_ms, end_ms, &samples, label, continues);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    target: "orchestrator",
-                                    "VAD flush_end_of_stream error: {e}"
-                                );
-                            }
-                        }
-                    }
-                    if !acc.is_empty() {
-                        let (samples, vad_segments, speaker_ids) = acc.drain();
-                        let payload = FlushPayload {
-                            samples,
-                            vad_segments,
-                            speaker_ids,
-                            meeting_id,
-                        };
-                        dispatch_flush(&flush_queue, payload, &event_tx, meeting_id);
-                    }
-                    // Wait for the ASR worker to process any remaining flushes.
-                    wait_for_asr_worker_drain(&flush_queue, &mut writer_cmd_rx, &mut writer);
-                    // Drain any remaining transcript write commands.
-                    drain_writer_commands(&mut writer_cmd_rx, &mut writer, &flush_queue.incomplete);
-                    let unboxed = *meta;
-                    let result = writer.finalise(unboxed.clone()).map(|_| unboxed);
-                    let _ = reply.send(result);
+                    finalise_on_stop(
+                        meta,
+                        reply,
+                        &mut vad_opt,
+                        &mut acc,
+                        &flush_queue,
+                        &mut writer_cmd_rx,
+                        writer,
+                        meeting_id,
+                        online_diarizer.as_ref(),
+                    );
                 }
                 tracing::info!(target: "orchestrator", "runner: exiting after samples closed");
                 return;

@@ -187,6 +187,7 @@ mod tests {
             collection_id,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: "0.0.0".into(),
         };
         write_metadata(folder.path(), &meta).expect("write metadata");

@@ -193,12 +193,12 @@ pub(crate) struct FlushQueue {
     /// `wait_all_processed` returns immediately rather than blocking until
     /// timeout — a dead worker will never decrement `in_flight`.
     pub(crate) worker_exited: Arc<AtomicBool>,
-    /// Set to `true` when the live transcript became incomplete: either the
-    /// drop-oldest queue discarded a pending flush (mid-recording loss) or the
-    /// stop-time drain timed out (tail loss). Surfaced via `RunnerHandle` so
-    /// `ipc-bridge` can, after stop, run a background re-transcribe of the
-    /// complete `audio.opus` — the authoritative repair, since the audio is
-    /// captured in full regardless of ASR speed.
+    /// Set to `true` when the live transcript is missing speech that was
+    /// recorded: a flush was dropped, failed to transcribe or was not written,
+    /// voice detection failed, or the stop-time drain timed out. The post-stop
+    /// pass keeps the live text unless this is set, so every such loss MUST set
+    /// it. Surfaced via `RunnerHandle`; the audio is captured in full regardless
+    /// of ASR speed, so re-transcribing `audio.opus` repairs it.
     pub(crate) incomplete: Arc<AtomicBool>,
 }
 
@@ -377,6 +377,15 @@ impl Accumulator {
             return true;
         }
         !self.awaiting_continuation && self.duration_secs() >= FLUSH_MIN_SECS
+    }
+
+    /// Whether the buffer should be flushed because no segment has ended for
+    /// `window`. Never at a force-split: the speech is still running, and its
+    /// continuation always ends with another segment.
+    pub(crate) fn should_latency_flush(&self, window: Duration) -> bool {
+        !self.is_empty()
+            && !self.awaiting_continuation
+            && self.last_vad_end_at.is_some_and(|t| t.elapsed() >= window)
     }
 
     /// Duration of buffered audio in seconds.

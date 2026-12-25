@@ -1628,6 +1628,11 @@ export type AudioFormat = { codec: string; sample_rate: number; channels: number
  */
 export type AudioMeterFrame = { peak: number; rms: number }
 /**
+ * Silence that the encoder wrote for one pause. Positions count 16 kHz samples
+ * from the start of the recording; the end is exclusive.
+ */
+export type AudioPause = { start_sample: number; end_sample: number }
+/**
  * One per-centroid summary returned by `list_voiceprints`.
  * 
  * No embedding vectors — safe for IPC (§2.2: embedding bytes must not cross
@@ -2067,7 +2072,13 @@ recording_started?: boolean;
  * field existed) reads as "not deleted", the same defaulted-field
  * pattern `processing`/`recording_started` use.
  */
-deletion?: DeletionState; app_version: string }
+deletion?: DeletionState; 
+/**
+ * Where recording was paused, in time order. `None` when unknown (recorded
+ * by a version that did not save it, recovered after a crash, or recorded
+ * on a phone); readers then infer pauses from long silence.
+ */
+pauses?: AudioPause[] | null; app_version: string }
 /**
  * The full restorable state of a meeting, assembled by `persistence` for
  * `open_meeting`: metadata, transcript segments, and the notes document

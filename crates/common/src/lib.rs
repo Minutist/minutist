@@ -893,11 +893,25 @@ pub struct MeetingMeta {
     /// pattern `processing`/`recording_started` use.
     #[serde(default)]
     pub deletion: DeletionState,
+    /// Where recording was paused, in time order. `None` when unknown (recorded
+    /// by a version that did not save it, recovered after a crash, or recorded
+    /// on a phone); readers then infer pauses from long silence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<Vec<AudioPause>>,
     pub app_version: String,
 }
 
 const fn default_recording_started() -> bool {
     true
+}
+
+/// Silence that the encoder wrote for one pause. Positions count 16 kHz samples
+/// from the start of the recording; the end is exclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct AudioPause {
+    pub start_sample: u64,
+    pub end_sample: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2649,6 +2663,7 @@ mod tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: "0.0.0".to_string(),
         };
         let json = serde_json::to_string(&m).unwrap();
@@ -2798,6 +2813,7 @@ mod tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: "0.0.0".to_string(),
         };
         let segment = Segment {

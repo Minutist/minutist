@@ -1041,8 +1041,8 @@ mod tests {
     // on a CONTIGUOUS clock have a speech-to-speech join with no silence between:
     // the VAD never closes the first block and the second never onsets afresh
     // (one SegmentStart). This is exactly the offline re-transcribe pause-boundary
-    // case (`runner::re_transcribe_buffer`): `pause_excluding_segments` skips the
-    // ≥PAUSE_MIN_MS silent run — which includes the pre-pause trailing silence —
+    // case (`runner::re_transcribe_buffer`): it skips each pause, such as a
+    // silent run inferred to be one, together with any silence before it,
     // so the kept regions abut speech-to-speech. Calling `reset()` between the
     // blocks (after a boundary flush) makes the second block onset a NEW segment,
     // matching the live path which split at the pause.

@@ -228,6 +228,7 @@ impl MeetingFolder {
                 // overwrites this with the source host's authoritative
                 // state, mirroring `processing` above.
                 deletion: Default::default(),
+                pauses: None,
                 app_version: String::new(),
             };
             crate::write_metadata(&path, &placeholder)?;

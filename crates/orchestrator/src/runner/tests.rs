@@ -1212,11 +1212,42 @@ fn build_online_diarizer_returns_none_when_model_absent() {
 }
 
 // -----------------------------------------------------------------------
-// pcm_window_for_excluding_range (W1, Phase 9 — gating)
+// excluding_range_to_pcm_slice (W1, Phase 9 — gating)
 // -----------------------------------------------------------------------
 
-/// Speech after a pause of over 4 s moves to its transcript-clock offset, and
-/// shorter quiet stretches stay.
+/// The window of `pcm` for `[start_ms, end_ms)` when the pauses were not saved.
+fn inferred_window(pcm: &[f32], start_ms: u64, end_ms: u64) -> Option<std::ops::Range<usize>> {
+    excluding_range_to_pcm_slice(&pause_excluding_segments(pcm), start_ms, end_ms)
+}
+
+/// Saved pauses are used as they are: a short pause is excluded and a long quiet
+/// stretch is not. A decoded prefix that ends inside or before a pause has no
+/// region past its end.
+#[test]
+fn saved_pauses_define_the_regions() {
+    use minutist_common::AudioPause;
+    let pause = |start_ms, end_ms| AudioPause {
+        start_sample: ms_to_samples(start_ms) as u64,
+        end_sample: ms_to_samples(end_ms) as u64,
+    };
+    // Quiet for 5 s, a 500 ms pause, 1 s of audio, then a pause to the end.
+    let pauses = [pause(5_000, 5_500), pause(6_500, 9_000)];
+    let bounds = |len_ms| -> Vec<(usize, usize, u64)> {
+        regions_between(ms_to_samples(len_ms), &pauses)
+            .iter()
+            .map(|r| (r.src_start, r.src_end, r.excl_start_ms))
+            .collect()
+    };
+    let first = (0, ms_to_samples(5_000), 0);
+    let second = (ms_to_samples(5_500), ms_to_samples(6_500), 5_000);
+    assert_eq!(bounds(9_000), [first, second]);
+    assert_eq!(bounds(5_200), [first]);
+    assert_eq!(bounds(3_000), [(0, ms_to_samples(3_000), 0)]);
+    assert_eq!(regions_between(ms_to_samples(1_000), &[]).len(), 1);
+}
+
+/// Speech after an inferred pause of over 4 s moves to its transcript-clock
+/// offset, and shorter quiet stretches stay.
 #[test]
 fn remove_pauses_puts_audio_on_the_transcript_clock() {
     let mut pcm = vec![0.0f32; ms_to_samples(5000)];
@@ -1225,7 +1256,8 @@ fn remove_pauses_puts_audio_on_the_transcript_clock() {
     pcm.extend(vec![0.25f32; ms_to_samples(2000)]);
     pcm.extend(vec![0.0f32; ms_to_samples(3000)]);
 
-    remove_pauses(&mut pcm);
+    let regions = pause_excluding_segments(&pcm);
+    remove_pauses(&mut pcm, &regions);
     assert_eq!(pcm.len(), ms_to_samples(6000));
     assert!(pcm[..ms_to_samples(1000)].iter().all(|&s| s == 0.5));
     assert!(pcm[ms_to_samples(1000)..ms_to_samples(3000)]
@@ -1244,9 +1276,10 @@ fn remove_pauses_does_not_accumulate_rounding() {
         pcm.extend(vec![0.0f32; ms_to_samples(4000)]);
     }
     pcm.extend(vec![0.25f32; ms_to_samples(100)]);
-    let last_ms = pause_excluding_segments(&pcm).last().unwrap().excl_start_ms;
+    let regions = pause_excluding_segments(&pcm);
+    let last_ms = regions.last().unwrap().excl_start_ms;
 
-    remove_pauses(&mut pcm);
+    remove_pauses(&mut pcm, &regions);
     let start = pcm.iter().position(|&s| s == 0.25).unwrap();
     assert_eq!(start, ms_to_samples(last_ms));
     assert_eq!(pcm.len(), start + ms_to_samples(100));
@@ -1258,7 +1291,7 @@ fn remove_pauses_does_not_accumulate_rounding() {
 fn pcm_window_maps_within_single_region() {
     let pcm = vec![0.5f32; ms_to_samples(5000)]; // 5 s, no pause
                                                  // Excluding window [1000, 2000) ms.
-    let range = pcm_window_for_excluding_range(&pcm, 1000, 2000).expect("range");
+    let range = inferred_window(&pcm, 1000, 2000).expect("range");
     assert_eq!(range.start, ms_to_samples(1000));
     assert_eq!(range.end, ms_to_samples(2000));
 }
@@ -1280,7 +1313,7 @@ fn pcm_window_maps_post_pause_window_onto_including_clock() {
     // [1500, 2500) ms (excluding clock) is 500..1500 ms INTO the post-pause
     // region, i.e. pause-INCLUDING samples [speech_a + pause + 500ms,
     // speech_a + pause + 1500ms).
-    let range = pcm_window_for_excluding_range(&pcm, 1500, 2500).expect("range");
+    let range = inferred_window(&pcm, 1500, 2500).expect("range");
     assert_eq!(range.start, speech_a + pause + ms_to_samples(500));
     assert_eq!(range.end, speech_a + pause + ms_to_samples(1500));
     // Confirm the slice is over the post-pause SPEECH (non-silent), proving
@@ -1303,7 +1336,7 @@ fn pcm_window_straddling_a_pause_clamps_to_first_region() {
     // Window [1000, 3000) ms straddles the pause (region 0 ends at excl
     // 2000). It must clamp to region 0: [1000ms .. 2000ms] of region 0,
     // i.e. PCM samples [1000ms, 2000ms) — never crossing into region 1.
-    let range = pcm_window_for_excluding_range(&pcm, 1000, 3000).expect("range");
+    let range = inferred_window(&pcm, 1000, 3000).expect("range");
     assert_eq!(range.start, ms_to_samples(1000));
     assert_eq!(range.end, speech_a, "must clamp at the first region's end");
 }
@@ -1312,45 +1345,7 @@ fn pcm_window_straddling_a_pause_clamps_to_first_region() {
 #[test]
 fn pcm_window_out_of_range_is_none() {
     let pcm = vec![0.5f32; ms_to_samples(1000)];
-    assert!(pcm_window_for_excluding_range(&pcm, 5000, 6000).is_none());
-}
-
-/// B2: the cached-region path ([`excluding_range_to_pcm_slice`] against a
-/// [`pause_excluding_segments`] table computed ONCE) must yield exactly the
-/// same window as the per-call path ([`pcm_window_for_excluding_range`],
-/// which recomputes the region scan every call) for every one of several
-/// requests over the SAME meeting — including a request that straddles a
-/// pause and one that is out of range. Guards the B2 refactor: callers that
-/// switched from the recomputing form to the cached form (the per-segment
-/// loops in `lib.rs`) must observe bit-identical windows.
-#[test]
-fn cached_region_path_matches_per_call_path_across_many_requests() {
-    // 2 s speech, 6 s pause (> PAUSE_MIN_MS), 3 s speech, 5 s pause, 1 s speech.
-    let mut pcm = vec![0.5f32; ms_to_samples(2000)];
-    pcm.extend(std::iter::repeat_n(0.0f32, ms_to_samples(6000)));
-    pcm.extend(std::iter::repeat_n(0.5f32, ms_to_samples(3000)));
-    pcm.extend(std::iter::repeat_n(0.0f32, ms_to_samples(5000)));
-    pcm.extend(std::iter::repeat_n(0.5f32, ms_to_samples(1000)));
-
-    let regions = pause_excluding_segments(&pcm);
-
-    let requests: &[(u64, u64)] = &[
-        (0, 1000),          // wholly inside region 0
-        (1500, 2500),       // straddles the region 0 → region 1 pause
-        (2000, 4000),       // wholly inside region 1 (post first pause)
-        (2000, 10_000),     // straddles the region 1 → region 2 pause
-        (3000, 3100),       // inside region 2 (post second pause)
-        (100_000, 101_000), // out of range
-    ];
-
-    for &(start_ms, end_ms) in requests {
-        let cached = excluding_range_to_pcm_slice(&regions, start_ms, end_ms);
-        let per_call = pcm_window_for_excluding_range(&pcm, start_ms, end_ms);
-        assert_eq!(
-            cached, per_call,
-            "cached vs per-call mismatch for window [{start_ms}, {end_ms})"
-        );
-    }
+    assert!(inferred_window(&pcm, 5000, 6000).is_none());
 }
 
 // -----------------------------------------------------------------------
@@ -1434,6 +1429,10 @@ fn accumulator_defers_size_flush_across_a_force_split() {
         "a force-split segment must not trigger a size flush at {} s",
         acc.duration_secs()
     );
+    assert!(
+        !acc.should_latency_flush(Duration::ZERO),
+        "nor a latency flush, however long the continuation runs"
+    );
 
     // The continuation ends at a genuine end of speech, so now it may flush.
     let cont = vec![0.5f32; ms_to_samples(4_000)];
@@ -1442,6 +1441,7 @@ fn accumulator_defers_size_flush_across_a_force_split() {
         acc.should_size_flush(),
         "a genuine segment end past FLUSH_MIN_SECS must flush"
     );
+    assert!(acc.should_latency_flush(Duration::ZERO));
 }
 
 /// The deferral yields at MAX_FLUSH_SECS so an unbroken monologue, which

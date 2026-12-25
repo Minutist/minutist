@@ -185,6 +185,10 @@ async fn backend_error_emits_error_occurred_and_pipeline_continues() {
     tokio::time::sleep(Duration::from_secs(3)).await;
 
     let meta = orch.stop().await.expect("stop() must return Ok even after backend error");
+    assert!(
+        orch.take_transcript_incomplete(),
+        "a failed flush must be repaired after stop"
+    );
 
     // Collect events (allow up to 15 s for the stub to process flushes).
     let events = drain_events(&mut event_rx, Duration::from_secs(15)).await;
@@ -284,6 +288,10 @@ async fn backend_panic_is_caught_emits_error_occurred_and_stop_succeeds() {
         .stop()
         .await
         .expect("stop() must return Ok even after backend panic");
+    assert!(
+        orch.take_transcript_incomplete(),
+        "a flush lost to a panic must be repaired after stop"
+    );
 
     // Collect events.
     let events = drain_events(&mut event_rx, Duration::from_secs(15)).await;
@@ -341,4 +349,17 @@ async fn backend_panic_is_caught_emits_error_occurred_and_stop_succeeds() {
 
     // Regardless of how many flushes the VAD produced, stop() returned Ok
     // and audio.opus is present — that is the core guarantee being tested.
+}
+
+/// Speech recorded without an installed ASR model leaves the transcript
+/// incomplete, so that it is transcribed after stop if the model has arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_model_marks_the_transcript_incomplete() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (orch, _event_rx) = resilience_orchestrator(dir.path().to_path_buf());
+    let (streams, feeder) = samples_to_streams(load_fixture_wav(), 1600);
+    orch.start_with_streams(streams).await.expect("start");
+    feeder.await.expect("feeder");
+    orch.stop().await.expect("stop");
+    assert!(orch.take_transcript_incomplete());
 }

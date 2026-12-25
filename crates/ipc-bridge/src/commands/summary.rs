@@ -884,6 +884,7 @@ mod llm_descriptor_tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: "0.0.0".into(),
         };
         notes_crdt::write_metadata(&meeting_dir, &meta).expect("write metadata");

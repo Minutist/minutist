@@ -120,17 +120,15 @@ async fn paused_meeting_retranscribe_matches_live_pause_excluding_timeline() {
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().to_path_buf();
 
-    // Two distinct speech blocks: the fixture, and the fixture repeated, so each
-    // block reliably yields VAD segments. The PAUSE between them is real
-    // wall-clock so the encoder pads silence into audio.opus (pause-INCLUDING),
-    // while the fed capture clock stays pause-EXCLUDING (contiguous start_ms).
+    // The two cases that silence alone cannot tell apart: a PAUSE shorter than
+    // the 4 s inference floor (real wall-clock, so the encoder pads silence into
+    // audio.opus while the fed capture clock stays contiguous), here in the middle
+    // of speech, then natural quiet longer than it, which the clock counts.
     let clip = load_fixture_wav();
-    let block_a = clip.clone();
-    let block_b: Vec<f32> = clip.iter().chain(clip.iter()).copied().collect();
-
-    // The pause must exceed the offline pause-detection floor (PAUSE_MIN_MS =
-    // 4 s) so the offline feeder recognises and excludes it. 4.5 s gives margin.
-    const PAUSE_WALL_MS: u64 = 4_500;
+    let (block_a, rest) = clip.split_at(3 * SAMPLE_RATE as usize);
+    let quiet = vec![0.0f32; 5 * SAMPLE_RATE as usize];
+    let block_b: Vec<f32> = [rest, &quiet, &clip, &clip].concat();
+    const PAUSE_WALL_MS: u64 = 1_500;
 
     // ----- LIVE PASS -----
     let orch = test_orchestrator(root.clone());
@@ -143,7 +141,7 @@ async fn paused_meeting_retranscribe_matches_live_pause_excluding_timeline() {
         .expect("start_with_streams_and_backend");
 
     // Pre-pause block at clock 0.
-    let clock_after_a = feed_pause_excluding(&sample_tx, &block_a, 0).await;
+    let clock_after_a = feed_pause_excluding(&sample_tx, block_a, 0).await;
 
     // Pause → wall-clock elapses (encoder pads ~PAUSE_WALL_MS of silence) →
     // resume. The capture clock does NOT advance during the pause.
@@ -157,6 +155,10 @@ async fn paused_meeting_retranscribe_matches_live_pause_excluding_timeline() {
     drop(sample_tx);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let _meta = orch.stop().await.expect("stop");
+    assert!(
+        !orch.take_transcript_incomplete(),
+        "everything was transcribed live"
+    );
 
     // The live transcript timestamps are the ground truth (pause-EXCLUDING).
     let meeting_dir = root.join(meeting_id.0.to_string());
@@ -167,21 +169,36 @@ async fn paused_meeting_retranscribe_matches_live_pause_excluding_timeline() {
         "live recording must yield ≥2 segments (one per speech block); got {}",
         live.len()
     );
-    // A post-pause segment must exist on the pause-excluding clock (i.e. its
-    // start is at/after the pre-pause block duration, NOT inflated by the pause).
-    let block_a_ms = (block_a.len() as u64 * 1000) / SAMPLE_RATE;
-    let live_post_pause = live
-        .iter()
-        .find(|s| s.start_ms >= block_a_ms)
-        .expect("a post-pause live segment must exist");
-    // It must be well BELOW the pause-INCLUDING position (block_a + pause).
+    let pause_ms = (block_a.len() as u64 * 1000) / SAMPLE_RATE;
     assert!(
-        live_post_pause.start_ms < block_a_ms + PAUSE_WALL_MS,
-        "live post-pause start {} must be on the pause-EXCLUDING clock (< {} + {})",
-        live_post_pause.start_ms,
-        block_a_ms,
-        PAUSE_WALL_MS
+        live.iter()
+            .all(|s| s.end_ms <= pause_ms + 50 || s.start_ms >= pause_ms),
+        "no live row may span the pause at {pause_ms} ms: {live:?}"
     );
+    let quiet_end_ms = (clip.len() as u64 * 1000) / SAMPLE_RATE + 5_000;
+    let after_quiet = |segments: &[Segment]| -> u64 {
+        segments
+            .iter()
+            .map(|s| s.start_ms)
+            .find(|&start| start >= quiet_end_ms - 500)
+            .unwrap_or_else(|| panic!("no segment after the quiet: {segments:?}"))
+    };
+    let live_start = after_quiet(&live);
+
+    // Playing that live row gives the audio fed at its transcript time.
+    let (wav, _) = orch
+        .extract_segment_wav(meeting_id, live_start, live_start + 1_500)
+        .await
+        .expect("play the live row");
+    let played: Vec<f32> = wav[44..]
+        .chunks_exact(2)
+        .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_767.0)
+        .collect();
+    let fed = [block_a, &block_b].concat();
+    let fed = &fed[(live_start * SAMPLE_RATE / 1000) as usize..][..played.len()];
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+    let similarity = dot(&played, fed) / (dot(&played, &played) * dot(fed, fed)).sqrt();
+    assert!(similarity > 0.8, "played audio does not match: {similarity}");
 
     // ----- OFFLINE RE-TRANSCRIBE PASS -----
     let index = MeetingIndex::open(":memory:").await.expect("open index");
@@ -196,81 +213,20 @@ async fn paused_meeting_retranscribe_matches_live_pause_excluding_timeline() {
         persistence::read_transcript(&meeting_dir).expect("read offline transcript");
     assert!(!offline.is_empty(), "re_transcribe must produce segments");
 
-    // ----- COHERENCE ASSERTION (the #4 contract: pause-EXCLUDING timeline) -----
-    // We deliberately do NOT require per-segment correspondence between the two
-    // passes, for TWO independent reasons:
-    //
-    //  1. Streaming-vs-batch VAD: the live path accumulates contiguous
-    //     utterances differently from the offline VAD re-run over decoded
-    //     regions, so segment COUNTS and split points legitimately differ.
-    //  2. Pre-pause trailing silence: the live capture clock counted block_a's
-    //     trailing silence (it was captured BEFORE `pause()` was pressed), so
-    //     live places block_b's onset at ~block_a_ms. The offline pause detector
-    //     CANNOT tell that trailing silence from the synthesised pause padding —
-    //     it skips the whole near-silent run — so it places block_b's onset a
-    //     few hundred ms EARLIER, just below block_a_ms. That offset is inherent
-    //     to offline reconstruction (the pause boundary is not persisted), not a
-    //     bug, so the per-segment `live ≈ offline` correspondence the earlier
-    //     version asserted was wrong and made this test flaky.
-    //
-    // What #4 is actually about is the TOTAL TIMELINE SPAN: a pause-INCLUDING
-    // offline decode would run the VAD over the full pause-INCLUDING buffer and
-    // shift the whole post-pause tail LATER by ~PAUSE_WALL_MS. The robust
-    // discriminator is therefore the span and the post-pause placement, not a
-    // single segment's start. TOL covers Opus lossy-decode boundary jitter +
-    // frame quantisation.
-    const TOL_MS: u64 = 300;
-    let block_b_ms = (block_b.len() as u64 * 1000) / SAMPLE_RATE;
-
-    // (a) Pre-pause: both passes place block_a's segment in the pre-pause region
-    // (< block_a_ms). Their exact starts are intentionally NOT compared: as the
-    // block comment above explains, the live clock counts block_a's trailing
-    // silence while the offline pause detector skips it, so the two first-segment
-    // starts diverge by a few hundred ms BY DESIGN (not a bug). Asserting
-    // per-segment start correspondence here is precisely what made this test
-    // flaky, so this is an existence-only check; the pause-EXCLUDING contract is
-    // enforced by the span/placement assertions (b) and (c) below.
-    let live_first = live.first().unwrap().start_ms;
-    let offline_first = offline.first().unwrap().start_ms;
+    // Segment counts and split points can differ between the passes, because the
+    // live path batches by arrival time. The clock must not: speech after the
+    // pause and the quiet starts at the same time in both.
+    const TOL_MS: u64 = 100;
+    let offline_start = after_quiet(&offline);
     assert!(
-        live_first < block_a_ms && offline_first < block_a_ms,
-        "both passes must have a pre-pause segment (< {block_a_ms} ms); \
-         live_first={live_first} offline_first={offline_first}"
-    );
-
-    // (b) #4 core — the offline timeline stays on the pause-EXCLUDING clock. The
-    // total pause-EXCLUDING audio is at most block_a + block_b; a pause-INCLUDING
-    // decode would push the tail past block_a + PAUSE_WALL_MS + block_b. Assert
-    // the LAST offline segment ENDS before the pause-EXCLUDING ceiling (with
-    // tolerance) — a #4 regression inflates this by ~PAUSE_WALL_MS and fails.
-    let excl_ceiling_ms = block_a_ms + block_b_ms;
-    let offline_last_end = offline.iter().map(|s| s.end_ms).max().unwrap();
-    assert!(
-        offline_last_end <= excl_ceiling_ms + TOL_MS,
-        "offline timeline left the pause-EXCLUDING clock: last segment ends at {offline_last_end} ms, \
-         past the pause-EXCLUDING ceiling {excl_ceiling_ms} ms (a pause-INCLUDING decode would push it \
-         toward ~{} ms); live={:?} offline={:?}",
-        excl_ceiling_ms + PAUSE_WALL_MS,
+        live_start.abs_diff(offline_start) <= TOL_MS,
+        "live {live_start} ms, offline {offline_start} ms; live={:?} offline={:?}",
         live.iter().map(|s| (s.start_ms, s.end_ms)).collect::<Vec<_>>(),
         offline.iter().map(|s| (s.start_ms, s.end_ms)).collect::<Vec<_>>(),
     );
-
-    // (c) Post-pause content WAS transcribed and sits on the pause-EXCLUDING
-    // clock — an offline segment must start after block_a's utterance but BELOW
-    // where a pause-INCLUDING decode would place block_b's onset
-    // (block_a_ms + PAUSE_WALL_MS). This also guards the region-boundary VAD
-    // flush (runner::re_transcribe_buffer): without it the pre- and post-pause
-    // utterances MERGE into one segment whose only post-block_a member sits past
-    // this floor, failing here.
-    let pause_including_floor = block_a_ms + PAUSE_WALL_MS;
     assert!(
-        offline
-            .iter()
-            .any(|s| s.start_ms > offline_first + 1000 && s.start_ms < pause_including_floor),
-        "offline must transcribe post-pause content on the pause-EXCLUDING clock (a segment starting \
-         between {} and {pause_including_floor} ms); offline starts were {:?}",
-        offline_first + 1000,
-        offline.iter().map(|s| s.start_ms).collect::<Vec<_>>(),
+        live[0].start_ms.abs_diff(offline[0].start_ms) <= TOL_MS,
+        "the speech before the pause must start at the same time in both"
     );
 }
 
@@ -435,13 +391,14 @@ async fn queued_pre_pause_audio_reaches_persistence_and_transcript() {
     orch.pause().await.expect("pause");
     let _meta = orch.stop().await.expect("stop while paused");
 
-    // Pause pads to 20 ms, EOS adds one frame, then OpusHead trims 80 ms.
+    // Pause pads to 20 ms, EOS adds one frame, then OpusHead trims the 6.5 ms
+    // encoder lookahead.
     let meeting_dir = root.join(meeting_id.0.to_string());
     let pcm = persistence::read_audio_pcm(&meeting_dir)
         .expect("decode audio.opus")
         .pcm;
-    let decoded_ms = (pcm.len() as u64 * 1000) / SAMPLE_RATE;
-    assert_eq!(decoded_ms, fed_ms.div_ceil(20) * 20 + 20 - 80);
+    let padded_ms = fed_ms.div_ceil(20) * 20 + 20;
+    assert_eq!(pcm.len() as u64, padded_ms * SAMPLE_RATE / 1000 - 104);
 
     // The pre-pause audio also reached the VAD and the transcript: the stub
     // utterance must be in transcript.json.

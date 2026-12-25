@@ -998,5 +998,20 @@ async fn reprocess_labels_the_speakers_of_real_audio() {
         let meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
         assert_eq!(meta.speaker_count, speakers, "{fixture}");
         assert!(meta.diarizer.is_some());
+
+        // Labelling the stored text again gives the same speakers and words.
+        let text = |rows: &[Segment]| -> String {
+            rows.iter()
+                .flat_map(|s| s.text.split_whitespace())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        orch.label_speakers(&index, meeting_id)
+            .await
+            .expect("label with the real model");
+        let labelled = persistence::read_transcript(&meeting_dir).expect("read transcript");
+        assert_eq!(text(&labelled), text(&rows));
+        let meta = persistence::read_metadata(&meeting_dir).expect("read metadata");
+        assert_eq!(meta.speaker_count, speakers, "{fixture} labelled");
     }
 }

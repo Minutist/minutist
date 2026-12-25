@@ -59,6 +59,7 @@ fn seed_meeting(root: &Path) -> MeetingId {
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.0.0".into(),
     };
     write_metadata(folder.path(), &meta).expect("write metadata");

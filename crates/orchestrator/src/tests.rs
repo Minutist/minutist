@@ -525,7 +525,7 @@ async fn audio_meter_events_arrive_within_one_second() {
 // ---------------------------------------------------------------------------
 // Phase 6 — diarization wiring (DEFAULT suite, no model)
 //
-// The model-free `diarize_with_turns` seam supplies synthetic `SpeakerTurn`s
+// The model-free `label_speakers_with_turns` seam supplies synthetic `SpeakerTurn`s
 // to drive diarization over a synthetic meeting folder, and a toggle-ON
 // `stop()` test proves `stop()` does not diarize. No models.
 // ---------------------------------------------------------------------------
@@ -574,6 +574,7 @@ mod diarization {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: "0.0.0".into(),
         };
         let folder = writer.finalise(meta).expect("finalise");
@@ -601,7 +602,7 @@ mod diarization {
         }
     }
 
-    /// Diarization (driven via the `diarize_with_turns` seam)
+    /// Diarization (driven via the `label_speakers_with_turns` seam)
     /// overlays first-seen labels onto single-speaker segments, rewrites
     /// `transcript.json`, updates `metadata.json`'s `speaker_count` + `diarizer`,
     /// refreshes the index row, and emits `DiarizationComplete`, all without a
@@ -657,9 +658,9 @@ mod diarization {
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
-        orch.diarize_with_turns(&index, meeting_id, turns)
+        orch.label_speakers_with_turns(&index, meeting_id, Ok(turns))
             .await
-            .expect("diarize_with_turns must succeed");
+            .expect("label_speakers_with_turns must succeed");
 
         // 1. transcript.json rewritten with first-seen speaker_ids (7→A, 3→B).
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
@@ -708,6 +709,45 @@ mod diarization {
         assert!(got, "DiarizationComplete must be emitted");
     }
 
+    /// When diarization fails, the live transcript, its labels and the names stay
+    /// as they were, the error is returned and the progress indicator is cleared.
+    #[tokio::test]
+    async fn failed_labelling_leaves_the_live_transcript_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let orch = test_orchestrator(root.clone());
+        let mut event_rx = orch.subscribe_events();
+
+        let mut live = untimed_seg(0, 900, "hello");
+        live.speaker_id = Some("A".into());
+        let meeting_id = build_meeting_with_segments(&root, &[0.5f32; 16_000], &[live]);
+        let meeting_dir = root.join(meeting_id.0.to_string());
+        let transcript = std::fs::read(meeting_dir.join("transcript.json")).unwrap();
+        let metadata = std::fs::read(meeting_dir.join("metadata.json")).unwrap();
+        let index = MeetingIndex::open(":memory:").await.expect("open index");
+
+        let failure = AppError::Inference {
+            backend: "diarizer".into(),
+            context: "stub".into(),
+        };
+        let result = orch
+            .label_speakers_with_turns(&index, meeting_id, Err(failure))
+            .await;
+        assert!(matches!(result, Err(AppError::Inference { .. })));
+        assert_eq!(
+            std::fs::read(meeting_dir.join("transcript.json")).unwrap(),
+            transcript
+        );
+        assert_eq!(
+            std::fs::read(meeting_dir.join("metadata.json")).unwrap(),
+            metadata
+        );
+        let events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AppEvent::TranscriptReady { .. })));
+    }
+
     /// A mixed segment (two clusters, no words) stays one segment with its text
     /// and bounds, on its dominant speaker, with the other speaker recorded in
     /// `shared_speakers`.
@@ -745,9 +785,9 @@ mod diarization {
         let index = MeetingIndex::open(":memory:").await.expect("open index");
         index.rebuild_from_disk(&root).await.expect("seed index");
 
-        orch.diarize_with_turns(&index, meeting_id, turns)
+        orch.label_speakers_with_turns(&index, meeting_id, Ok(turns))
             .await
-            .expect("diarize_with_turns must succeed");
+            .expect("label_speakers_with_turns must succeed");
 
         let after = persistence::read_transcript(&meeting_dir).expect("read transcript after");
         assert_eq!(after.len(), 2);
@@ -761,12 +801,12 @@ mod diarization {
     /// diarization: it returns the meeting un-diarized (`speaker_count` 0,
     /// `diarizer` None), does NOT rewrite the transcript, and emits no
     /// `DiarizationComplete`. The on-stop pass is run in the BACKGROUND by
-    /// `ipc-bridge` (via [`Orchestrator::reprocess`]) AFTER the meeting is
+    /// `ipc-bridge` (via [`Orchestrator::label_speakers`]) AFTER the meeting is
     /// indexed, so a slow or hung diarization can never wedge `stop()` or hide
     /// the meeting (the original failure mode). `stop()` only surfaces the
     /// toggle via [`Orchestrator::diarization_enabled`] for ipc to act on; the
     /// actual diarize + persist + index path is covered by the
-    /// `diarize_with_turns` tests.
+    /// `label_speakers_with_turns` tests.
     #[tokio::test]
     async fn stop_with_diarization_enabled_is_decoupled_from_stop() {
         let _ = tracing_subscriber::fmt::try_init();

@@ -99,7 +99,7 @@
 //! from `stop()`: `stop()` finalises and returns the meeting un-diarized the
 //! instant it is on disk, and — when the user's `diarization_enabled` setting
 //! (surfaced via [`Orchestrator::diarization_enabled`]) is true — `ipc-bridge`
-//! spawns [`Orchestrator::reprocess`] in the background afterward, so a slow
+//! spawns [`Orchestrator::label_speakers`] in the background afterward, so a slow
 //! or hung diarization pass can never wedge `stop()` or hide the meeting.
 //!
 //! ## Offline surfaces
@@ -111,10 +111,12 @@
 //! - [`Orchestrator::re_transcribe`] — re-runs ASR over the stored
 //!   `audio.opus` through the same batched-VAD machinery the live path uses,
 //!   rewriting `transcript.json`. Also run as an automatic background repair
-//!   after `stop()` when the live transcript fell behind.
+//!   after `stop()` when the live transcript is incomplete.
 //! - [`Orchestrator::reprocess`] — re-transcribe THEN diarize under one
 //!   claim, so no `Idle` window opens between the two sub-steps. This is also
-//!   the post-stop pass.
+//!   the post-stop pass when the live transcript is incomplete.
+//! - [`Orchestrator::label_speakers`] — diarize the stored text without
+//!   transcribing again: the post-stop pass for a complete live transcript.
 //! - [`Orchestrator::transcribe_pcm_window`] and
 //!   [`Orchestrator::extract_segment_wav`] — read-only, take no offline claim
 //!   (safe during a live recording), and back the agent `relisten_section`
@@ -125,7 +127,7 @@
 //!   a `VoiceprintStore` passed in by `ipc-bridge`.
 //!
 //! All of these translate between the transcript's pause-EXCLUDING clock and
-//! the decoded audio's pause-INCLUDING clock via `runner::pcm_window_for_excluding_range`
+//! the decoded audio's pause-INCLUDING clock via `runner::read_audio_regions`
 //! (`pub(crate)`), and keep the `model-registry` resolution edge inside this
 //! crate so callers like `agent-tools` never reach `model-registry` directly.
 //!
@@ -133,7 +135,7 @@
 //!
 //! Test-only constructor and driver variants are consolidated behind one
 //! `#[cfg(any(test, feature = "test-source"))]` seam per production entry
-//! point (`re_transcribe_with_backend`, `diarize_with_turns`,
+//! point (`re_transcribe_with_backend`, `label_speakers_with_turns`,
 //! `transcribe_pcm_window_with_backend`, `start_with_streams_and_backend`),
 //! each delegating to the same inner implementation the production path uses
 //! with a caller-supplied `AsrBackend`/turns stub in place of a resolved
@@ -877,6 +879,7 @@ impl Orchestrator {
             processing: Default::default(),
             recording_started: true,
             deletion,
+            pauses: None,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
         };
 
@@ -988,9 +991,10 @@ impl Orchestrator {
         // instant the recording is on disk and the recorder is back to `Idle`,
         // so the `stop_recording` command can index it immediately — in-session
         // visibility no longer waits on diarization. When `diarization_enabled`
-        // is set, `ipc-bridge` spawns `Orchestrator::reprocess` in the
-        // background; that pass re-writes the transcript + metadata, refreshes
-        // the index row, and emits `AppEvent::DiarizationComplete` when done. A
+        // is set, `ipc-bridge` spawns `Orchestrator::label_speakers` (or
+        // `reprocess`, when the live text is incomplete) in the background; that
+        // pass re-writes the transcript + metadata, refreshes the index row, and
+        // emits `AppEvent::DiarizationComplete` when done. A
         // slow or hung diarization can therefore never wedge `stop()` or hide
         // the meeting (the original failure mode). See
         // `architecture/components.md`, orchestrator "on-stop diarization".
@@ -1046,7 +1050,7 @@ impl Orchestrator {
 
     /// Whether the on-stop diarization pass should run (the user's
     /// `diarization_enabled` setting). `ipc-bridge` reads this after `stop()` to
-    /// decide whether to spawn the background [`Self::reprocess`] pass; the
+    /// decide whether to spawn the background [`Self::label_speakers`] pass; the
     /// decision lives here so the orchestrator stays the single owner of the
     /// settings read, but the *execution* is decoupled from `stop()`.
     pub fn diarization_enabled(&self) -> bool {
@@ -1083,12 +1087,11 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Take (read + reset) whether the most recent `stop()`'s live transcript
-    /// was incomplete — the drop-oldest flush queue lost audio during recording,
-    /// or the stop-time ASR drain timed out. `ipc-bridge` calls this once after
-    /// `stop()`; when true it runs a background re-transcribe of the complete
-    /// `audio.opus` (the authoritative repair, since the audio is fully captured
-    /// regardless of live-ASR speed). Read-and-reset so it is consumed once.
+    /// Take (read + reset) whether the most recent `stop()`'s live transcript was
+    /// incomplete: some recorded speech was dropped, failed to transcribe or was
+    /// not written. `ipc-bridge` calls this once after `stop()`; when true it
+    /// re-transcribes the complete `audio.opus`, and when false it keeps the live
+    /// text. Read-and-reset so it is consumed once.
     pub fn take_transcript_incomplete(&self) -> bool {
         self.last_transcript_incomplete
             .swap(false, Ordering::AcqRel)
@@ -1204,7 +1207,7 @@ impl Orchestrator {
                 // Decode pause-INCLUDING PCM. `persistence` owns the
                 // `audio.incomplete` sidecar marking for a truncated prefix; a
                 // partial transcript never supplies a duration (0065).
-                let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?.pcm;
+                let (audio, regions) = runner::read_audio_regions(&meeting_dir_for_blocking)?;
 
                 // Build the production ASR backend for the routed engine.
                 // `init_asr_backend` is async; drive it on a current-thread runtime
@@ -1229,7 +1232,13 @@ impl Orchestrator {
                     }
                 };
 
-                runner::re_transcribe_buffer(&pcm, runtime.as_mut(), &event_tx, meeting_id)
+                runner::re_transcribe_buffer(
+                    &audio.pcm,
+                    &regions,
+                    runtime.as_mut(),
+                    &event_tx,
+                    meeting_id,
+                )
             }),
         )
         .await
@@ -1302,6 +1311,71 @@ impl Orchestrator {
         let result = self.reprocess_claimed(index, meeting_id, mode).await;
         self.release_offline().await;
         result
+    }
+
+    /// Label the speakers of the stored transcript without transcribing again.
+    ///
+    /// The post-stop pass for a complete live transcript. Clears `speaker_names`
+    /// like [`Self::reprocess`]. A transcript without text is left as it is. When
+    /// diarization fails the stored transcript is unchanged and the error is
+    /// returned.
+    ///
+    /// # Errors
+    ///
+    /// - `AppError::InvalidInput` if a recording is in progress / another offline
+    ///   op holds the claim.
+    /// - `AppError::ModelLoad` / `AppError::Inference` if the diarization model is
+    ///   unavailable or fails.
+    pub async fn label_speakers(
+        &self,
+        index: &MeetingIndex,
+        meeting_id: MeetingId,
+    ) -> AppResult<()> {
+        self.claim_offline(meeting_id).await?;
+        let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
+        let result = self
+            .label_speakers_claimed(
+                index,
+                meeting_id,
+                &meeting_dir,
+                self.speaker_turns(meeting_id, &meeting_dir),
+            )
+            .await;
+        self.release_offline().await;
+        result
+    }
+
+    /// The label-only body, run while the offline claim is held. `turns` is not
+    /// polled when there is no text to label.
+    async fn label_speakers_claimed(
+        &self,
+        index: &MeetingIndex,
+        meeting_id: MeetingId,
+        meeting_dir: &std::path::Path,
+        turns: impl std::future::Future<Output = AppResult<Vec<SpeakerTurn>>>,
+    ) -> AppResult<()> {
+        let dir = meeting_dir.to_path_buf();
+        let segments = tokio::task::spawn_blocking(move || persistence::read_transcript(&dir))
+            .await
+            .map_err(|e| AppError::Internal {
+                context: format!("label_speakers transcript read join failed: {e}"),
+            })??;
+        if segments.iter().all(|s| s.text.trim().is_empty()) {
+            return Ok(());
+        }
+        let pre_snapshot = self
+            .capture_reprocess_snapshot(meeting_id, meeting_dir)
+            .await;
+        let turns = match turns.await {
+            Ok(turns) => turns,
+            Err(e) => {
+                // Clears the progress indicator.
+                self.emit(AppEvent::TranscriptReady { meeting_id });
+                return Err(e);
+            }
+        };
+        self.label_and_finalise(index, meeting_id, meeting_dir, segments, turns, pre_snapshot)
+            .await
     }
 
     /// Enrol a speaker voiceprint for `label` in `meeting_id` into `store`.
@@ -1426,7 +1500,8 @@ impl Orchestrator {
 
                 // `persistence` owns the `audio.incomplete` sidecar marking for a
                 // truncated prefix; the enrolment path consumes the PCM as-is.
-                let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
+                let (audio, regions) = runner::read_audio_regions(&meeting_dir)?;
+                let pcm = audio.pcm;
                 let segments = persistence::read_transcript(&meeting_dir)?;
 
                 // §2.3.1 word-level selection: only genuine word timings of
@@ -1434,8 +1509,6 @@ impl Orchestrator {
                 // kept clear of other/unattributed/shared speech, pooled into
                 // clips of at least 1.0 s. An untimed segment contributes nothing.
                 // No surviving clip means abstain: no centroid, no profile write.
-                // The pause scan runs ONCE for the meeting (B2).
-                let regions = runner::pause_excluding_segments(&pcm);
                 let windows = voiceprint_windows_for_label(&pcm, &regions, &segments, &label_clone);
 
                 if windows.is_empty() {
@@ -1964,7 +2037,7 @@ impl Orchestrator {
     /// `start_ms`/`end_ms` are **transcript timestamps** (the pause-EXCLUDING
     /// `Segment` clock — the only timeline an agent reading a transcript has).
     /// The mapping onto the pause-INCLUDING decoded PCM is documented in
-    /// [`pcm_window_for_excluding_range`].
+    /// [`runner::excluding_range_to_pcm_slice`].
     ///
     /// Resolution of the ASR backend stays inside the orchestrator (it owns the
     /// `model-registry` edge); `agent-tools` never reaches `model-registry`.
@@ -2028,7 +2101,7 @@ impl Orchestrator {
         match tokio::time::timeout(
             budget,
             tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-                let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
+                let (audio, regions) = runner::read_audio_regions(&meeting_dir)?;
 
                 // Build the production ASR backend for the routed engine on a
                 // current-thread runtime (model resolution is the only async step),
@@ -2051,7 +2124,13 @@ impl Orchestrator {
                     }
                 };
 
-                transcribe_pcm_window_blocking(&pcm, backend.as_mut(), start_ms, end_ms)
+                transcribe_pcm_window_blocking(
+                    &audio.pcm,
+                    &regions,
+                    backend.as_mut(),
+                    start_ms,
+                    end_ms,
+                )
             }),
         )
         .await
@@ -2076,7 +2155,7 @@ impl Orchestrator {
     /// Unlike [`Self::transcribe_pcm_window`] this runs **no inference**: it
     /// decodes `audio.opus`, maps the pause-EXCLUDING `[start_ms, end_ms)`
     /// transcript window onto the pause-INCLUDING PCM via
-    /// [`runner::pcm_window_for_excluding_range`] (same clamp-across-a-pause
+    /// [`runner::excluding_range_to_pcm_slice`] (same clamp-across-a-pause
     /// rule), and returns a WAV of exactly that slice. Serving a pre-cut WAV lets
     /// the webview play the clip start-to-finish with no seeking, so the Ogg
     /// granule-position non-conformance (#0024) and container quirks never enter
@@ -2166,10 +2245,7 @@ impl Orchestrator {
                         }
                     })?;
                     let (decoded, regions) = tokio::task::spawn_blocking(move || {
-                        persistence::read_audio_pcm(&meeting_dir).map(|audio| {
-                            let regions = runner::pause_excluding_segments(&audio.pcm);
-                            (audio, regions)
-                        })
+                        runner::read_audio_regions(&meeting_dir)
                     })
                     .await
                     .map_err(|e| AppError::Internal {
@@ -2247,9 +2323,10 @@ impl Orchestrator {
 
         let cancel = diarizer.cancel_token();
         let run = tokio::task::spawn_blocking(move || -> AppResult<Vec<SpeakerTurn>> {
-            let mut pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
+            let (audio, regions) = runner::read_audio_regions(&meeting_dir)?;
+            let mut pcm = audio.pcm;
             // Turn times must be on the transcript clock.
-            runner::remove_pauses(&mut pcm);
+            runner::remove_pauses(&mut pcm, &regions);
             diarizer.compute_turns(&pcm, 16_000)
         });
         let budget = retranscribe_timeout(recording_duration_for_budget(duration_ms));
@@ -2588,9 +2665,9 @@ impl Orchestrator {
                     std::path::Path::new(&emb_dir),
                 )?;
                 let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
-                let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?.pcm;
-                // ONE pause scan for the whole meeting (B2), shared across every label.
-                let regions = runner::pause_excluding_segments(&pcm);
+                // Shared across every label.
+                let (audio, regions) = runner::read_audio_regions(&meeting_dir_owned)?;
+                let pcm = audio.pcm;
 
                 let mut clusters = Vec::new();
 
@@ -2925,10 +3002,9 @@ impl Orchestrator {
 
             let emb_onnx = runner::embedding_weights(registry.model_entry(&emb_id)?, std::path::Path::new(&emb_dir))?;
             let extractor = diarizer::VoiceprintExtractor::open(&emb_onnx)?;
-            let pcm = persistence::read_audio_pcm(&meeting_dir_owned)?.pcm;
-            // ONE pause scan for the whole meeting (B2), shared across both loops
-            // below (old labels, then fresh labels).
-            let regions = runner::pause_excluding_segments(&pcm);
+            // Shared across both loops below (old labels, then fresh labels).
+            let (audio, regions) = runner::read_audio_regions(&meeting_dir_owned)?;
+            let pcm = audio.pcm;
 
             // Build an ephemeral gallery from the old named labels.
             // Each old label becomes a `StoredVoiceprint` (with a placeholder
@@ -3118,18 +3194,19 @@ impl Orchestrator {
 /// drive it with a stub backend).
 ///
 /// The pause-clock mapping (and its clamp-at-pause decision) lives in
-/// [`runner::pcm_window_for_excluding_range`]. The backend stamps each returned
+/// [`runner::excluding_range_to_pcm_slice`]. The backend stamps each returned
 /// segment at the start of the chunk it is handed (`AudioChunk::start_ms`, with
 /// word offsets absolutized from it), so we set the chunk's `start_ms` to the
 /// requested `start_ms` and the returned segments land on the meeting timeline
 /// directly.
 fn transcribe_pcm_window_blocking(
     pcm: &[f32],
+    regions: &[runner::KeptRegion],
     backend: &mut dyn minutist_common::AsrBackend,
     start_ms: u64,
     end_ms: u64,
 ) -> AppResult<Vec<Segment>> {
-    let range = runner::pcm_window_for_excluding_range(pcm, start_ms, end_ms).ok_or_else(|| {
+    let range = runner::excluding_range_to_pcm_slice(regions, start_ms, end_ms).ok_or_else(|| {
         AppError::InvalidInput {
             context: format!(
                 "relisten window [{start_ms}, {end_ms}) ms is outside the recorded audio"
@@ -3642,9 +3719,15 @@ impl Orchestrator {
         let meeting_dir_for_blocking = meeting_dir.to_path_buf();
 
         tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-            let pcm = persistence::read_audio_pcm(&meeting_dir_for_blocking)?.pcm;
+            let (audio, regions) = runner::read_audio_regions(&meeting_dir_for_blocking)?;
             let mut backend = backend;
-            runner::re_transcribe_buffer(&pcm, backend.as_mut(), &event_tx, meeting_id)
+            runner::re_transcribe_buffer(
+                &audio.pcm,
+                &regions,
+                backend.as_mut(),
+                &event_tx,
+                meeting_id,
+            )
         })
         .await
         .map_err(|e| AppError::Internal {
@@ -3652,25 +3735,21 @@ impl Orchestrator {
         })?
     }
 
-    /// Offline diarization driven by caller-supplied turns on the transcript
-    /// clock: the model-free seam over `label_and_finalise`.
+    /// [`Self::label_speakers`] with caller-supplied turns on the transcript
+    /// clock, or a diarization failure, in place of the model.
     ///
     /// Available only under the `test-source` feature.
-    pub async fn diarize_with_turns(
+    pub async fn label_speakers_with_turns(
         &self,
         index: &MeetingIndex,
         meeting_id: MeetingId,
-        turns: Vec<SpeakerTurn>,
+        turns: AppResult<Vec<SpeakerTurn>>,
     ) -> AppResult<()> {
         self.claim_offline(meeting_id).await?;
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
-        let result = match persistence::read_transcript(&meeting_dir) {
-            Ok(segments) => {
-                self.label_and_finalise(index, meeting_id, &meeting_dir, segments, turns, None)
-                    .await
-            }
-            Err(e) => Err(e),
-        };
+        let result = self
+            .label_speakers_claimed(index, meeting_id, &meeting_dir, std::future::ready(turns))
+            .await;
         self.release_offline().await;
         result
     }
@@ -3725,7 +3804,7 @@ impl Orchestrator {
     /// mirroring [`Self::re_transcribe_with_backend`] for the relisten path.
     ///
     /// Decodes the meeting's `audio.opus` to pause-INCLUDING PCM, applies the
-    /// SAME pause-clock window mapping ([`runner::pcm_window_for_excluding_range`])
+    /// SAME pause-clock window mapping ([`runner::excluding_range_to_pcm_slice`])
     /// the production path uses, and runs the injected `backend` over the slice —
     /// without a ~1 GB ASR model. Read-only (no claim, no transcript rewrite),
     /// exactly like the production method.
@@ -3747,9 +3826,15 @@ impl Orchestrator {
         }
         let meeting_dir = self.persistence_root.join(meeting_id.0.to_string());
         tokio::task::spawn_blocking(move || -> AppResult<Vec<Segment>> {
-            let pcm = persistence::read_audio_pcm(&meeting_dir)?.pcm;
+            let (audio, regions) = runner::read_audio_regions(&meeting_dir)?;
             let mut backend = backend;
-            transcribe_pcm_window_blocking(&pcm, backend.as_mut(), start_ms, end_ms)
+            transcribe_pcm_window_blocking(
+                &audio.pcm,
+                &regions,
+                backend.as_mut(),
+                start_ms,
+                end_ms,
+            )
         })
         .await
         .map_err(|e| AppError::Internal {

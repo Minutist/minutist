@@ -94,6 +94,7 @@ pub fn build_meeting(
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.0.0".into(),
     };
     let folder = writer.finalise(meta).expect("finalise");

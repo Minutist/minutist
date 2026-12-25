@@ -369,6 +369,7 @@ fn write_synthetic_meeting(
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.0.0".into(),
     };
     let meta_json = serde_json::to_vec_pretty(&meta).expect("serialise metadata");
@@ -1179,26 +1180,24 @@ fn translate_meeting_blocking_writes_all_segments_to_sidecar() {
 // by a recording closure that injects per-pass results.
 // -----------------------------------------------------------------------
 
-/// Gating + ordering: no flags → no passes; a transcript-incomplete OR a
-/// diarize-enabled flag adds the ONE reprocess pass (the merged op
-/// re-transcribes then diarizes internally); all → reprocess BEFORE summarise
-/// (so summarise sees the final transcript, #68).
+/// Gating + ordering: no flags → no passes; an incomplete transcript is
+/// transcribed again (which also diarizes), whether or not diarization is on; a
+/// complete one is only diarized. Either runs BEFORE summarise (so summarise sees
+/// the final transcript, #68).
 #[test]
 fn post_stop_passes_gates_and_orders() {
     assert_eq!(post_stop_passes(false, false, false), vec![]);
-    // Either reprocess trigger alone collapses to the single pass.
     assert_eq!(
         post_stop_passes(true, false, false),
         vec![PostStopPass::Reprocess]
     );
     assert_eq!(
-        post_stop_passes(false, true, false),
-        vec![PostStopPass::Reprocess]
-    );
-    // Both triggers still yield exactly one reprocess pass (no duplicate).
-    assert_eq!(
         post_stop_passes(true, true, false),
         vec![PostStopPass::Reprocess]
+    );
+    assert_eq!(
+        post_stop_passes(false, true, true),
+        vec![PostStopPass::LabelSpeakers, PostStopPass::Summarise]
     );
     assert_eq!(
         post_stop_passes(false, false, true),
@@ -1388,8 +1387,8 @@ async fn run_post_stop_passes_failure_does_not_abort_later_passes() {
         run_post_stop_passes(&passes, MeetingId::new(), |pass| {
             calls.push(pass);
             let result = match pass {
-                PostStopPass::Reprocess => Err(first_err.take().expect("one reprocess call")),
                 PostStopPass::Summarise => Ok(()),
+                _ => Err(first_err.take().expect("one pass before summarise")),
             };
             async move { result }
         })

@@ -169,6 +169,7 @@ async fn seed_meeting(
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.0.0".to_string(),
     };
     notes_crdt::write_metadata(&dir, &meta).expect("write metadata");

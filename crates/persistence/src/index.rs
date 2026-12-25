@@ -583,6 +583,7 @@ fn synthesize_metadata(folder: &Path, meeting_id: MeetingId) -> Result<(), Error
         collection_id: None,
         // Left empty: recovery also fires for a synced folder whose files landed
         // without metadata, so these values must not be published to peers.
+        pauses: None,
         app_version: String::new(),
         // A recovered local recording; the lifecycle field defaults to the
         // local-processed state (owned by the sync/producer-gate work).

@@ -35,25 +35,16 @@ use super::*;
 /// pause-excluding timeline.
 ///
 /// To produce timestamps that match the live ones, the offline feeder must
-/// reproduce that pause-excluding clock. Pause boundaries are **not** persisted
-/// anywhere (`MeetingMeta` has no pause map), but the encoder-synthesised pause
-/// padding is recoverable from the audio itself: it is a contiguous run of
-/// near-silent samples far longer than any natural inter-utterance gap (a user
-/// pause is typically many seconds; the live accumulator never zero-pads more
-/// than `MAX_GAP_MS`). The feeder therefore detects long near-silent runs
-/// (`PAUSE_*` constants below), **skips** them, and feeds only the non-pause
-/// audio to the VAD with a clock that advances over kept audio only — exactly
-/// reconstructing the pause-excluding capture clock. Combined with the
+/// reproduce that pause-excluding clock. `regions` locates the non-pause audio
+/// ([`read_audio_regions`]); the feeder skips everything else and feeds the VAD
+/// with a clock that advances over kept audio only. Combined with the
 /// VAD-realignment fix (#3) this yields `Segment::start_ms` matching the live
 /// path within frame tolerance.
-///
-/// Natural quiet gaps (mic live, room quiet) are NOT skipped: they are below the
-/// `PAUSE_MIN_MS` length threshold, so they stay on the timeline just as the
-/// live capture clock counts them.
 ///
 /// Returns all produced segments in start-time order.
 pub(crate) fn re_transcribe_buffer(
     pcm: &[f32],
+    regions: &[KeptRegion],
     backend: &mut dyn AsrBackend,
     event_tx: &broadcast::Sender<AppEvent>,
     meeting_id: MeetingId,
@@ -72,15 +63,11 @@ pub(crate) fn re_transcribe_buffer(
     let mut acc = Accumulator::new();
     let mut produced: Vec<Segment> = Vec::new();
 
-    // Build the pause-excluding feed: the kept (non-pause) sample ranges, each
-    // tagged with its start offset on the pause-EXCLUDING clock.
-    let kept = pause_excluding_segments(pcm);
-
     // Live-test UX T4(a): determinate progress = kept samples FED to the VAD so
     // far / total kept samples. Counted on the kept feed (not raw `pcm`) so the
     // skipped pause padding does not stall the bar; emitted per accumulator flush
     // (the natural cadence at which produced segments stream out).
-    let total_kept_samples: usize = kept.iter().map(|r| r.src_end - r.src_start).sum();
+    let total_kept_samples: usize = regions.iter().map(|r| r.src_end - r.src_start).sum();
     let mut samples_fed: usize = 0;
     // Emit a 0.0 start so the UI shows the bar immediately rather than waiting
     // for the first flush (which can be seconds of inference away).
@@ -89,8 +76,8 @@ pub(crate) fn re_transcribe_buffer(
     // 1600 samples = 100 ms at 16 kHz — the same batch granularity the live
     // feeder uses, so VAD framing is identical to the live path.
     const BATCH_SAMPLES: usize = 1600;
-    let n_regions = kept.len();
-    for (region_idx, region) in kept.iter().enumerate() {
+    let n_regions = regions.len();
+    for (region_idx, region) in regions.iter().enumerate() {
         let region_pcm = &pcm[region.src_start..region.src_end];
         // `start_ms` runs on the pause-EXCLUDING clock: it begins at the
         // region's excluding-offset and advances only over kept audio. At a
@@ -141,15 +128,11 @@ pub(crate) fn re_transcribe_buffer(
         }
 
         // Pause boundary (between kept regions): close any in-progress VAD
-        // segment here and reset the chunker before the next region. The
-        // skipped ≥`PAUSE_MIN_MS` silence WOULD have closed the segment in the
-        // live path (its hangover fires on ≥720 ms of silence); because the
-        // offline feeder skips that silence to reconstruct the pause-EXCLUDING
-        // clock, it must close the segment explicitly — otherwise the VAD,
-        // seeing the pre-pause region's last speech sample immediately followed
-        // by the post-pause region's first, MERGES the two utterances into one
-        // segment with the pre-pause start time (TIMELINE-DRIFT #4: the offline
-        // segmentation must match the live path's, which splits at the pause).
+        // segment here and reset the chunker before the next region, as the live
+        // path does when the user pauses. Without it the VAD, seeing the pre-pause
+        // region's last speech sample immediately followed by the post-pause
+        // region's first, MERGES the two utterances into one segment with the
+        // pre-pause start time (TIMELINE-DRIFT #4).
         if region_idx + 1 < n_regions {
             match vad.flush_end_of_stream() {
                 Ok(events) => {

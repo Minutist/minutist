@@ -49,6 +49,7 @@ pub fn create_draft(root: &Path, meeting_id: MeetingId) -> AppResult<MeetingFold
         processing: Default::default(),
         recording_started: false,
         deletion: Default::default(),
+        pauses: None,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     };
 
@@ -245,7 +246,9 @@ impl MeetingWriter {
 
     /// Finalise the recording: flush the encoder, finalise the transcript,
     /// write `metadata.json`, and return the `MeetingFolder` handle.
-    pub fn finalise(mut self, meta: MeetingMeta) -> AppResult<MeetingFolder> {
+    ///
+    /// `meta.pauses` is replaced with the pauses of this recording.
+    pub fn finalise(mut self, mut meta: MeetingMeta) -> AppResult<MeetingFolder> {
         let encoder =
             self.encoder
                 .take()
@@ -253,9 +256,10 @@ impl MeetingWriter {
                     context: "MeetingWriter already finalised".to_string(),
                 })?;
 
-        encoder
+        let pauses = encoder
             .finalise()
             .map_err(minutist_common::AppError::from)?;
+        meta.pauses = Some(pauses);
 
         tracing::info!(
             target: "persistence",
@@ -300,6 +304,7 @@ impl MeetingWriter {
             notes_crdt::meta_crdt::set_title(doc, &meta.title);
             notes_crdt::meta_crdt::set_ended_at(doc, meta.ended_at.as_deref());
             notes_crdt::meta_crdt::set_duration_ms(doc, meta.duration_ms);
+            notes_crdt::meta_crdt::set_pauses(doc, meta.pauses.as_ref());
             notes_crdt::meta_crdt::set_speaker_count(doc, meta.speaker_count);
             notes_crdt::meta_crdt::set_asr_model(doc, meta.asr_model.as_ref());
             notes_crdt::meta_crdt::set_llm_model(doc, meta.llm_model.as_ref());

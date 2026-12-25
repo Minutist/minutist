@@ -24,7 +24,7 @@
 //!
 //! Carried (authored, converges): `title`, `started_at`, `ended_at`,
 //! `duration_ms`, `speaker_count`, `audio_format`, `asr_model`, `llm_model`,
-//! `diarizer`, `speaker_names`. NOT carried (per-peer or local, synced by their
+//! `diarizer`, `speaker_names`, `pauses`. NOT carried (per-peer or local, synced by their
 //! own mechanism or intentionally device-local): `processing` (the lifecycle,
 //! synced via the discovery exchange + `merge_processing`), `collection_id`
 //! (local-authoritative), `notes_format`, `uuid` (the folder name), `app_version`.
@@ -33,7 +33,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use minutist_common::fs::write_atomic;
-use minutist_common::{AppResult, AudioFormat, MeetingId, MeetingMeta, ModelDescriptor};
+use minutist_common::{
+    AppResult, AudioFormat, AudioPause, MeetingId, MeetingMeta, ModelDescriptor,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use yrs::{Any, Doc, Map, MapRef, Out, ReadTxn, Transact, TransactionMut};
@@ -44,7 +46,7 @@ use yrs::{Any, Doc, Map, MapRef, Out, ReadTxn, Transact, TransactionMut};
 const META_MAP: &str = "meta";
 
 // Map keys. Scalars are stored as their `yrs::Any` type; the structured fields
-// (`audio_format`, the model descriptors, `speaker_names`) as a serde-JSON string
+// (`audio_format`, the model descriptors, `speaker_names`, `pauses`) as a serde-JSON string
 // value — each is a single independent LWW register.
 const K_TITLE: &str = "title";
 const K_STARTED_AT: &str = "started_at";
@@ -56,6 +58,7 @@ const K_ASR_MODEL: &str = "asr_model";
 const K_LLM_MODEL: &str = "llm_model";
 const K_DIARIZER: &str = "diarizer";
 const K_SPEAKER_NAMES: &str = "speaker_names";
+const K_PAUSES: &str = "pauses";
 
 /// Mirror the authored descriptive fields of `meta` into `doc`'s meta map.
 ///
@@ -96,6 +99,7 @@ pub fn write_descriptive(doc: &Doc, meta: &MeetingMeta) {
         Some(&meta.speaker_names)
     };
     put_json(&mut txn, &map, K_SPEAKER_NAMES, names);
+    put_json(&mut txn, &map, K_PAUSES, meta.pauses.as_ref());
 }
 
 // --- granular single-key setters (for EDITS after capture) ------------------
@@ -138,6 +142,13 @@ pub fn set_ended_at(doc: &Doc, ended_at: Option<&str>) {
     let map = doc.get_or_insert_map(META_MAP);
     let mut txn = doc.transact_mut();
     put_opt_str(&mut txn, &map, K_ENDED_AT, ended_at);
+}
+
+/// Set where the recording was paused, known once capture ends.
+pub fn set_pauses(doc: &Doc, pauses: Option<&Vec<AudioPause>>) {
+    let map = doc.get_or_insert_map(META_MAP);
+    let mut txn = doc.transact_mut();
+    put_json(&mut txn, &map, K_PAUSES, pauses);
 }
 
 /// Set the recording duration in milliseconds.
@@ -300,6 +311,9 @@ pub fn project_into_meta(doc: &Doc, meta: &mut MeetingMeta) -> bool {
     }
     if let Some(names) = get_json::<BTreeMap<String, String>>(&map, &txn, K_SPEAKER_NAMES) {
         meta.speaker_names = names;
+    }
+    if let Some(pauses) = get_json::<Vec<AudioPause>>(&map, &txn, K_PAUSES) {
+        meta.pauses = Some(pauses);
     }
 
     let after = serde_json::to_value(&*meta).ok();
@@ -502,6 +516,10 @@ mod tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: Some(vec![AudioPause {
+                start_sample: 16_000,
+                end_sample: 48_000,
+            }]),
             app_version: "0.1.0".to_string(),
         }
     }
@@ -538,6 +556,7 @@ mod tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: String::new(),
         }
     }
@@ -563,6 +582,7 @@ mod tests {
         assert_eq!(dst.audio_format.sample_rate, 44_100);
         assert_eq!(dst.asr_model.as_ref().unwrap().name, "parakeet");
         assert_eq!(dst.speaker_names.get("A").map(String::as_str), Some("Andrew"));
+        assert_eq!(dst.pauses, src.pauses);
         // Per-peer / local fields preserved — NOT clobbered by the projection:
         assert_eq!(dst.uuid, src.uuid);
         assert_eq!(dst.processing, placeholder_processing);

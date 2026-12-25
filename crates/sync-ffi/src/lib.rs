@@ -954,6 +954,7 @@ fn save_captured_to(
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
         };
         notes_crdt::write_metadata(&folder, &meta)?;
@@ -1435,6 +1436,7 @@ mod tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: "0.0.0".into(),
         };
         notes_crdt::write_metadata(&folder, &meta).expect("write meta");

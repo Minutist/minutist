@@ -63,6 +63,7 @@ fn write_synthetic_meeting(root: &Path, title: &str, first_text: &str) -> Meetin
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.0.0".into(),
     };
     std::fs::write(

@@ -59,34 +59,7 @@ fn seg(start_ms: u64, end_ms: u64, label: &str) -> Segment {
 // 1. Model-free: clock-mapper plumbing (DEFAULT suite)
 // ---------------------------------------------------------------------------
 
-/// A pause-EXCLUDING segment maps correctly through `pcm_window_for_excluding_range`
-/// even when the PCM contains an encoder-silence pause.
-///
-/// Constructs a three-part PCM buffer:
-///   - Region A: 500 ms of "speech" samples (non-zero, non-silent).
-///   - Pause:    5 000 ms of zero-amplitude samples (> PAUSE_MIN_MS = 4 000 ms,
-///               so the pause detector strips them from the excluding timeline).
-///   - Region B: 500 ms of "speech" samples.
-///
-/// On the pause-EXCLUDING clock:
-///   - Region A covers [0, 500) ms.
-///   - Region B starts at 500 ms (the pause is subtracted).
-///
-/// We encode this as `audio.opus` via `MeetingWriter`, read it back with
-/// `persistence::read_audio_pcm` (which returns the pause-INCLUDING decoded
-/// buffer), then write a transcript segment whose `start_ms = 500` (on the
-/// excluding clock, pointing into Region B) and assert that
-/// `enrol_voiceprint` can be called without panicking AND that when the
-/// model is absent (the default suite) the function returns `Ok(None)`
-/// (model-not-available skip path), not an error.
-///
-/// The secondary assertion — that the clock mapper yields a slice pointing
-/// into Region B rather than the pause — is verified by checking the
-/// mapped PCM slice directly via the public `runner::pcm_window_for_excluding_range`.
-/// Because that function is `pub(crate)`, we drive it indirectly by
-/// observing that `enrol_voiceprint` returns `Ok(None)` (clean skip) and
-/// does NOT return `Err` (which would indicate an incorrect slice was passed
-/// to the extractor or a crash in the mapper).
+/// Without the embedding model, enrolment is skipped, not failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn enrol_voiceprint_skips_when_model_absent_and_does_not_panic() {
     let _ = tracing_subscriber::fmt::try_init();
@@ -94,37 +67,8 @@ async fn enrol_voiceprint_skips_when_model_absent_and_does_not_panic() {
     let root = dir.path().to_path_buf();
     let orch = Arc::new(test_orchestrator(root.clone()));
 
-    const SR: usize = 16_000;
-    const SPEECH_MS: usize = 2_000; // 2 s — above the 1.0 s minimum
-    const PAUSE_MS: usize = 5_000; // > PAUSE_MIN_MS (4 000 ms)
-
-    let speech_samples = SPEECH_MS * SR / 1000;
-    let pause_samples = PAUSE_MS * SR / 1000;
-
-    // Region A: non-zero speech-like samples.
-    let region_a: Vec<f32> = (0..speech_samples)
-        .map(|i| 0.1 * ((i as f32).sin()))
-        .collect();
-    // Pause: exact zero (the encoder synthesises zero frames for pauses).
-    let pause: Vec<f32> = vec![0.0f32; pause_samples];
-    // Region B: different non-zero speech-like samples.
-    let region_b: Vec<f32> = (0..speech_samples)
-        .map(|i| 0.1 * ((i as f32 * 1.5).sin()))
-        .collect();
-
-    let mut samples = Vec::with_capacity(region_a.len() + pause.len() + region_b.len());
-    samples.extend_from_slice(&region_a);
-    samples.extend_from_slice(&pause);
-    samples.extend_from_slice(&region_b);
-
-    // On the pause-EXCLUDING clock:
-    //   Region A: [0, SPEECH_MS) ms
-    //   Region B: [SPEECH_MS, SPEECH_MS*2) ms  (pause is not counted)
-    let excl_region_b_start = SPEECH_MS as u64;
-    let excl_region_b_end = (SPEECH_MS * 2) as u64;
-
-    // A word-timed segment for "A" inside Region B on the pause-excluding clock.
-    let transcript = vec![seg(excl_region_b_start, excl_region_b_end, "A")];
+    let samples = load_fixture_wav();
+    let transcript = vec![seg(0, 2_000, "A")];
     let meeting_id = build_meeting(&root, "Enrol test meeting", &samples, &transcript, &[]);
 
     // Open an in-memory VoiceprintStore.
@@ -134,8 +78,7 @@ async fn enrol_voiceprint_skips_when_model_absent_and_does_not_panic() {
 
     // The test orchestrator has an empty ModelRegistry (no models available),
     // so `enrol_voiceprint` must return `Ok(None)` (model-not-available skip)
-    // and must NOT return `Err` or panic — proving the clock-mapper path and
-    // the §2.3.1 word-level selection both execute without crashing.
+    // and must NOT return `Err` or panic.
     let result = orch
         .enrol_voiceprint(meeting_id, "A".into(), "Alice".into(), &store)
         .await;
@@ -521,6 +464,13 @@ async fn enrol_voiceprint_maps_post_pause_segment_correctly() {
 
     let transcript = vec![seg(excl_region_b_start, excl_region_b_end, "A")];
     let meeting_id = build_meeting(&root, "Enrol test meeting", &pcm, &transcript, &[]);
+    persistence::meeting_ops::update_metadata(&root, meeting_id, |meta| {
+        meta.pauses = Some(vec![minutist_common::AudioPause {
+            start_sample: speech_samples as u64,
+            end_sample: (speech_samples + pause_samples) as u64,
+        }]);
+    })
+    .expect("save the pause");
 
     let vp_store = VoiceprintStore::open(":memory:")
         .await

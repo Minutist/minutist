@@ -9,7 +9,7 @@
 //! Stays inside `orchestrator` rather than the `diarizer` crate because it is
 //! genuinely an orchestration layer: it reads `persistence` and drives
 //! `orchestrator`'s own pause-clock helpers
-//! (`runner::pause_excluding_segments` et al.). `diarizer` itself stays free of
+//! (`runner::read_audio_regions` et al.). `diarizer` itself stays free of
 //! `persistence` (see `architecture/components.md`, "diarizer").
 
 use diarizer::SpeakerTurn;
@@ -323,7 +323,7 @@ fn close_run(run: &mut Vec<TimedWord>) -> TimedWord {
 /// → incl clock mapper against the caller's precomputed `regions`, collecting
 /// the non-empty PCM windows.
 ///
-/// `regions` is one [`runner::pause_excluding_segments`] scan for the whole
+/// `regions` comes from one [`runner::read_audio_regions`] for the whole
 /// meeting, computed ONCE by the caller and shared across every label's
 /// mapping — the O(samples) scan must not re-run per clip (B2). Every clip is
 /// already word-attributed and at least [`MIN_VOICEPRINT_CLIP_MS`] long; a clip

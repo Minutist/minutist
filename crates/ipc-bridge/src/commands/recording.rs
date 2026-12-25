@@ -232,23 +232,20 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
     // visible, so any heavy passes run OFF the stop path (a slow/hung pass can
     // never wedge stop or hide the meeting). Up to two passes run, in order, in
     // one fire-and-forget task:
-    //   1. Reprocess (FR — ASR repair + FR-11 diarize): pushed when the live
-    //      transcript fell behind (drop-oldest loss during recording, or a
-    //      stop-drain timeout) OR diarization is enabled. `Orchestrator::reprocess`
-    //      takes ONE offline claim and re-runs ASR over the COMPLETE `audio.opus`
-    //      — the authoritative transcript, since the audio is captured in full
-    //      regardless of live-ASR speed — then (when diarization is on) diarizes
-    //      the repaired transcript and emits `AppEvent::DiarizationComplete`. It
-    //      carries its own length-relative timeout budget for the whole pass.
-    // The reprocess pass claims the offline slot internally; errors are logged
+    //   1. Reprocess, when the live transcript is incomplete: re-runs ASR over the
+    //      COMPLETE `audio.opus`, then diarizes the repaired transcript. OR
+    //      LabelSpeakers, when the live transcript is complete and diarization is
+    //      enabled: diarizes the live text and does not transcribe again. Both
+    //      emit `AppEvent::DiarizationComplete`.
+    // Either pass claims the offline slot internally; errors are logged
     // (the recording is safely on disk). NOTE: `take_transcript_incomplete`
-    // is consumed here, so a reprocess that fails or is skipped (recorder busy
+    // is consumed here, so a pass that fails or is skipped (recorder busy
     // with another op) is NOT auto-retried — the user-triggered reprocess action
     // is the recovery path. (Only the meeting INDEX self-heals, via
     // `reconcile_orphans` on `list_meetings`.)
     //
-    //   3. Auto-summarise (#68): if `settings.auto_summarise_on_stop` is on (the
-    //      default), run AFTER any reprocess so it summarises the FINAL
+    //   2. Auto-summarise (#68): if `settings.auto_summarise_on_stop` is on (the
+    //      default), run AFTER the first pass so it summarises the FINAL
     //      transcript. Uses the held-summariser path ([`run_held_summarise`])
     //      and emits the determinate `OperationProgress` + `SummaryReady` events,
     //      exactly like the user-triggered `summarise_meeting`. Best-effort: an
@@ -290,23 +287,27 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
                 let voiceprints = std::sync::Arc::clone(&voiceprints);
                 async move {
                     match pass {
-                        PostStopPass::Reprocess => {
-                            // #0075: the AUTOMATIC post-stop pass — the
-                            // orchestrator's live-text loss guard applies. When
-                            // the fresh re-transcribed text collapses far below
-                            // the live transcript, the live text is preserved
-                            // (and diarized) instead of being replaced.
-                            orchestrator
-                                .reprocess(
-                                    &index,
-                                    meeting_id,
-                                    orchestrator::ReprocessMode::Automatic,
-                                )
-                                .await?;
-                            // After a successful reprocess (fresh OR
-                            // preserved-live-text — both diarize), apply
-                            // voiceprint matches (best-effort — errors are
-                            // logged, not propagated).
+                        PostStopPass::Reprocess | PostStopPass::LabelSpeakers => {
+                            if pass == PostStopPass::Reprocess {
+                                // #0075: the AUTOMATIC post-stop pass — the
+                                // orchestrator's live-text loss guard applies.
+                                // When the fresh re-transcribed text collapses
+                                // far below the live transcript, the live text is
+                                // preserved (and diarized) instead of being
+                                // replaced.
+                                orchestrator
+                                    .reprocess(
+                                        &index,
+                                        meeting_id,
+                                        orchestrator::ReprocessMode::Automatic,
+                                    )
+                                    .await?;
+                            } else {
+                                orchestrator.label_speakers(&index, meeting_id).await?;
+                            }
+                            // Both passes diarize; on success, apply voiceprint
+                            // matches (best-effort — errors are logged, not
+                            // propagated).
                             if vp_enrolment_enabled {
                                 if let Some(store) = voiceprints.as_ref().as_ref() {
                                     if let Err(e) = orchestrator
@@ -317,7 +318,7 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
                                             target: "ipc-bridge",
                                             meeting_id = %meeting_id.0,
                                             error = %e,
-                                            "post-stop reprocess: voiceprint matching failed (best-effort)"
+                                            "post-stop voiceprint matching failed (best-effort)"
                                         );
                                     }
                                 }
@@ -329,7 +330,7 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
                         // `run_held_summarise`); only the `AppError` feeds the
                         // shared per-pass error logging.
                         //
-                        // Unlike reprocess, this pass does NOT take the
+                        // Unlike the passes above, this one does NOT take the
                         // orchestrator's offline claim, so it cannot self-skip
                         // when a new recording preempts the slot. Gate it explicitly:
                         // if the user has started the next meeting, defer this
@@ -377,33 +378,34 @@ pub async fn stop_recording(state: State<'_, IpcState>) -> AppResult<MeetingMeta
 /// A background pass `stop_recording` may run after a stop, off the stop path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PostStopPass {
-    /// Re-run ASR over the complete `audio.opus` (the live transcript fell
-    /// behind) and/or diarize, under one offline claim. Pushed when the live
-    /// transcript is incomplete OR diarization is enabled; the merged
-    /// `Orchestrator::reprocess` re-transcribes then diarizes the repaired
-    /// transcript in a single pass.
+    /// Re-run ASR over the complete `audio.opus`, then diarize, under one offline
+    /// claim. Runs when the live transcript is incomplete.
     Reprocess,
+    /// Diarize the live transcript without transcribing again. Runs when that
+    /// transcript is complete and diarization is enabled.
+    LabelSpeakers,
     /// Auto-summarise the meeting (`settings.auto_summarise_on_stop`, #68). Runs
-    /// LAST so it summarises the final (reprocessed) transcript.
+    /// LAST so it summarises the final transcript.
     Summarise,
 }
 
 /// The ordered post-stop passes to run, derived from the three gating flags.
 ///
-/// A single `Reprocess` pass is pushed when the transcript needs repair OR
-/// diarization is enabled — `Orchestrator::reprocess` re-transcribes first so
-/// diarization labels the **repaired** transcript rather than a truncated one.
-/// Auto-summarise (#68) runs LAST so it summarises the final transcript after
-/// any reprocess. An empty result means no background task is spawned. Pure +
-/// unit-tested so the gating/ordering is verified without a Tauri runtime.
+/// An incomplete live transcript is transcribed again and diarized in one pass; a
+/// complete one keeps its text and is only diarized, when diarization is enabled.
+/// Auto-summarise (#68) runs LAST so it summarises the final transcript. An empty
+/// result means only the transcript is indexed. Pure + unit-tested so the
+/// gating/ordering is verified without a Tauri runtime.
 pub(crate) fn post_stop_passes(
-    needs_retranscribe: bool,
-    needs_diarize: bool,
+    transcript_incomplete: bool,
+    diarization_enabled: bool,
     needs_summarise: bool,
 ) -> Vec<PostStopPass> {
     let mut passes = Vec::with_capacity(2);
-    if needs_retranscribe || needs_diarize {
+    if transcript_incomplete {
         passes.push(PostStopPass::Reprocess);
+    } else if diarization_enabled {
+        passes.push(PostStopPass::LabelSpeakers);
     }
     if needs_summarise {
         passes.push(PostStopPass::Summarise);
@@ -457,15 +459,17 @@ pub(crate) async fn run_post_stop_passes<F, Fut>(
         if let Err(e) = run_pass(pass).await {
             let busy = matches!(e, AppError::InvalidInput { .. });
             match (pass, busy) {
-                (PostStopPass::Reprocess, true) => tracing::info!(
+                (PostStopPass::Reprocess | PostStopPass::LabelSpeakers, true) => tracing::info!(
                     target: "ipc-bridge",
                     meeting_id = %meeting_id.0,
-                    "background reprocess skipped: recorder busy with another op"
+                    ?pass,
+                    "background pass skipped: recorder busy with another op"
                 ),
-                (PostStopPass::Reprocess, false) => tracing::warn!(
+                (PostStopPass::Reprocess | PostStopPass::LabelSpeakers, false) => tracing::warn!(
                     target: "ipc-bridge",
                     meeting_id = %meeting_id.0,
-                    "background reprocess after stop failed: {e}; keeping the live \
+                    ?pass,
+                    "background pass after stop failed: {e}; keeping the live \
                      transcript (not auto-retried — use the reprocess action)"
                 ),
                 // #68 — auto-summarise is best-effort: a failure (model load, an

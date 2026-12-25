@@ -605,6 +605,7 @@ mod tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: "0.0.0".into(),
         };
         write_metadata(folder.path(), &meta).expect("write metadata");
@@ -708,6 +709,7 @@ mod tests {
             collection_id: None,
             recording_started: true,
             deletion: Default::default(),
+            pauses: None,
             app_version: String::new(),
         };
         notes_crdt::meta_crdt::project_into_meta(&doc, &mut projected);

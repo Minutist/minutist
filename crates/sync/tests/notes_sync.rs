@@ -147,6 +147,7 @@ async fn descriptive_metadata_converges_to_the_origin_over_sync() {
         collection_id: None,
         recording_started: true,
         deletion: Default::default(),
+        pauses: None,
         app_version: "0.1.0".to_string(),
     };
     let folder_a = root_a.join(meeting.0.to_string());

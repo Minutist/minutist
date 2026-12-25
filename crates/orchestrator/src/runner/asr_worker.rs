@@ -1,6 +1,7 @@
 //! The ASR worker task: drains flush payloads from the runner's queue, transcribes each with the resolved ASR backend, and reports segments back to the runner.
 
 use super::drain_loop::*;
+use super::audio_helpers::close_vad_segment;
 use super::*;
 
 use asr_transcribe_cpp::{
@@ -156,14 +157,18 @@ pub(super) fn run_asr_worker(
 ) {
     // Guard that sets `worker_exited` when this function returns for any reason
     // (clean exit or unwind). This ensures `wait_all_processed` is never wedged
-    // by a dead worker that can no longer decrement `in_flight`.
-    struct WorkerExitGuard<'a>(&'a Arc<AtomicBool>);
+    // by a dead worker that can no longer decrement `in_flight`. An exit before
+    // the runner closes the queue leaves speech untranscribed.
+    struct WorkerExitGuard<'a>(&'a FlushQueue);
     impl Drop for WorkerExitGuard<'_> {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
+            if !self.0.closed.load(Ordering::Acquire) {
+                self.0.incomplete.store(true, Ordering::Release);
+            }
+            self.0.worker_exited.store(true, Ordering::Release);
         }
     }
-    let _exit_guard = WorkerExitGuard(&flush_queue.worker_exited);
+    let _exit_guard = WorkerExitGuard(&flush_queue);
 
     // Use a single-threaded tokio runtime to allow async calls (model_registry.ensure,
     // Notify::notified) from within this spawn_blocking context.
@@ -257,6 +262,9 @@ pub(super) fn run_asr_worker(
                     // borrow checker can't see that across the loop, so clone the
                     // owned hint into the one-shot call.
                     let result = rt.block_on(init_asr_backend(&model_registry, asr_config.clone()));
+                    if !matches!(result, Ok(Some(_))) {
+                        flush_queue.incomplete.store(true, Ordering::Release);
+                    }
                     match result {
                         Ok(Some(runtime)) => {
                             lazy_runtime = Some(runtime);
@@ -311,6 +319,9 @@ pub(super) fn run_asr_worker(
                 )
             }));
 
+            if !matches!(call_result, Ok(Ok(()))) {
+                flush_queue.incomplete.store(true, Ordering::Release);
+            }
             match call_result {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
@@ -662,20 +673,13 @@ pub(super) fn drain_writer_commands(
     }
 }
 
-/// Run the end-of-stream finalisation shared by the Recording-stop and
-/// Paused-stop branches (TIMELINE-DRIFT #6).
+/// Run the end-of-stream finalisation shared by every stop path
+/// (TIMELINE-DRIFT #6): stop while recording, while paused, and after the
+/// capture stream closed.
 ///
-/// Both stop paths must flush the VAD end-of-stream (so the last in-progress
-/// utterance is closed and dispatched) and drain the accumulator before
-/// finalising the writer. Previously only the Recording-stop branch did this;
-/// stopping while Paused finalised directly and silently lost the last
-/// utterance. This helper centralises the flush → accumulator-drain → ASR-worker
-/// wait → transcript-write-drain → `writer.finalise` sequence so the two
-/// branches cannot diverge again.
-///
-/// The caller is responsible for any sample/meter draining that is specific to
-/// its branch (the Recording branch drains the live sample stream first; the
-/// Paused branch has no pending samples to drain).
+/// Each must flush the VAD end-of-stream (so the last in-progress utterance is
+/// closed and dispatched) and drain the accumulator before finalising the
+/// writer. The caller drains any samples and meter frames specific to its path.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalise_on_stop(
     meta: Box<MeetingMeta>,
@@ -688,33 +692,7 @@ pub(super) fn finalise_on_stop(
     meeting_id: MeetingId,
     online_diarizer: Option<&Arc<OnlineDiarizer>>,
 ) {
-    // End-of-stream VAD flush closes any in-progress segment.
-    if let Some(vad) = vad_opt {
-        match vad.flush_end_of_stream() {
-            Ok(events) => {
-                for ev in events {
-                    if let VadEvent::SegmentEnd {
-                        start_ms,
-                        end_ms,
-                        samples,
-                        continues,
-                    } = ev
-                    {
-                        // Live label from the un-padded slice (Phase B); this
-                        // end-of-stream flush is a SegmentEnd site too.
-                        let label = live_segment_label(online_diarizer, &samples);
-                        acc.append(start_ms, end_ms, &samples, label, continues);
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    target: "orchestrator",
-                    "VAD flush_end_of_stream error: {e}"
-                );
-            }
-        }
-    }
+    close_vad_segment(vad_opt, acc, online_diarizer, &flush_queue.incomplete);
 
     // Flush any remaining accumulator content before finalising.
     if !acc.is_empty() {
@@ -739,9 +717,12 @@ pub(super) fn finalise_on_stop(
     // Drain any remaining transcript write commands.
     drain_writer_commands(writer_cmd_rx, &mut writer, &flush_queue.incomplete);
 
-    let mut unboxed = *meta;
-    unboxed.asr_model = crate::transcript_asr_model(writer.transcript_segments());
-    let result = writer.finalise(unboxed.clone()).map(|_| unboxed);
+    let mut meta = *meta;
+    meta.asr_model = crate::transcript_asr_model(writer.transcript_segments());
+    // Read back, because the writer adds the pauses.
+    let result = writer
+        .finalise(meta)
+        .and_then(|folder| persistence::read_metadata(folder.path()));
     let _ = reply.send(result);
     tracing::info!(target: "orchestrator", "runner: exiting cleanly");
 }

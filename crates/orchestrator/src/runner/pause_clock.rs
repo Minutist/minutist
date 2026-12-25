@@ -1,5 +1,6 @@
 //! The pause-excluding clock: maps between the pause-INCLUDING decoded PCM and the pause-EXCLUDING clock the live transcript, re-transcribe, and re-listen paths share.
 
+use minutist_common::AudioPause;
 
 use super::*;
 
@@ -21,22 +22,59 @@ pub(crate) struct KeptRegion {
 /// epsilon reliably catches encoder pause padding without flagging speech.
 const PAUSE_SILENCE_EPS: f32 = 0.02;
 
-/// Minimum length of a near-silent run to be treated as a recording **pause**
+/// Minimum length of a near-silent run to be inferred as a recording **pause**
 /// (and excluded from the pause-excluding timeline). Set comfortably above the
-/// live accumulator's `MAX_GAP_MS` (3 s) inter-utterance cap so only genuine
-/// user pauses — never a natural quiet gap the live capture clock would have
-/// counted — are skipped.
+/// live accumulator's `MAX_GAP_MS` (3 s) inter-utterance cap, so that few natural
+/// quiet gaps, which the live capture clock counts, are mistaken for one.
 const PAUSE_MIN_MS: u64 = 4000;
 
-/// Split `pcm` into the non-pause regions to feed the offline VAD, excluding
-/// encoder-synthesised pause padding from the timeline (TIMELINE-DRIFT #4).
+/// Decode a meeting's audio and locate its non-pause regions.
+pub(crate) fn read_audio_regions(
+    meeting_dir: &std::path::Path,
+) -> AppResult<(persistence::DecodedAudio, Vec<KeptRegion>)> {
+    let pauses = persistence::read_metadata(meeting_dir)?.pauses;
+    let audio = persistence::read_audio_pcm(meeting_dir)?;
+    let regions = match pauses {
+        Some(pauses) => regions_between(audio.pcm.len(), &pauses),
+        None => pause_excluding_segments(&audio.pcm),
+    };
+    Ok((audio, regions))
+}
+
+/// The regions of `len` samples of audio outside the saved `pauses`. The audio
+/// can be shorter than the recording when only a prefix of it decodes.
+pub(crate) fn regions_between(len: usize, pauses: &[AudioPause]) -> Vec<KeptRegion> {
+    let mut regions = Vec::with_capacity(pauses.len() + 1);
+    let mut kept_samples = 0;
+    let mut src_start = 0;
+    let bounds = pauses
+        .iter()
+        .map(|p| (p.start_sample as usize, p.end_sample as usize))
+        .chain([(len, len)]);
+    for (pause_start, pause_end) in bounds {
+        let src_end = pause_start.min(len);
+        if src_end > src_start {
+            regions.push(KeptRegion {
+                src_start,
+                src_end,
+                excl_start_ms: kept_samples as u64 * 1000 / SAMPLE_RATE_HZ,
+            });
+            kept_samples += src_end - src_start;
+        }
+        src_start = src_start.max(pause_end);
+    }
+    regions
+}
+
+/// Infer the non-pause regions of a recording whose pauses were not saved.
 ///
 /// A "pause" is a run of at least `PAUSE_MIN_MS` of near-silent
 /// (`|x| <= PAUSE_SILENCE_EPS`) samples. Each returned [`KeptRegion`] carries
 /// the source index range of kept audio plus its start offset on the
 /// pause-EXCLUDING clock, which advances only over kept audio. Short quiet gaps
 /// (below the threshold) are NOT split out — they remain part of a kept region,
-/// matching the live capture clock which counts them.
+/// matching the live capture clock which counts them. A longer natural quiet gap
+/// is mistaken for a pause, which moves later audio earlier on that clock.
 pub(crate) fn pause_excluding_segments(pcm: &[f32]) -> Vec<KeptRegion> {
     let pause_min_samples = (PAUSE_MIN_MS as usize * SAMPLE_RATE_HZ as usize) / 1000;
 
@@ -92,12 +130,12 @@ pub(crate) fn pause_excluding_segments(pcm: &[f32]) -> Vec<KeptRegion> {
     regions
 }
 
-/// Remove the pauses from `pcm`, in place, so that every kept region starts at
-/// its `excl_start_ms`. That rounds down, so a region may overwrite the last
+/// Keep only `regions` of `pcm`, in place, so that every region starts at its
+/// `excl_start_ms`. That rounds down, so a region may overwrite the last
 /// fraction of a millisecond of the one before.
-pub(crate) fn remove_pauses(pcm: &mut Vec<f32>) {
+pub(crate) fn remove_pauses(pcm: &mut Vec<f32>, regions: &[KeptRegion]) {
     let mut kept = 0;
-    for region in pause_excluding_segments(pcm) {
+    for region in regions {
         let start = (region.excl_start_ms * SAMPLE_RATE_HZ / 1000) as usize;
         pcm.copy_within(region.src_start..region.src_end, start);
         kept = start + region.src_end - region.src_start;
@@ -106,14 +144,8 @@ pub(crate) fn remove_pauses(pcm: &mut Vec<f32>) {
 }
 
 /// Map a pause-EXCLUDING window `[start_ms, end_ms)` (transcript-clock
-/// timestamps) onto a single slice of the pause-INCLUDING decoded `pcm`
-/// (Phase 9 — backs `Orchestrator::transcribe_pcm_window`).
-///
-/// `Segment::start_ms`/`end_ms` live on the pause-EXCLUDING capture clock, but
-/// `read_audio_pcm` returns the pause-INCLUDING buffer. To slice the right
-/// audio for a re-listen we walk the [`pause_excluding_segments`] kept regions
-/// (the same pause model the offline re-transcribe uses) and translate the
-/// requested excluding interval back into PCM sample indices.
+/// timestamps) onto a single slice of the pause-INCLUDING decoded PCM that
+/// `regions` describes.
 ///
 /// **Straddling a pause (W1 decision — clamp, do NOT concatenate).** A
 /// pause-excluding window can span a skipped pause, which on the
@@ -125,19 +157,6 @@ pub(crate) fn remove_pauses(pcm: &mut Vec<f32>) {
 /// region end, whichever is first). The tool's `description` states this caveat.
 /// Returns `None` when `start_ms` falls past the last kept region's
 /// excluding-clock extent (an out-of-range request).
-pub(crate) fn pcm_window_for_excluding_range(
-    pcm: &[f32],
-    start_ms: u64,
-    end_ms: u64,
-) -> Option<std::ops::Range<usize>> {
-    excluding_range_to_pcm_slice(&pause_excluding_segments(pcm), start_ms, end_ms)
-}
-
-/// The per-request half of [`pcm_window_for_excluding_range`]: map the
-/// pause-EXCLUDING window onto a PCM slice given an already-computed kept-region
-/// table. Split out so the re-listen path can compute the O(samples)
-/// [`pause_excluding_segments`] scan once per meeting (cached alongside the
-/// decoded PCM) and run only this cheap region math per clip request.
 pub(crate) fn excluding_range_to_pcm_slice(
     regions: &[KeptRegion],
     start_ms: u64,

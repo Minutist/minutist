@@ -170,12 +170,13 @@
 //!   `stop_recording` spawns up to two heavy passes OFF the stop path in one
 //!   fire-and-forget task, so neither can wedge the response or hide the
 //!   meeting: a `reprocess` pass (re-run ASR over the complete `audio.opus`,
-//!   then re-diarize) when the live transcript may have fallen behind
-//!   (`Orchestrator::take_transcript_incomplete`) or diarization is enabled,
+//!   then diarize) when the live transcript is incomplete
+//!   (`Orchestrator::take_transcript_incomplete`), or a `label_speakers` pass
+//!   (diarize the live text) when it is complete and diarization is enabled,
 //!   followed — only once that pass finishes — by an auto-summarise pass
 //!   (`settings.auto_summarise_on_stop`, default on) so the summary is
-//!   generated from the final transcript. Both passes share the exact code
-//!   path a user-triggered `reprocess` / `summarise_meeting` call uses
+//!   generated from the final transcript. The reprocess and summarise passes
+//!   share the exact code path a user-triggered call uses
 //!   ([`run_held_summarise`] is `pub` at the crate root precisely so
 //!   `app-main`'s election-delegation driver can invoke it too for a
 //!   meeting it processes on another device's behalf). The gating/ordering

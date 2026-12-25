@@ -138,8 +138,8 @@ drain-loop thread and rides a parallel `speaker_ids` column
 `Segment.speaker_id`). Live labels are emitted on
 `AppEvent::TranscriptSegment` and persisted via `WriterCommand::WriteSegment`
 (into `transcript.json`) DURING recording. The on-stop pass remains
-authoritative: when `diarization_enabled` is true, the whole-transcript
-rewrite on stop overwrites the live labels with the offline result. The
+authoritative: when `diarization_enabled` is true, it overwrites the live
+labels with the offline result. It keeps the live text. The
 wiring adds no dependency edge (the `orchestrator → diarizer` edge pre-exists)
 and no `common`-level trait for either path — the live `OnlineDiarizer` and the
 offline `NemotronDiarizer` are both concrete structs.
@@ -442,28 +442,28 @@ pause-excluding timeline** (`data-anchor-ms` ↔ `Segment::start_ms`), so it nee
 no conversion. The **summariser** relies on the same coincidence: it
 merges anchored note paragraphs with transcript segments by comparing
 `data-anchor-ms` directly against `Segment::start_ms`, no conversion, to weave
-each note in at the time it was written (see `components.md` — `summariser`). Audio-file *seek-to-anchor* (playing the audio at a clicked
-anchor) is the only feature that must bridge the two timelines — it needs a
-pause-offset map (a list of pause intervals) — and remains **deferred**.
-Whatever feature adds this bridging owns the pause-offset map.
+each note in at the time it was written (see `components.md` — `summariser`).
+Everything that reads `audio.opus` at a transcript time bridges the two timelines
+through `runner::read_audio_regions`.
 
-**Offline reprocessing must reproduce the pause-excluding timeline.** Because
-`audio.opus` is pause-*including* but `Segment::start_ms` is pause-*excluding*,
-`re_transcribe` (which decodes `audio.opus`) MUST reconstruct the pause-excluding
-clock or every post-pause segment would be inflated by the pause durations
-(breaking the FR-22/23 cross-reference + the diarizer overlay that re-derive from
-those timestamps). Since no pause-interval map is persisted yet (see the deferred
-seek-to-anchor note above), `re_transcribe` reconstructs it heuristically: it
-treats a run of ≥ 4 s of near-silent (`|x| ≤ 0.02`) decoded samples — comfortably
-above the live accumulator's 3 s `MAX_GAP_MS` cap — as encoder pause padding and
-excludes it from the timeline (the offline clock advances only over kept audio,
-exactly as the live capture clock froze during the pause). Decode also trims the
-`OpusHead` pre-skip so decoded sample 0 == recorded sample 0. The
-`orchestrator/tests/timeline_coherence.rs` test asserts a paused meeting's
-re-transcribed post-pause segment lands on the pause-excluding clock (not inflated
-by the pause). Limitation: a ≥ 4 s run of genuinely-silent *input* would be
-misclassified; a persisted pause-interval map (a `common`/schema change) would
-make this exact rather than heuristic — not implemented.
+**`MeetingMeta.pauses` maps between the two timelines.** The encoder records each
+pause it writes as a sample range of `audio.opus`, including the zero-padding of
+the frame open when the pause began, and `MeetingWriter::finalise` saves the list.
+It syncs through the meta CRDT. `runner::read_audio_regions` decodes the audio and
+returns the ranges between the pauses, each with its start on the pause-excluding
+clock; re-transcription, diarization, re-listen, playback and voiceprints all use
+it. Natural quiet of any length stays on the timeline, as the live clock counts
+it. The `OpusHead` pre-skip is the encoder's own lookahead and decode trims it, so
+decoded sample 0 is recorded sample 0. `orchestrator/tests/timeline_coherence.rs`
+asserts that live and re-transcribed times agree after a short pause and a long
+quiet stretch.
+
+`pauses` is `None` for recordings that did not save it: those made by earlier
+versions, recovered after a crash, or made on a phone. For these, pauses are
+inferred: a run of ≥ 4 s of near-silent (`|x| ≤ 0.02`) samples counts as one, so a
+shorter pause is missed and a longer natural silence is mistaken for a pause.
+Audio from earlier versions also declares 80 ms of pre-skip where the encoder
+needs 6.5 ms, so it decodes 73.5 ms early.
 
 **Diarization makes no ASR pass.** The offline pass labels the stored
 transcript from the speaker turns. Each timed word takes the speaker whose
@@ -471,6 +471,18 @@ turns overlap it most, and a segment is split into one row per same-speaker
 run; runs shorter than 300 ms join a neighbour. A segment stored without words
 stays whole on its dominant speaker and lists the others in `shared_speakers`.
 Such transcripts load and show their stored model name.
+
+**A complete live transcript is not transcribed again.** The live path and
+`re_transcribe` use the same model, voice detection and size-based batching. Both
+close the current speech segment at a pause, and neither ends a batch at a
+force-split below `MAX_FLUSH_SECS`. The live path also sends a batch when no
+segment has ended for 2 s, which only cuts at silence. So the post-stop
+pass runs `Orchestrator::label_speakers`, which reads the stored text, finds the
+speaker turns and writes once, under one offline claim. The runner's `incomplete`
+flag selects the full `reprocess` instead. Every loss of live text MUST set it: a
+dropped flush, a missing or failing ASR model, an ASR error or panic, a voice
+detection error, a failed transcript write, or a stop-time drain that times out. A
+delegated host always runs the full `reprocess`, because it cannot see that flag.
 
 **Offline ops are serialized — but a new recording preempts them.**
 `re_transcribe` and the merged `reprocess` atomically CLAIM an
@@ -839,8 +851,9 @@ indicator. Producers + determinism:
 On stop the meeting is finalised + index-upserted immediately (the orchestrator
 emits `MeetingFinalised` and returns to `Idle` the instant the recording is on
 disk); the heavy background passes run AFTER. They run in order in one
-fire-and-forget task: (1) re-transcribe if the live transcript fell behind, then
-(2) diarize — both under the `Offline` claim (which reports the public
+fire-and-forget task: (1) if the live transcript is incomplete, re-transcribe,
+then diarize; otherwise (2) diarize the live text, when diarization is enabled.
+Both run under the `Offline` claim (which reports the public
 **`Idle`** state, so Start stays enabled — see "Offline ops are serialized") —
 then (3) **auto-summarise**, gated on `settings.auto_summarise_on_stop`
 (default ON; serde-default so an older store adopts it). The auto-summarise step
@@ -1895,8 +1908,9 @@ contribution and recompute — refinement is reversible. `FOLD_GATE` and
 `REFINE_WEIGHT_CAP` remain placeholder constants pending calibration.
 
 **Reprocess re-map (§2.6 — ephemeral centroid + timeline-coherence).** The
-`reprocess` path (re-transcribe → diarize → finalise) clears `speaker_names` in
-`finalise_diarization` unconditionally. When `voiceprint_enrolment_enabled` is ON,
+`reprocess` path (re-transcribe → diarize → finalise) and `label_speakers` clear
+`speaker_names` in `finalise_diarization` unconditionally. When
+`voiceprint_enrolment_enabled` is ON,
 two additional steps surround this:
 
 1. **Pre-snapshot** (`capture_reprocess_snapshot`): Before the re-transcribe step
@@ -2056,7 +2070,7 @@ plays that clip start-to-finish (no seeking).
   the pause-EXCLUDING transcript clock, while `audio.opus` is pause-INCLUDING,
   so a browser `<audio>` seek to a transcript timestamp would
   land at the wrong place regardless of container conformance. Cutting the slice
-  server-side reuses `orchestrator::runner::pcm_window_for_excluding_range` (the
+  server-side reuses `orchestrator::runner::read_audio_regions` (the
   same pause-aware mapping the re-listen path uses, including the
   clamp-across-a-pause rule) and emits a WAV, so the two-clock drift never reaches
   the playback path and the webview plays the clip start-to-finish.
@@ -2086,7 +2100,7 @@ plays that clip start-to-finish (no seeking).
   oversized `end_ms` into a whole-region WAV), bounds concurrent whole-file
   decodes, and caches the decoded PCM **plus its pause-excluding region table**
   single-entry, so rapid clicking through a meeting's segments decodes
-  `audio.opus` and runs the pause scan once. It refuses a meeting that is
+  `audio.opus` and maps its pauses once. It refuses a meeting that is
   still recording/finalising (its `audio.opus` is mid-write — the same W2 guard
   as `transcribe_pcm_window`). The UI only shows the control on a saved, idle
   meeting, so the protocol is hit only for finalised audio. A background

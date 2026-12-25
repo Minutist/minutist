@@ -116,7 +116,7 @@
 
 .settings-drawer .device-picker label,
 .settings-drawer .language-picker label,
-.settings-drawer__field label {
+.settings-drawer__field label:not(.settings-drawer__toggle) {
   font-size: 0.72rem;
   letter-spacing: 0.04em;
   text-transform: uppercase;
